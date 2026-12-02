@@ -30,6 +30,7 @@ WIZARD_ORDER = [
     "otx",
     "dnsdumpster",
     "securitytrails",
+    "validin",
 ]
 
 # Non-key configuration values shown inline with provider key rows in all UIs.

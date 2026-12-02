@@ -233,6 +233,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print(f"  {_h('Enrichment')}")
             print("    enrich <all|off|provider,...>  set persistent enrichment mode")
             print("    all [target]                   run all providers now (uses last target if omitted)")
+            print("                                   on-demand providers (vl = Validin) are skipped; name them directly")
             print("    <provider> [target]            run single provider (uses last target if omitted)")
             print("    providers                      provider status, keys, aliases, and session usage")
             print("")
