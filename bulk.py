@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 import cache as _cache_module
-from enrichment import parse_enrichment_selection
+from enrichment import PROVIDER_SPECS, parse_enrichment_selection
 from enrichment.providers._shared import classify_target
 
 
@@ -247,7 +247,11 @@ def bulk_query(
 
             if parse_enrichment_selection(enrich_selection):
                 providers_out: dict = {}
-                resolved = enrich_mgr.resolve_requested(enrich_selection)
+                # On-demand (scarce-quota) providers never run in bulk.
+                resolved = [
+                    p for p in enrich_mgr.resolve_requested(enrich_selection)
+                    if not PROVIDER_SPECS[p].opt_in
+                ]
                 for pname in resolved:
                     cached_p = (
                         None if force_refresh

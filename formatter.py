@@ -520,6 +520,9 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             ("dnsdumpster", "ns"): ["host", "ip", "asn", "asn_name", "country"],
             ("dnsdumpster", "mx"): ["host", "ip", "asn", "asn_name", "country"],
             ("ripestat", "announced_prefixes"): ["prefix", "first_seen", "last_seen", "events"],
+            ("validin", "history"): ["type", "value", "first_seen", "last_seen"],
+            ("validin", "resolved_domains"): ["type", "value", "first_seen", "last_seen"],
+            ("validin", "pivots"): ["type", "value", "first_seen", "last_seen"],
         }
         curated = provider_specific.get((provider_key, label_key))
         seen: set[str] = set()
@@ -589,7 +592,7 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             "virustotal": "91", "abuseipdb": "31;103", "greynoise": "30;107", "censys": "96",
             "shodan": "94", "spur": "95", "mxtoolbox": "92", "viewdns": "93",
             "dnsdb": "96;44", "dnsdumpster": "36", "securitytrails": "34;103",
-            "spamhaus": "97;41", "ripestat": "36;44", "wayback": "33",
+            "spamhaus": "97;41", "ripestat": "36;44", "wayback": "33", "validin": "35;107",
         }
         return _c(True, f"[{name}]", palette.get(name, "97"))
 
@@ -1152,6 +1155,26 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             if payload.get(key):
                 lines.append(f"- {key}: {payload[key]}")
 
+    def validin_render(provider: str, payload: dict, lines: list[str], use_color: bool) -> None:
+        lines.append(provider_header(provider, use_color))
+        append_summary(payload, lines)
+        if payload.get("error"):
+            lines.append(f"- error: {payload.get('error')}")
+            return
+        for key in ("target_type", "first_seen", "last_seen", "unique_domains"):
+            value = payload.get(key)
+            if value not in (None, ""):
+                lines.append(f"- {key}: {value}")
+        if payload.get("limited"):
+            lines.append("- note: results truncated by Validin result limit (VALIDIN_LIMIT, max 250 on Community)")
+        if payload.get("cached_at"):
+            lines.append(f"- cached_at: {payload['cached_at']} (24h adapter cache — no quota used)")
+        render_list_field(lines, "history", payload.get("history", []), cap=25, provider=provider)
+        render_list_field(lines, "resolved_domains", payload.get("resolved_domains", []), cap=25, provider=provider)
+        render_list_field(lines, "pivots", payload.get("pivots", []), cap=25, provider=provider)
+        if payload.get("pivots_error"):
+            lines.append(f"- pivots_error: {payload['pivots_error']}")
+
     use_color = bool(enrichment_data.get("_use_color"))
     lines: list[str] = []
     lines.append("=== ENRICHMENT ONLY ===  [source: optional provider APIs]")
@@ -1187,6 +1210,7 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             "spamhaus": spamhaus_render,
             "ripestat": ripestat_render,
             "wayback": wayback_render,
+            "validin": validin_render,
         }
         renderer = renderers.get(provider)
         if renderer:

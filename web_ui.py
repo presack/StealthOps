@@ -868,7 +868,8 @@ def build_app(
                 item = providers.get(name, {})
                 has_key = bool(item.get("has_key"))
                 adapter_ready = bool(item.get("adapter_ready"))
-                checked = "checked" if (all_enabled_selected and has_key and adapter_ready) or (name in selected_enrich) else ""
+                opt_in = bool(item.get("opt_in"))
+                checked = "checked" if (all_enabled_selected and has_key and adapter_ready and not opt_in) or (name in selected_enrich) else ""
                 disabled = "" if has_key and adapter_ready else "disabled"
                 chip_class = (
                     "border-emerald-500 bg-emerald-900/30 text-emerald-200"
@@ -1472,6 +1473,8 @@ def build_app(
                 item = providers.get(name, {})
                 has_key = bool(item.get("has_key"))
                 adapter_ready = bool(item.get("adapter_ready"))
+                if item.get("opt_in"):
+                    continue  # scarce-quota providers would be drained by a bulk run
                 checked = "checked" if (name in TRIAGE_PRESET_PROVIDERS and has_key and adapter_ready) else ""
                 disabled = "" if has_key and adapter_ready else "disabled"
                 chip_class = (
@@ -1800,8 +1803,14 @@ def build_app(
     _SETTINGS_PROVIDER_ORDER = [
         "virustotal", "viewdns", "mxtoolbox", "dnsdb", "urlscan",
         "shodan", "censys", "spur", "abuseipdb", "greynoise", "otx",
-        "dnsdumpster", "securitytrails",
+        "dnsdumpster", "securitytrails", "validin",
     ]
+    # Single-user-licensed providers (e.g. Validin) are hidden on shared deployments.
+    if server_mode or training_mode:
+        _SETTINGS_PROVIDER_ORDER = [
+            p for p in _SETTINGS_PROVIDER_ORDER
+            if not getattr(PROVIDER_SPECS.get(p), "personal_only", False)
+        ]
 
     _TARGET_LABELS: dict[tuple[str, ...], str] = {
         ("ip", "domain", "url"): "IP · Domain · URL",
@@ -2294,7 +2303,7 @@ document.addEventListener('DOMContentLoaded', function() {{ showSection('{html.e
             key_rows = ""
             for pname in sorted(_PS.keys()):
                 spec = _PS[pname]
-                if not spec.env_vars:
+                if not spec.env_vars or spec.personal_only:
                     continue
                 current = html.escape(user_keys.get(pname, ""))
                 placeholder = html.escape(spec.env_vars[0])

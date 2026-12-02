@@ -23,6 +23,7 @@ from .providers import (
     spamhaus,
     spur,
     urlscan,
+    validin,
     viewdns,
     virustotal,
     wayback,
@@ -48,6 +49,7 @@ _PROVIDER_ADAPTERS = {
     "ripestat": ripestat,
     "bgpview": bgpview,
     "wayback": wayback,
+    "validin": validin,
 }
 
 
@@ -58,6 +60,12 @@ class ProviderSpec:
     env_vars: tuple[str, ...]
     adapter_ready: bool
     target_types: tuple[str, ...]
+    # opt_in: never included in "all" / "all-enabled" (scarce-quota providers);
+    # only runs when named explicitly (e.g. `vl <target>`).
+    opt_in: bool = False
+    # personal_only: licence is single-user — unavailable in SERVER_MODE and
+    # TRAINING_MODE regardless of which keys are configured.
+    personal_only: bool = False
 
 
 PROVIDER_SPECS: dict[str, ProviderSpec] = {
@@ -79,6 +87,10 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
     "ripestat": ProviderSpec("ripestat", "RIPEstat", (), True, ("asn",)),
     "bgpview": ProviderSpec("bgpview", "BGPView", (), True, ("asn",)),
     "wayback": ProviderSpec("wayback", "Wayback Machine", (), True, ("domain",)),
+    "validin": ProviderSpec(
+        "validin", "Validin", ("VALIDIN_API_KEY",), True, ("ip", "domain"),
+        opt_in=True, personal_only=True,
+    ),
 }
 
 PROVIDER_ALIASES: dict[str, str] = {
@@ -118,9 +130,25 @@ PROVIDER_ALIASES: dict[str, str] = {
     "wayback": "wayback",
     "wb": "wayback",
     "ar": "wayback",
+    "validin": "validin",
+    "vl": "validin",
 }
 
 SELECTION_ALIAS_TOKENS = {"all-enabled"}
+
+
+def _env_on(name: str) -> bool:
+    return str(os.environ.get(name, "")).strip().lower() not in {"", "0", "false", "no", "off"}
+
+
+def hosted_mode() -> bool:
+    """True when running as a shared deployment (SERVER_MODE or TRAINING_MODE)."""
+    return _env_on("SERVER_MODE") or _env_on("TRAINING_MODE")
+
+
+def provider_available_in_mode(provider: str) -> bool:
+    spec = PROVIDER_SPECS.get(provider)
+    return bool(spec) and not (spec.personal_only and hosted_mode())
 
 
 def parse_enrichment_selection(raw: str) -> list[str]:
@@ -216,6 +244,7 @@ class EnrichmentManager:
                 "has_key": self._provider_accessible(name),
                 "source": env_var or (spec.env_vars[0] if spec.env_vars else ""),
                 "adapter_ready": spec.adapter_ready,
+                "opt_in": spec.opt_in,
                 "target_types": list(spec.target_types),
                 "usage": usage.get(name, {"attempts": 0, "success": 0, "errors": 0}),
             }
@@ -224,6 +253,7 @@ class EnrichmentManager:
     def format_provider_status_lines(self, use_color: bool = True, key_data: dict | None = None) -> list[str]:
         _TARGET_LABEL: dict[tuple[str, ...], str] = {
             ("ip", "domain", "url"): "IP · Domain · URL",
+            ("ip", "domain"):        "IP · Domain",
             ("ip", "asn"):           "IP · ASN",
             ("ip",):                 "IP",
             ("domain", "url"):       "Domain · URL",
@@ -293,7 +323,13 @@ class EnrichmentManager:
             name_col   = display[:C_NAME].ljust(C_NAME)
             alias_col  = alias_str[:C_ALIAS].ljust(C_ALIAS)
             target_col = target_label[:C_TARGETS].ljust(C_TARGETS)
-            status_col = ("● available" if has_key else "○ no key").ljust(C_STATUS)
+            if not provider_available_in_mode(name):
+                status_text = "○ personal"
+            elif has_key and spec.opt_in:
+                status_text = "● on demand"
+            else:
+                status_text = "● available" if has_key else "○ no key"
+            status_col = status_text.ljust(C_STATUS)
             key_col    = key_str[:C_KEY].ljust(C_KEY)
             calls_col  = calls_str.rjust(C_CALLS)
 
@@ -308,6 +344,9 @@ class EnrichmentManager:
             )
             lines.append(row)
 
+        if any(PROVIDER_SPECS[n].opt_in for n in PROVIDER_SPECS):
+            lines.append("")
+            lines.append(_c("  ● on demand = excluded from 'all'/bulk; run by alias (e.g. vl <target>)", "90"))
         lines.append("")
         return lines
 
@@ -328,7 +367,10 @@ class EnrichmentManager:
         resolved: list[str] = []
         for token in parsed:
             if token == "all-enabled":
-                candidates = [name for name in sorted(PROVIDER_SPECS.keys()) if self._provider_accessible(name)]
+                candidates = [
+                    name for name in sorted(PROVIDER_SPECS.keys())
+                    if self._provider_accessible(name) and not PROVIDER_SPECS[name].opt_in
+                ]
             elif self._provider_accessible(token):
                 candidates = [token]
             else:
@@ -357,7 +399,8 @@ class EnrichmentManager:
             if provider in SELECTION_ALIAS_TOKENS:
                 continue
             if provider not in resolved:
-                out["skipped"].append({"provider": provider, "reason": "missing_api_key"})
+                reason = "missing_api_key" if provider_available_in_mode(provider) else "disabled_in_hosted_mode"
+                out["skipped"].append({"provider": provider, "reason": reason})
 
         for provider in resolved:
             if not self._provider_supports_target(provider, target_type):
@@ -396,6 +439,8 @@ class EnrichmentManager:
         return bool(spec.env_vars)
 
     def _provider_accessible(self, provider: str) -> bool:
+        if not provider_available_in_mode(provider):
+            return False
         if not self._provider_requires_key(provider):
             return True
         return bool(self._keys.get(provider))
@@ -449,6 +494,8 @@ class EnrichmentManager:
         """Run a single named provider and return its payload dict."""
         keys = self._keys.get(provider, [])
         target_type, _ = classify_target(target)
+        if not provider_available_in_mode(provider):
+            return {"error": "provider_disabled_in_hosted_mode"}
         if not self._provider_supports_target(provider, target_type):
             return {"error": f"unsupported_target_type:{target_type}"}
         if self._provider_requires_key(provider) and not keys:
