@@ -523,6 +523,7 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             ("validin", "history"): ["type", "value", "first_seen", "last_seen"],
             ("validin", "resolved_domains"): ["type", "value", "first_seen", "last_seen"],
             ("validin", "pivots"): ["type", "value", "first_seen", "last_seen"],
+            ("validin", "nameserver_for"): ["value", "first_seen", "last_seen"],
         }
         curated = provider_specific.get((provider_key, label_key))
         seen: set[str] = set()
@@ -1171,6 +1172,7 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             lines.append(f"- cached_at: {payload['cached_at']} (24h adapter cache — no quota used)")
         render_list_field(lines, "history", payload.get("history", []), cap=25, provider=provider)
         render_list_field(lines, "resolved_domains", payload.get("resolved_domains", []), cap=25, provider=provider)
+        render_list_field(lines, "nameserver_for", payload.get("nameserver_for", []), cap=15, provider=provider)
         render_list_field(lines, "pivots", payload.get("pivots", []), cap=25, provider=provider)
         if payload.get("pivots_error"):
             lines.append(f"- pivots_error: {payload['pivots_error']}")

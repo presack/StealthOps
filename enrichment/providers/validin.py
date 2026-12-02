@@ -122,6 +122,11 @@ def _fetch(target_type: str, normalized: str, key: str) -> dict[str, Any]:
     out["records_returned"] = data.get("records_returned", len(rows))
     out["limited"] = bool(data.get("limited"))
     out["record_counts"] = _counts(rows)
+    # NS_FOR = other domains delegating to this one as a nameserver. It's a
+    # different question from "what did this name resolve to", and on popular
+    # names it can fill most of the result limit, so keep it in its own list.
+    ns_for = [r for r in rows if r["type"] == "NS_FOR"]
+    rows = [r for r in rows if r["type"] != "NS_FOR"]
     if rows:
         firsts = [r["first_seen"] for r in rows if r["first_seen"]]
         lasts = [r["last_seen"] for r in rows if r["last_seen"]]
@@ -134,6 +139,8 @@ def _fetch(target_type: str, normalized: str, key: str) -> dict[str, Any]:
     else:
         out["unique_domains"] = len({r["value"].lower() for r in rows})
         out["resolved_domains"] = rows
+    if ns_for:
+        out["nameserver_for"] = ns_for
 
     if env_flag("VALIDIN_INCLUDE_PIVOTS"):
         pivot_params = {k: v for k, v in params.items() if k != "exclude_nx"}
