@@ -331,6 +331,62 @@ def build_app(
             )
         dns_records_html = "".join(dns_rows) if dns_rows else "<tr><td class='py-1 pr-3' colspan='5'>No records to display</td></tr>"
 
+        # Cloud tenant (Microsoft 365 / Google Workspace) — domain targets only
+        tenant_section_html = ""
+        tenant_data = results.get("tenant")
+        if isinstance(tenant_data, dict):
+            t_ms = tenant_data.get("microsoft") or {}
+            t_g = tenant_data.get("google") or {}
+            t_rows: list[tuple[str, str, str]] = []  # (label, value, css)
+            if t_ms.get("found"):
+                status = "Tenant found"
+                if t_ms.get("via_parent"):
+                    status += f" (via parent domain {t_ms['via_parent']})"
+                t_rows.append(("Microsoft 365", status, "text-emerald-300"))
+                if t_ms.get("tenant_id"):
+                    t_rows.append(("Tenant ID", str(t_ms["tenant_id"]), "font-mono"))
+                if t_ms.get("brand_name"):
+                    t_rows.append(("Org name", str(t_ms["brand_name"]), ""))
+                if t_ms.get("onmicrosoft_domain"):
+                    t_rows.append(("Initial domain", str(t_ms["onmicrosoft_domain"]), "font-mono"))
+                if t_ms.get("auth_type"):
+                    auth = str(t_ms["auth_type"])
+                    if t_ms.get("auth_host"):
+                        auth += f" → {t_ms['auth_host']}"
+                    t_rows.append(("Auth", auth, ""))
+                cloud_bits = [b for b in (t_ms.get("cloud"), f"region {t_ms['region']}" if t_ms.get("region") else "") if b]
+                if cloud_bits:
+                    t_rows.append(("Cloud", " · ".join(cloud_bits), ""))
+            elif t_ms.get("consumer"):
+                t_rows.append(("Microsoft 365", "Consumer accounts (Microsoft account / login.live.com) — not an org tenant", "text-slate-400"))
+            elif t_ms.get("error"):
+                t_rows.append(("Microsoft 365", f"Lookup failed — {t_ms['error']}", "text-amber-300"))
+            else:
+                t_rows.append(("Microsoft 365", "No tenant", "text-slate-400"))
+            if t_ms.get("dns_signals"):
+                t_rows.append(("M365 DNS signals", "; ".join(str(v) for v in t_ms["dns_signals"]), "text-slate-300"))
+            if t_g.get("workspace"):
+                t_rows.append(("Google Workspace", str(t_g["workspace"]).capitalize(), "text-emerald-300"))
+                if t_g.get("dns_signals"):
+                    t_rows.append(("Google DNS signals", "; ".join(str(v) for v in t_g["dns_signals"]), "text-slate-300"))
+            else:
+                t_rows.append(("Google Workspace", "No signals", "text-slate-400"))
+            if t_g.get("site_verification"):
+                t_rows.append(("Google site verification", ", ".join(str(v) for v in t_g["site_verification"]), "font-mono text-xs"))
+            t_body = "".join(
+                "<tr>"
+                f"<td class='py-1 pr-3 text-slate-400 align-top whitespace-nowrap'>{html.escape(label)}</td>"
+                f"<td class='py-1 break-all {css}'>{html.escape(value)}</td>"
+                "</tr>"
+                for label, value, css in t_rows
+            )
+            tenant_section_html = (
+                "<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>"
+                "<h3 class='font-semibold mb-2' title='login.microsoftonline.com + DNS'>Cloud tenant</h3>"
+                f"<table class='text-sm w-full'><tbody>{t_body}</tbody></table>"
+                "</section>"
+            )
+
         headers_rows = ""
         for key, value in header_data.get("headers", {}).items():
             headers_rows += (
@@ -745,6 +801,7 @@ def build_app(
     <tbody>{dns_records_html}</tbody>
   </table>
 </section>
+{tenant_section_html}
 <section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>
   <h3 class='font-semibold mb-2' title='{http_cmd}'>HTTP Headers</h3>
   <table class='text-sm w-full'>

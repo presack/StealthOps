@@ -218,6 +218,13 @@ def format_cli_report(result: dict, full: bool = False) -> str:
     if "mx_error" in mx_data:
         lines.append(f"mx_error: {mx_data.get('mx_error')}")
 
+    tenant_data = result.get("tenant")
+    if isinstance(tenant_data, dict):
+        from cloud_tenant import format_lines as _tenant_lines
+        lines.append("")
+        lines.append("=== CLOUD TENANT ===  [source: login.microsoftonline.com + DNS]")
+        lines.extend(_tenant_lines(tenant_data))
+
     lines.append("")
     lines.append("=== NETWORK WHOIS ===  [source: RDAP]")
     asn_present = "asn" in network_whois_data
