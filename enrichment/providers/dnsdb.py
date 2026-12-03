@@ -40,7 +40,12 @@ def run(target: str, key: str) -> dict[str, Any]:
         return {"source": "dnsdb", "target_type": target_type, "error": "unable_to_extract_domain"}
 
     apex_rows, apex_error, api_mode = _lookup("rrset", "name", domain, key, limit=rr_limit)
-    wildcard_rows, sub_error, _ = _lookup("rrset", "name", f"*.{domain}", key, limit=sub_limit)
+    if api_mode == "v2":
+        # Flex regex excludes the apex itself; the "*.domain" wildcard matches the
+        # apex too, whose rrsets sort first and exhaust the limit.
+        wildcard_rows, sub_error = _flex_subdomains(domain, key, limit=sub_limit)
+    else:
+        wildcard_rows, sub_error, _ = _lookup("rrset", "name", f"*.{domain}", key, limit=sub_limit)
     out = {
         "source": "dnsdb",
         "target_type": target_type,
@@ -62,7 +67,7 @@ def run(target: str, key: str) -> dict[str, Any]:
     if subdomains:
         out["subdomain_count"] = len(subdomains)
         out["subdomains"] = subdomains[:60]
-    if wildcard_rows:
+    if any(isinstance(row, dict) and row.get("rdata") for row in wildcard_rows):
         out["subdomain_rrset_count"] = len(wildcard_rows)
         out["subdomain_rrsets"] = [_row_preview(row) for row in wildcard_rows[:40] if isinstance(row, dict)]
     if sub_error:
@@ -107,13 +112,19 @@ def _root_config() -> tuple[str, str]:
         or "https://api.dnsdb.info/dnsdb/v2"
     )
     raw = raw.rstrip("/")
+    if "://" not in raw:
+        raw = "https://" + raw
     lower = raw.lower()
     if "/dnsdb/v2" in lower:
         idx = lower.index("/dnsdb/v2") + len("/dnsdb/v2")
         return raw[:idx], "v2"
     if lower.endswith("/lookup_api"):
         return raw[: -len("/lookup_api")], "legacy"
-    return raw, "legacy"
+    # A bare host (e.g. an FSI endpoint like https://fsi-NNNN.dnsdb.info) defaults
+    # to APIv2; the legacy /lookup path is only used when explicitly requested.
+    if str(os.environ.get("DNSDB_API_VERSION", "")).strip().lower() in ("legacy", "v1", "1"):
+        return raw, "legacy"
+    return raw + "/dnsdb/v2", "v2"
 
 
 def _lookup_url(section: str, mode_key: str, value: str) -> tuple[str, str]:
@@ -131,7 +142,9 @@ def _parse_response(response: requests.Response) -> tuple[list[dict[str, Any]], 
         payload = json.loads(body)
         if isinstance(payload, list):
             return [row for row in payload if isinstance(row, dict)], ""
-        if isinstance(payload, dict):
+        if isinstance(payload, dict) and ("cond" in payload or "obj" in payload):
+            pass  # single-line SAF body — handled by the line parser below
+        elif isinstance(payload, dict):
             if isinstance(payload.get("results"), list):
                 return [row for row in payload.get("results", []) if isinstance(row, dict)], ""
             return [payload], ""
@@ -147,8 +160,16 @@ def _parse_response(response: requests.Response) -> tuple[list[dict[str, Any]], 
             item = json.loads(text)
         except Exception:
             return [], "unexpected_non_json_response"
-        if isinstance(item, dict):
-            rows.append(item)
+        if not isinstance(item, dict):
+            continue
+        # APIv2 Streaming Application Format: {"obj": {...}} rows framed by
+        # {"cond": "begin" | "ongoing" | "succeeded" | "limited" | "failed"} lines.
+        if "cond" in item and "obj" not in item:
+            if str(item.get("cond")).lower() == "failed" and not rows:
+                return [], f"dnsdb_failed: {item.get('msg') or 'unknown'}"
+            continue
+        obj = item.get("obj")
+        rows.append(obj if isinstance(obj, dict) else item)
     return rows, ""
 
 
@@ -170,6 +191,24 @@ def _lookup(section: str, mode_key: str, value: str, api_key: str, limit: int) -
         return [], short_http_error(response), api_mode
     rows, parse_error = _parse_response(response)
     return rows, parse_error, api_mode
+
+
+def _flex_subdomains(domain: str, api_key: str, limit: int) -> tuple[list[dict[str, Any]], str]:
+    root, _ = _root_config()
+    pattern = r"\." + domain.strip(".").replace(".", r"\.") + r"\.$"
+    url = f"{root}/regex/rrnames/{quote(pattern, safe='')}"
+    try:
+        response = requests.get(
+            url,
+            headers={"accept": "application/x-ndjson", "X-API-Key": api_key},
+            params={"limit": limit},
+            timeout=ENRICHMENT_TIMEOUT_SECONDS,
+        )
+    except requests.RequestException as exc:
+        return [], str(exc)
+    if response.status_code >= 400:
+        return [], short_http_error(response)
+    return _parse_response(response)
 
 
 def _row_preview(row: dict[str, Any]) -> dict[str, Any]:
