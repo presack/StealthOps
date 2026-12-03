@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote
@@ -40,10 +41,12 @@ def run(target: str, key: str) -> dict[str, Any]:
         return {"source": "dnsdb", "target_type": target_type, "error": "unable_to_extract_domain"}
 
     apex_rows, apex_error, api_mode = _lookup("rrset", "name", domain, key, limit=rr_limit)
+    record_rows: list[dict[str, Any]] = []
     if api_mode == "v2":
         # Flex regex excludes the apex itself; the "*.domain" wildcard matches the
         # apex too, whose rrsets sort first and exhaust the limit.
         wildcard_rows, sub_error = _flex_subdomains(domain, key, limit=sub_limit)
+        record_rows = _subdomain_records(domain, key, limit=sub_limit)
     else:
         wildcard_rows, sub_error, _ = _lookup("rrset", "name", f"*.{domain}", key, limit=sub_limit)
     out = {
@@ -64,10 +67,17 @@ def run(target: str, key: str) -> dict[str, Any]:
     out["rrsets"] = [_row_preview(row) for row in apex_rows[:30] if isinstance(row, dict)]
 
     subdomains = _extract_subdomains(wildcard_rows, domain)
+    for name in _extract_subdomains(record_rows, domain):
+        if name not in subdomains:
+            subdomains.append(name)
     if subdomains:
         out["subdomain_count"] = len(subdomains)
-        out["subdomains"] = subdomains[:60]
-    if any(isinstance(row, dict) and row.get("rdata") for row in wildcard_rows):
+        out["subdomains"] = subdomains[:sub_limit]
+    if record_rows:
+        # v2: A/AAAA/CNAME history per subdomain (rrname, then most recent first)
+        out["subdomain_rrset_count"] = len(record_rows)
+        out["subdomain_rrsets"] = [_row_preview(row) for row in record_rows]
+    elif any(isinstance(row, dict) and row.get("rdata") for row in wildcard_rows):
         out["subdomain_rrset_count"] = len(wildcard_rows)
         out["subdomain_rrsets"] = [_row_preview(row) for row in wildcard_rows[:40] if isinstance(row, dict)]
     if sub_error:
@@ -209,6 +219,55 @@ def _flex_subdomains(domain: str, api_key: str, limit: int) -> tuple[list[dict[s
     if response.status_code >= 400:
         return [], short_http_error(response)
     return _parse_response(response)
+
+
+def _subdomain_records(domain: str, api_key: str, limit: int) -> list[dict[str, Any]]:
+    """A/AAAA/CNAME rrsets for names under *domain*, apex excluded.
+
+    One typed wildcard query per rrtype, run in parallel. Typed queries keep the
+    apex's SOA/HTTPS/NS history from eating the limit; the apex's own A/AAAA rows
+    still match "*.domain" and are filtered out here. Errors are best-effort:
+    the subdomain name list from Flex is still returned without records.
+    """
+    apex = domain.strip(".").lower()
+    suffix = "." + apex
+
+    def fetch(rrtype: str) -> list[dict[str, Any]]:
+        url, _ = _lookup_url("rrset", "name", f"*.{apex}")
+        url = url[: -len("/ANY")] + f"/{rrtype}"
+        try:
+            response = requests.get(
+                url,
+                headers={"accept": "application/x-ndjson", "X-API-Key": api_key},
+                params={"limit": limit},
+                timeout=ENRICHMENT_TIMEOUT_SECONDS,
+            )
+        except requests.RequestException:
+            return []
+        if response.status_code >= 400:
+            return []
+        rows, _ = _parse_response(response)
+        return rows
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        batches = list(pool.map(fetch, ("A", "AAAA", "CNAME")))
+
+    rows: list[dict[str, Any]] = []
+    for batch in batches:
+        for row in batch:
+            name = str(row.get("rrname") or "").strip().rstrip(".").lower()
+            if name.endswith(suffix):
+                rows.append(row)
+
+    def sort_key(row: dict[str, Any]) -> tuple[str, int]:
+        try:
+            last = int(row.get("time_last") or 0)
+        except Exception:
+            last = 0
+        return (str(row.get("rrname") or "").lower(), -last)
+
+    rows.sort(key=sort_key)
+    return rows
 
 
 def _row_preview(row: dict[str, Any]) -> dict[str, Any]:
