@@ -28,6 +28,8 @@ TRIAGE_COLUMNS = [
     "Domain Status",
     "Nameservers",
     "MX Hosts",
+    "M365 Tenant",
+    "M365 Auth",
     "VT Malicious",
     "VT Reputation",
     "AbuseIPDB Score",
@@ -92,7 +94,7 @@ def flatten_result(target: str, result: dict) -> dict[str, str]:
         row["Country"] = _safe(nw.get("country"))
         row["CIDR"] = _safe(nw.get("cidr"))
         # Registration fields don't apply to IP targets
-        for col in ("Registrar", "Created", "Expires", "Domain Status", "Nameservers", "MX Hosts"):
+        for col in ("Registrar", "Created", "Expires", "Domain Status", "Nameservers", "MX Hosts", "M365 Tenant", "M365 Auth"):
             row[col] = "N/A"
 
     elif target_type == "domain":
@@ -111,6 +113,19 @@ def flatten_result(target: str, result: dict) -> dict[str, str]:
         mx_list = mx_data.get("mx") or []
         hosts = [str(m.get("host", "")) for m in mx_list if isinstance(m, dict)]
         row["MX Hosts"] = _join(hosts, 2)
+        ms = (result.get("tenant") or {}).get("microsoft") or {}
+        if ms.get("found"):
+            row["M365 Tenant"] = _safe(ms.get("tenant_id")) or "yes (no tenant ID)"
+            auth = _safe(ms.get("auth_type"))
+            if ms.get("auth_host"):
+                auth += f" -> {_safe(ms.get('auth_host'))}"
+            row["M365 Auth"] = auth
+        elif ms.get("consumer"):
+            row["M365 Tenant"] = "consumer (MSA)"
+        elif ms.get("error"):
+            row["M365 Tenant"] = "lookup failed"
+        elif ms:
+            row["M365 Tenant"] = "none"
         # Network data is available for domains via the resolved A record
         if nw and not nw.get("network_whois_error"):
             row["ASN"] = _safe(nw.get("asn"))

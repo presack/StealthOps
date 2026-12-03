@@ -236,6 +236,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("                                   on-demand providers (vl = Validin) are skipped; name them directly")
             print("    <provider> [target]            run single provider (uses last target if omitted)")
             print("    providers                      provider status, keys, aliases, and session usage")
+            print("    m365 [domain]                  Microsoft 365 tenant + Google Workspace check (free, no key)")
             print("")
             print(f"  {_h('Keys')}")
             print("    set-key [provider key]         add or update API key (no args = wizard)")
@@ -474,6 +475,42 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
 
         if cmd == "status":
             print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color))
+            print("")
+            continue
+
+        if cmd == "m365":
+            raw_target = refang(parts[1]) if len(parts) > 1 else (last_target or "")
+            if not raw_target:
+                print("usage: m365 <domain|email|url>")
+                print("")
+                continue
+            tenant_domain = raw_target.strip()
+            if "@" in tenant_domain and "://" not in tenant_domain:
+                tenant_domain = tenant_domain.rsplit("@", 1)[1]
+            tenant_domain = StealthQueryEngine._normalize_lookup_target(tenant_domain).strip(".").lower()
+            if not tenant_domain or StealthQueryEngine._is_ip(tenant_domain) or StealthQueryEngine._as_asn_num(tenant_domain):
+                print("m365: needs a domain (or an email/URL containing one)")
+                print("")
+                continue
+            try:
+                tenant_result = query_engine.tenant_lookup(tenant_domain)
+            except KeyboardInterrupt:
+                _print_interrupted()
+                continue
+            except Exception as exc:
+                print(f"error: {exc}")
+                print("")
+                continue
+            if emit_json:
+                import json as _json
+                print(_json.dumps(tenant_result, indent=2))
+            else:
+                from cloud_tenant import format_lines as _tenant_lines
+                from formatter import colorize_report
+                print(colorize_report(
+                    "\n".join([f"=== CLOUD TENANT ===  [{tenant_domain}]"] + _tenant_lines(tenant_result)),
+                    use_color,
+                ))
             print("")
             continue
 

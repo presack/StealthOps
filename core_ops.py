@@ -15,6 +15,7 @@ import dns.resolver
 import requests
 import whois
 
+import cloud_tenant
 from tor_engine import TorEngine
 
 DOH_TIMEOUT_SECONDS = 8
@@ -586,6 +587,64 @@ class StealthQueryEngine:
                     out[f"{key}_error"] = f"doh={self._short_error(doh_exc)}; resolver={self._short_error(dns_exc)}"
 
         return out
+
+    def _route_dns(self, name: str, rtype: str) -> list[str]:
+        """Single-record lookup honoring the routing mode (public → resolver;
+        stealth → DoH over Tor, resolver fallback only if non-Tor is allowed)."""
+        if self.config.route_mode == "public":
+            return self._resolver_query(name, rtype, lifetime=DNS_LIFETIME_SECONDS)
+        try:
+            return self._doh_query(name, rtype)
+        except Exception:
+            if self.config.block_non_tor:
+                raise
+            return self._resolver_query(name, rtype, lifetime=DNS_LIFETIME_SECONDS)
+
+    def tenant_probe(self, domain: str) -> dict[str, Any]:
+        """Network half of the cloud tenant section (Microsoft endpoints + CNAMEs).
+
+        Routed like header_inspect: Tor in stealth mode, direct in public mode or
+        when Tor is down and non-Tor traffic is allowed.
+        """
+        try:
+            proxies = self._proxies()
+        except RuntimeError as exc:
+            return {"domain": domain, "openid": {"error": self._short_error(exc)}, "realm": {}, "tor_routed": False}
+        return cloud_tenant.probe(domain, proxies, self._route_dns)
+
+    def tenant_lookup(self, domain: str, dns_data: dict[str, Any] | None = None, mx_data: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Standalone cloud tenant lookup (console `m365`). Fetches TXT/MX if not supplied."""
+        raw = self.tenant_probe(domain)
+        if dns_data is None:
+            try:
+                dns_data = {"txt": self._route_dns(domain, "TXT")}
+            except Exception:
+                dns_data = {"txt": []}
+        if mx_data is None:
+            mx_data = self.mx_lookup(domain)
+        tenant = cloud_tenant.build(raw, dns_data.get("txt", []), mx_data.get("mx", []))
+        return self._tenant_parent_fallback(domain, tenant)
+
+    def _tenant_parent_fallback(self, domain: str, tenant: dict[str, Any]) -> dict[str, Any]:
+        """Subdomain targets: if no tenant ID, use the registrable domain's tenant.
+
+        getuserrealm matches subdomains to the parent org, but the OpenID endpoint
+        only answers for verified domains, so www.example.com yields no tenant ID.
+        """
+        ms = tenant.get("microsoft") or {}
+        parent = self._guess_domain_from_host(domain)
+        if ms.get("tenant_id") or ms.get("consumer") or not parent or parent.lower() == domain.lower():
+            return tenant
+        parent_raw = self.tenant_probe(parent)
+        try:
+            parent_txt = self._route_dns(parent, "TXT")
+        except Exception:
+            parent_txt = []
+        parent_tenant = cloud_tenant.build(parent_raw, parent_txt, self.mx_lookup(parent).get("mx", []))
+        if parent_tenant["microsoft"].get("tenant_id"):
+            tenant["microsoft"] = parent_tenant["microsoft"]
+            tenant["microsoft"]["via_parent"] = parent
+        return tenant
 
     def mx_lookup(self, domain: str) -> dict[str, Any]:
         result: dict[str, Any] = {"domain": domain, "mx": []}
@@ -1729,8 +1788,10 @@ class StealthQueryEngine:
 
         emit({"address": address_data} if address_data else {})
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:
             dns_future = pool.submit(self.dns_lookup, dns_target) if not self._is_ip(dns_target) else None
+            # Cloud tenant (M365 / Google) — domain targets only; free + keyless.
+            tenant_future = pool.submit(self.tenant_probe, lookup_target) if not is_ip else None
             mx_future = pool.submit(self.mx_lookup, whois_target or dns_target) if not self._is_ip(whois_target or dns_target) else None
 
             def on_whois_retry(next_attempt: int, total_attempts: int, reason: str) -> None:
@@ -1767,6 +1828,8 @@ class StealthQueryEngine:
                 future_map[network_future] = "network_whois"
             if address_future:
                 future_map[address_future] = "address"
+            if tenant_future:
+                future_map[tenant_future] = "tenant_raw"
 
             if not header_future:
                 out["headers"] = {"url": target, "skipped": True}
@@ -1797,6 +1860,8 @@ class StealthQueryEngine:
                         out[key] = {"domain": dns_target, "mx_error": self._short_error(exc), "mx": []}
                     elif key == "network_whois":
                         out[key] = {"ip": network_ip, "network_whois_error": self._short_error(exc)}
+                    elif key == "tenant_raw":
+                        out[key] = {"domain": lookup_target, "openid": {"error": self._short_error(exc)}, "realm": {}}
                     elif key == "address":
                         out[key] = {
                             "query": lookup_target,
@@ -1808,7 +1873,8 @@ class StealthQueryEngine:
                     else:
                         out[key] = self._empty_dns_payload(dns_target)
                         out[key]["dns_error"] = self._short_error(exc)
-                emit(out)
+                if key != "tenant_raw":
+                    emit(out)
 
         dns_data = out.get("dns", self._empty_dns_payload(dns_target))
         mx_data = out.get("mx", {"domain": dns_target, "mx": []})
@@ -1876,6 +1942,10 @@ class StealthQueryEngine:
             "network_whois": network_whois_data,
             "headers": headers_data,
         }
+        tenant_raw = out.pop("tenant_raw", None)
+        if tenant_raw is not None:
+            tenant = cloud_tenant.build(tenant_raw, dns_data.get("txt", []), mx_data.get("mx", []))
+            final["tenant"] = self._tenant_parent_fallback(lookup_target, tenant)
         emit(final)
         return final
     @staticmethod
