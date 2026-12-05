@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 
 try:
     import readline  # noqa: F401  enables arrow-key history for input() on Linux
@@ -15,7 +16,14 @@ except ImportError:
     pass
 
 from _version import __version__
-from core_ops import QueryConfig, StealthQueryEngine, internet_available
+from core_ops import (
+    DEFAULT_ROUTE_MODE,
+    ROUTE_MODE_SUMMARY,
+    QueryConfig,
+    StealthQueryEngine,
+    internet_available,
+    normalize_route_mode,
+)
 from enrichment import EnrichmentManager, PROVIDER_ALIASES
 from formatter import (
     _c,
@@ -70,19 +78,26 @@ def render_status_lines(
     emit_json: bool,
     use_color: bool,
 ) -> str:
-    route = "Stealth" if query_engine.config.route_mode == "stealth" else "Public"
-    if query_engine.config.route_mode == "public":
-        tor_status = "Bypassed (Public Mode)"
+    mode = query_engine.config.route_mode
+    route = f"{mode.capitalize()} - {ROUTE_MODE_SUMMARY.get(mode, '')}"
+    tor_ok = tor_ok or tor_engine.is_verified()
+    if mode == "public":
+        tor_status = "Not used (Public Mode)"
     elif tor_ok:
         tor_status = f"Socks Proxy {tor_engine.socks_host}:{tor_engine.socks_port}"
+    elif tor_engine.is_warming():
+        tor_status = "Starting in background..."
+    elif mode == "stealth" and not tor_engine.last_error:
+        tor_status = "Standby (starts when headers are on)"
     else:
         err = truncate_text(tor_engine.last_error or "Unavailable")
         tor_status = f"Unavailable ({err})"
 
     block_mode = "On" if query_engine.config.block_non_tor else "Off"
     output_mode = "JSON" if emit_json else "Pretty"
-    route_disp = _c(use_color, route, "96" if route == "Stealth" else "93")
-    tor_disp = _c(use_color, tor_status, "92" if tor_ok and query_engine.config.route_mode == "stealth" else "93")
+    route_color = {"strict": "95", "stealth": "96"}.get(mode, "93")
+    route_disp = _c(use_color, route, route_color)
+    tor_disp = _c(use_color, tor_status, "92" if tor_ok and mode != "public" else "93")
     block_disp = _c(use_color, block_mode, "91" if block_mode == "On" else "90")
     output_disp = _c(use_color, output_mode, "95" if output_mode == "JSON" else "97")
 
@@ -123,7 +138,7 @@ def run_web_background(
 
 
 def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
-    route_mode = args.mode or "public"
+    route_mode = normalize_route_mode(args.mode, DEFAULT_ROUTE_MODE) or DEFAULT_ROUTE_MODE
     emit_json = bool(args.json)
     block_non_tor = bool(args.block_non_tor)
     include_headers = bool(args.headers)
@@ -135,9 +150,17 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
         message = tor_engine.manage_tor_runtime(force_update=True)
         print(f"[privacy] tor_runtime={message}")
 
-    tor_ok = tor_engine.ensure_tor() if route_mode == "stealth" else False
-    if route_mode == "stealth" and not tor_ok and not args.install_tor and not block_non_tor:
+    # Tor is only started when something will use it: strict always; stealth only
+    # once headers (the sole target-contact step) are on.
+    # Strict routes DNS through Tor, so it must be up before the first query
+    # (blocking).  Stealth only needs Tor for headers: warm it up in the
+    # background so it is ready by the time it's used — never prompts/downloads.
+    needs_tor = route_mode == "strict" or (route_mode == "stealth" and include_headers)
+    tor_ok = tor_engine.ensure_tor() if needs_tor else False
+    if needs_tor and not tor_ok and not args.install_tor and not block_non_tor:
         tor_ok = _maybe_prompt_install_tor(tor_engine)
+    elif route_mode == "stealth" and not needs_tor:
+        tor_engine.warm_up_async()
 
     query_engine = StealthQueryEngine(
         tor_engine,
@@ -153,6 +176,91 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
     web_process: subprocess.Popen | None = None
     last_target: str = ""
     session_history: dict[str, dict] = {}  # target -> result data, most recent last
+
+    # Background HTTP headers: when headers go through Tor, the report prints
+    # immediately and headers are fetched on a worker thread.  When they land
+    # they are merged into session history + cache and a notice is printed
+    # (right away if idle at the prompt, otherwise before the next prompt).
+    bg_lock = threading.Lock()
+    bg_pending: set[str] = set()
+    bg_notices: list[str] = []
+    at_prompt = False
+
+    def _headers_in_background() -> bool:
+        return include_headers and query_engine.uses_tor("target")
+
+    def _start_bg_headers(target_value: str, result_data: dict) -> None:
+        result_data["headers"] = {"url": target_value, "pending": True, "tor_routed": True}
+        with bg_lock:
+            if target_value in bg_pending:
+                return
+            bg_pending.add(target_value)
+
+        def work() -> None:
+            try:
+                fetched = query_engine.header_inspect(target_value)
+            except Exception as exc:  # pragma: no cover - network dependent
+                fetched = {"url": target_value, "header_error": str(exc), "tor_routed": True}
+            with bg_lock:
+                bg_pending.discard(target_value)
+                stored = session_history.get(target_value)
+                if stored is not None:
+                    stored["headers"] = fetched
+                hit = _cache_module.get(target_value, "full")
+                if hit is not None:
+                    cached_payload = dict(hit[0])
+                    cached_payload["headers"] = fetched
+                    _cache_module.put(target_value, "full", cached_payload)
+                state = "error" if fetched.get("header_error") else f"HTTP {fetched.get('status_code', '-')}"
+                notice = f"[headers] {target_value}: ready via Tor ({state}) - type 'headers' to view"
+                if at_prompt:
+                    sys.stdout.write(f"\n{notice}\nstealthops> ")
+                    sys.stdout.flush()
+                else:
+                    bg_notices.append(notice)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _run_query(target_value: str) -> tuple[int, dict | None]:
+        """execute_query, deferring Tor-routed headers to the background."""
+        background = _headers_in_background()
+        rc, result_data = execute_query(
+            query_engine, target_value, emit_json,
+            use_color=use_color, include_headers=include_headers and not background,
+            enrichment_manager=enrichment_manager, enrichment_selection=enrich_selection,
+            headers_pending=background,
+        )
+        if rc == 0 and result_data and background:
+            _start_bg_headers(target_value, result_data)
+        return rc, result_data
+
+    def _refresh_cached_headers(target_value: str, cached_data: dict) -> dict:
+        """Cached result without headers while headers are on: fetch them."""
+        if not (include_headers and cached_data.get("headers", {}).get("skipped")):
+            return cached_data
+        cached_data = dict(cached_data)
+        if _headers_in_background():
+            _start_bg_headers(target_value, cached_data)
+        else:
+            cached_data["headers"] = query_engine.header_inspect(target_value)
+            _cache_module.put(target_value, "full", cached_data)
+        return cached_data
+
+    def _ensure_tor_for_mode() -> bool:
+        mode = query_engine.config.route_mode
+        if mode == "public":
+            return False
+        if mode == "stealth" and not include_headers:
+            tor_engine.warm_up_async()
+            return False
+        if mode == "stealth" and (tor_engine.is_warming() or tor_engine.is_verified()):
+            # Don't block the prompt: header fetches already run on a worker
+            # thread and wait for the warm-up themselves.
+            return tor_engine.is_verified()
+        ok = tor_engine.ensure_tor()
+        if not ok and not query_engine.config.block_non_tor:
+            ok = _maybe_prompt_install_tor(tor_engine)
+        return ok
 
     def _print_interrupted() -> None:
         sys.stderr.write("\r" + " " * 40 + "\r")
@@ -177,7 +285,16 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
         web_process = None
 
     while True:
+        with bg_lock:
+            pending_notices = list(bg_notices)
+            bg_notices.clear()
+        for pending_notice in pending_notices:
+            print(pending_notice)
+        if pending_notices:
+            print("")
         try:
+            with bg_lock:
+                at_prompt = True
             raw_in = input("stealthops> ")
         except EOFError:
             shutdown_web()
@@ -186,6 +303,9 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
         except KeyboardInterrupt:
             print("")
             continue
+        finally:
+            with bg_lock:
+                at_prompt = False
 
         if "\x0c" in raw_in and raw_in.replace("\x0c", "").strip() == "":
             os.system("cls" if os.name == "nt" else "clear")
@@ -244,13 +364,17 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("")
             print(f"  {_h('Output')}")
             print("    json <on|off>                  toggle JSON output")
-            print("    headers <on|off>               toggle HTTP header inspection")
+            print("    headers <on|off>               toggle HTTP header inspection (contacts the target)")
+            print("    headers [target]               show headers for last/given target (background via Tor)")
             print("    report [target] [path]         save PDF report (default: ~/Downloads)")
             print("    bulk [target,target,...]       triage indicators to CSV — inline list, file path, or paste mode")
             print("")
             print(f"  {_h('Routing')}")
-            print("    mode <stealth|public>          switch routing mode")
-            print("    block <on|off>                 block non-Tor traffic")
+            print("    mode <public|stealth|strict>   switch routing mode:")
+            print("                                     public  - everything direct (DNS via DoH)")
+            print("                                     stealth - target contact (headers) via Tor; rest direct [default]")
+            print("                                     strict  - target, DNS, RDAP and lookups via Tor; slower")
+            print("    block <on|off>                 fail Tor-routed steps instead of falling back to direct")
             print("    tor install|status             Tor runtime management")
             print("")
             print(f"  {_h('Session')}")
@@ -523,11 +647,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             _cache_hit = _cache_module.get(target, "full")
             if _cache_hit is not None:
                 _cached_data, _cached_ts = _cache_hit
-                if include_headers and _cached_data.get("headers", {}).get("skipped"):
-                    _headers_result = query_engine.header_inspect(target)
-                    _cached_data = dict(_cached_data)
-                    _cached_data["headers"] = _headers_result
-                    _cache_module.put(target, "full", _cached_data)
+                _cached_data = _refresh_cached_headers(target, _cached_data)
                 if emit_json:
                     import json as _json
                     print(_json.dumps(_cached_data, indent=2))
@@ -545,11 +665,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 print("")
                 continue
             try:
-                rc, _result = execute_query(
-                    query_engine, target, emit_json,
-                    use_color=use_color, include_headers=include_headers,
-                    enrichment_manager=enrichment_manager, enrichment_selection=enrich_selection,
-                )
+                rc, _result = _run_query(target)
             except KeyboardInterrupt:
                 _print_interrupted()
                 continue
@@ -602,18 +718,16 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             continue
 
         if cmd == "mode":
-            if len(parts) != 2 or parts[1].lower() not in {"stealth", "public"}:
-                print("usage: mode <stealth|public>")
+            new_mode = normalize_route_mode(parts[1]) if len(parts) == 2 else None
+            if new_mode is None:
+                print("usage: mode <public|stealth|strict>")
+                for name, summary in ROUTE_MODE_SUMMARY.items():
+                    print(f"  {name:<8} {summary}")
                 print("")
                 continue
-            route_mode = parts[1].lower()
+            route_mode = new_mode
             query_engine.config.route_mode = route_mode
-            if route_mode == "stealth":
-                tor_ok = tor_engine.ensure_tor()
-                if not tor_ok and not query_engine.config.block_non_tor:
-                    tor_ok = _maybe_prompt_install_tor(tor_engine)
-            else:
-                tor_ok = False
+            tor_ok = _ensure_tor_for_mode()
             print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color))
             print("")
             continue
@@ -632,10 +746,10 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                     _print_interrupted()
                     continue
                 print(f"[privacy] tor_runtime={message}")
-                tor_ok = tor_engine.ensure_tor() if query_engine.config.route_mode == "stealth" else False
+                tor_ok = tor_engine.ensure_tor() if query_engine.config.route_mode != "public" else False
                 print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color))
             else:
-                if query_engine.config.route_mode == "stealth":
+                if query_engine.config.route_mode != "public":
                     tor_ok = tor_engine.ensure_tor()
                 print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color))
                 if tor_engine.last_update_message:
@@ -667,12 +781,42 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             continue
 
         if cmd == "headers":
-            if len(parts) != 2 or parts[1].lower() not in {"on", "off"}:
-                print("usage: headers <on|off>")
+            arg = parts[1].lower() if len(parts) == 2 else ""
+            if arg in {"on", "off"}:
+                include_headers = arg == "on"
+                route_note = " (fetched via Tor in the background)" if _headers_in_background() else ""
+                print(f"http headers: {'on' if include_headers else 'off'}{route_note}")
+                if include_headers and query_engine.config.route_mode != "public" and not tor_ok:
+                    tor_ok = _ensure_tor_for_mode()
+                    if not tor_ok and tor_engine.is_warming():
+                        print("[privacy] Tor is starting in the background; header fetches will wait for it")
+                    elif not tor_ok:
+                        print(f"[privacy] notice=Tor unavailable: {tor_engine.last_error or 'unknown'}")
                 print("")
                 continue
-            include_headers = parts[1].lower() == "on"
-            print(f"http headers: {'on' if include_headers else 'off'}")
+            if len(parts) > 2:
+                print("usage: headers <on|off>  |  headers [target]")
+                print("")
+                continue
+            show_target = refang(parts[1]) if len(parts) == 2 else last_target
+            if not show_target:
+                print("usage: headers <on|off>  |  headers [target]  (run a query first)")
+                print("")
+                continue
+            with bg_lock:
+                is_pending = show_target in bg_pending
+                stored_headers = dict((session_history.get(show_target) or {}).get("headers") or {})
+            if is_pending:
+                print(f"[headers] {show_target}: still fetching via Tor - try again shortly")
+            elif not stored_headers or stored_headers.get("skipped"):
+                print(f"[headers] {show_target}: not fetched - turn on with 'headers on' and re-run the query")
+            else:
+                from formatter import format_headers_section, colorize_report
+                if emit_json:
+                    import json as _json
+                    print(_json.dumps(stored_headers, indent=2))
+                else:
+                    print(colorize_report("\n".join(format_headers_section(stored_headers)), use_color))
             print("")
             continue
 
@@ -683,11 +827,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 continue
             target = last_target
             try:
-                rc, _result = execute_query(
-                    query_engine, target, emit_json,
-                    use_color=use_color, include_headers=include_headers,
-                    enrichment_manager=enrichment_manager, enrichment_selection=enrich_selection,
-                )
+                rc, _result = _run_query(target)
             except KeyboardInterrupt:
                 _print_interrupted()
                 continue
@@ -862,11 +1002,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             _cache_hit = _cache_module.get(shorthand_target, "full")
             if _cache_hit is not None:
                 _cached_data, _cached_ts = _cache_hit
-                if include_headers and _cached_data.get("headers", {}).get("skipped"):
-                    _headers_result = query_engine.header_inspect(shorthand_target)
-                    _cached_data = dict(_cached_data)
-                    _cached_data["headers"] = _headers_result
-                    _cache_module.put(shorthand_target, "full", _cached_data)
+                _cached_data = _refresh_cached_headers(shorthand_target, _cached_data)
                 if emit_json:
                     import json as _json
                     print(_json.dumps(_cached_data, indent=2))
@@ -884,11 +1020,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 print("")
                 continue
             try:
-                rc, _result = execute_query(
-                    query_engine, shorthand_target, emit_json,
-                    use_color=use_color, include_headers=include_headers,
-                    enrichment_manager=enrichment_manager, enrichment_selection=enrich_selection,
-                )
+                rc, _result = _run_query(shorthand_target)
             except KeyboardInterrupt:
                 _print_interrupted()
                 continue

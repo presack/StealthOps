@@ -254,12 +254,15 @@ def build(raw: dict[str, Any], txt: list[Any], mx: list[dict[str, Any]]) -> dict
     if tokens:
         google["site_verification"] = tokens
 
-    return {
+    out = {
         "domain": domain,
         "microsoft": ms,
         "google": google,
         "tor_routed": bool(raw.get("tor_routed")),
     }
+    if raw.get("route_warning"):
+        out["route_warning"] = str(raw["route_warning"])
+    return out
 
 
 def format_lines(section: dict[str, Any]) -> list[str]:
@@ -302,4 +305,8 @@ def format_lines(section: dict[str, Any]) -> list[str]:
         lines.append("Google Workspace: no signals")
     if google.get("site_verification"):
         lines.append(f"  Site Verification: {', '.join(google['site_verification'])}")
+    if section.get("tor_routed"):
+        lines.append("Route: via Tor")
+    if section.get("route_warning"):
+        lines.append(f"Route Warning: {section['route_warning']}")
     return lines

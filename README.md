@@ -76,8 +76,11 @@ set-key                       interactive API key setup wizard
 set-key virustotal <key>      set a key directly
 
 # Routing
-mode stealth                  route through Tor
-mode public                   direct route
+mode stealth                  target contact (headers) via Tor, rest direct (default)
+mode strict                   target, DNS, RDAP and lookups via Tor (slower)
+mode public                   everything direct
+headers on                    fetch HTTP headers (contacts the target; via Tor in stealth/strict)
+headers                       show headers for the last target (fetched in the background)
 
 # Other
 help                          grouped command reference
@@ -88,7 +91,7 @@ web                           launch web server in background
 
 ### Cloud tenant discovery (Microsoft 365 / Google Workspace)
 
-Every domain or URL query includes a **Cloud tenant** section — free, no API key, routed through Tor in stealth mode:
+Every domain or URL query includes a **Cloud tenant** section — free, no API key, routed through Tor in strict mode:
 
 - **Microsoft 365 / Entra ID** — tenant ID, organization name, initial `*.onmicrosoft.com` domain (from DKIM), Managed vs Federated sign-in and the federated identity provider host (ADFS, Okta, Ping…), and cloud (Commercial, GCC, GCC High, DoD, China).
 - **Google Workspace** — detected from MX and SPF; `google-site-verification` tokens are listed as pivot values.
@@ -112,7 +115,8 @@ Microsoft 365 / Entra: tenant found
 ```
 stealthops 8.8.8.8
 stealthops example.com --enrich all
-stealthops example.com --mode stealth
+stealthops example.com --headers          # headers fetched via Tor (default stealth mode)
+stealthops example.com --mode strict
 stealthops 8.8.8.8 --enrich vt,shodan --json
 stealthops --web
 stealthops --providers
@@ -129,7 +133,7 @@ stealthops --update
 stealthops --web
 ```
 
-Opens at `http://127.0.0.1:5000`. Select enrichment providers via checkboxes, toggle stealth mode, and download PDF reports — all from the browser. Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
+Opens at `http://127.0.0.1:5000`. Select enrichment providers via checkboxes, switch between Public / Stealth / Strict routing, and download PDF reports — all from the browser. Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
 
 ---
 
@@ -192,15 +196,34 @@ Keys are stored in `%LOCALAPPDATA%\StealthOps\keys.env` (Windows) or `~/.config/
 
 ---
 
-## Stealth mode (Tor)
+## Routing modes (Tor)
 
-In stealth mode, all queries are routed through Tor and DNS is resolved via DNS-over-HTTPS through the Tor SOCKS5 proxy — no direct connections from your host.
+Tor only adds privacy where it hides you from someone who would otherwise see your IP. StealthOps routes each kind of traffic based on **who can see it**:
+
+| Traffic | Who sees your IP | `public` | `stealth` (default) | `strict` |
+|---|---|---|---|---|
+| HTTP headers (`--headers` / `headers on`) | **The target's own server** | direct | **Tor** | **Tor** |
+| DNS lookups | Cloudflare's resolver — never the target's nameservers | DoH direct | DoH direct | DoH via Tor |
+| RDAP / WHOIS | Registries and RIRs (ARIN, RIPE, Verisign…) | direct | direct | Tor (RDAP only) |
+| Cloud tenant (Microsoft) | Microsoft | direct | direct | Tor |
+| Enrichment APIs | The provider — your API key identifies you anyway | direct | direct | direct |
+
+- **DNS is always DNS-over-HTTPS**, so your local network and ISP never see plaintext lookups. Plain DNS is used only as a flagged fallback if DoH is unreachable.
+- **`stealth`** keeps queries fast (a full lookup takes about 2 seconds) and only sends target contact through Tor. In the console, Tor-routed headers are fetched **in the background**: the report prints immediately and a notice appears when headers are ready (`headers` to view). The web dashboard fills the headers panel in automatically.
+- **`strict`** routes everything that can go through Tor (about 4 seconds per lookup). Port-43 WHOIS can't be proxied, so strict mode uses RDAP only. RDAP is queried at the registry itself (via the IANA bootstrap file) because the `rdap.org` redirector often blocks Tor exits.
+- **Tor starts automatically in the background** when the console or web dashboard launches in stealth mode, so it's ready before you need it. It never downloads anything on its own; if Tor isn't installed you're prompted when you first need it. Strict mode waits for Tor at startup, since DNS goes through it. Single-shot CLI runs start Tor only when that run uses it. A Tor that StealthOps launches exits when StealthOps exits.
+- **Tor unavailable?** Tor-routed steps fall back to direct and say so (`non-tor fallback used`). With `--block-non-tor` / `block on` they fail instead.
+- Many sites challenge or block Tor exits; when headers look like a challenge page the report flags it.
 
 ```
-stealthops --install-tor          # install managed Tor runtime
-stealthops example.com --mode stealth
-stealthops --console              # then: mode stealth
+stealthops --install-tor                    # install managed Tor runtime
+stealthops example.com --headers            # stealth (default): headers via Tor
+stealthops example.com --mode strict        # everything possible via Tor
+stealthops example.com --mode public        # all direct
+stealthops --console                        # then: mode public|stealth|strict
 ```
+
+`stealth-all` is accepted as an alias for `strict`.
 
 Tor discovery order: `TOR_PATH` env var → managed runtime → bundled → system PATH.
 

@@ -7,12 +7,14 @@ from datetime import datetime
 import ipaddress
 import re
 import socket
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import urlparse
 
 import dns.resolver
 import requests
+import requests.adapters
 import whois
 
 import cloud_tenant
@@ -49,41 +51,180 @@ class QueryConfig:
     route_mode: str = "stealth"
 
 
+# ---------------------------------------------------------------------------
+# Routing policy
+# ---------------------------------------------------------------------------
+# Every network call belongs to a traffic category; each route mode decides
+# which categories go through Tor.  Everything else goes direct (DNS is always
+# DNS-over-HTTPS, so the local network / ISP never sees plaintext lookups).
+#
+#   target      connects to target-controlled infrastructure (HTTP header fetch)
+#               -> the only step where the target itself can see your IP
+#   dns         DoH to Cloudflare; the target's nameservers only ever see the
+#               resolver, so Tor here only hides you from Cloudflare
+#   registry    RDAP / WHOIS registries and RIRs (ARIN, RIPE, registrars)
+#   thirdparty  other keyless third-party lookups (Microsoft tenant discovery)
+#
+# Keyed enrichment APIs are always direct: the API key identifies you anyway.
+ROUTE_MODES = ("public", "stealth", "strict")
+DEFAULT_ROUTE_MODE = "stealth"
+TOR_CATEGORIES: dict[str, frozenset[str]] = {
+    "public": frozenset(),
+    "stealth": frozenset({"target"}),
+    "strict": frozenset({"target", "dns", "registry", "thirdparty"}),
+}
+ROUTE_MODE_SUMMARY = {
+    "public": "everything direct (DNS via DoH)",
+    "stealth": "target contact via Tor; DNS/RDAP/APIs direct",
+    "strict": "target, DNS, RDAP and lookups via Tor; APIs direct",
+}
+_ROUTE_MODE_ALIASES = {
+    "stealth-all": "strict", "stealth_all": "strict", "all": "strict",
+    "stealth-active": "stealth", "stealth_active": "stealth", "active": "stealth",
+    "direct": "public",
+}
+
+
+def normalize_route_mode(value: Any, default: str | None = None) -> str | None:
+    """Map user input (incl. aliases like 'stealth-all') to a route mode, or default."""
+    text = str(value or "").strip().lower()
+    text = _ROUTE_MODE_ALIASES.get(text, text)
+    return text if text in ROUTE_MODES else default
+
+
+class DnsNameError(Exception):
+    """Authoritative NXDOMAIN — not a transport failure, so never retried."""
+
+
+_DOH_URL = "https://cloudflare-dns.com/dns-query"
+_DNS_TYPE_CODES = {
+    "A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "PTR": 12, "MX": 15, "TXT": 16, "AAAA": 28, "CAA": 257,
+}
+
+
 class StealthQueryEngine:
     def __init__(self, tor_engine: TorEngine, config: QueryConfig | None = None) -> None:
         self.tor_engine = tor_engine
         self.config = config or QueryConfig()
+        self.config.route_mode = normalize_route_mode(self.config.route_mode, DEFAULT_ROUTE_MODE) or DEFAULT_ROUTE_MODE
         self._network_whois_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._doh_sessions: dict[bool, requests.Session] = {}
+        self._doh_lock = threading.Lock()
 
-    def _proxies(self) -> dict[str, str] | None:
-        if self.config.route_mode == "public":
+    # -- routing ----------------------------------------------------------
+
+    def uses_tor(self, category: str) -> bool:
+        """True if this route mode sends *category* traffic through Tor."""
+        return category in TOR_CATEGORIES.get(self.config.route_mode, frozenset())
+
+    def _proxies_for(self, category: str) -> dict[str, str] | None:
+        """Tor proxies for a category, or None for direct.
+
+        Raises RuntimeError when the category must use Tor, Tor is down, and
+        Block Non-Tor is on.  With Block Non-Tor off, a dead Tor falls back to
+        direct (callers flag this with a "non-tor fallback used" warning).
+        """
+        if not self.uses_tor(category):
             return None
-
-        if self.tor_engine.verify_circuit():
+        if self.tor_engine.verify_circuit(cached=True):
             proxy = self.tor_engine.proxy_url
             return {"http": proxy, "https": proxy}
-
         if self.config.block_non_tor:
             raise RuntimeError("Tor routing required but unavailable (Block Non-Tor Traffic enabled)")
         return None
 
-    def _doh_query(self, domain: str, record_type: str) -> list[str]:
-        proxies = self._proxies()
-        if not proxies:
-            raise RuntimeError("DoH query over Tor unavailable")
+    def _proxies(self) -> dict[str, str] | None:
+        """Back-compat: proxies for target-facing traffic."""
+        return self._proxies_for("target")
 
-        response = requests.get(
-            "https://cloudflare-dns.com/dns-query",
-            params={"name": domain, "type": record_type},
+    def _tor_failed(self) -> None:
+        """A Tor-routed request failed: force a fresh circuit check next time."""
+        try:
+            self.tor_engine.invalidate_verification()
+        except Exception:
+            pass
+
+    # -- DNS (always DoH; Tor only when the mode routes "dns") ---------------
+
+    def _doh_session(self, tor: bool) -> requests.Session:
+        """Keep-alive session per route so repeated DoH queries reuse one TLS
+        connection (and, over Tor, one circuit) instead of reconnecting."""
+        with self._doh_lock:
+            session = self._doh_sessions.get(tor)
+            if session is None:
+                session = requests.Session()
+                adapter = requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=16)
+                session.mount("https://", adapter)
+                self._doh_sessions[tor] = session
+            return session
+
+    def _doh_answers(self, name: str, record_type: str, proxies: dict[str, str] | None) -> list[dict[str, Any]]:
+        response = self._doh_session(bool(proxies)).get(
+            _DOH_URL,
+            params={"name": name, "type": record_type},
             headers={"accept": "application/dns-json"},
             proxies=proxies,
             timeout=DOH_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
         payload = response.json()
-
+        if payload.get("Status") == 3:
+            raise DnsNameError(f"NXDOMAIN: {name} does not exist")
         answers = payload.get("Answer", [])
-        return [str(item.get("data", "")).rstrip(".") for item in answers if item.get("data")]
+        return [a for a in answers if isinstance(a, dict)]
+
+    def _dns_answers(self, name: str, record_type: str) -> tuple[list[dict[str, Any]], str | None]:
+        """Resolve with fallbacks: DoH via Tor (if routed) -> DoH direct -> UDP resolver.
+
+        Returns (answers, warning).  Answers are DoH-style dicts
+        {"name", "type", "data"}; CNAME chain entries are included.
+        """
+        warning: str | None = None
+        if self.uses_tor("dns"):
+            proxies = self._proxies_for("dns")  # raises if Tor required + blocked
+            if proxies:
+                try:
+                    return self._doh_answers(name, record_type, proxies), None
+                except DnsNameError:
+                    raise
+                except Exception:
+                    self._tor_failed()
+                    if self.config.block_non_tor:
+                        raise
+            warning = "non-tor fallback used"
+        try:
+            return self._doh_answers(name, record_type, None), warning
+        except DnsNameError:
+            raise
+        except Exception as doh_exc:
+            if self.uses_tor("dns") and self.config.block_non_tor:
+                raise
+            try:
+                values = self._resolver_query(name, record_type, lifetime=DNS_LIFETIME_SECONDS)
+            except dns.resolver.NXDOMAIN as exc:
+                raise DnsNameError(f"NXDOMAIN: {name} does not exist") from exc
+            except Exception as dns_exc:
+                raise RuntimeError(
+                    f"doh={self._short_error(doh_exc)}; resolver={self._short_error(dns_exc)}"
+                ) from dns_exc
+            code = _DNS_TYPE_CODES.get(record_type.upper(), 0)
+            answers = [{"name": name, "type": code, "data": v} for v in values]
+            return answers, "DoH unavailable; plain DNS fallback used"
+
+    def _dns(self, name: str, record_type: str) -> tuple[list[str], str | None]:
+        """Values of exactly *record_type* (CNAME chain entries filtered out)."""
+        answers, warning = self._dns_answers(name, record_type)
+        code = _DNS_TYPE_CODES.get(record_type.upper())
+        values = [
+            str(a.get("data", "")).rstrip(".")
+            for a in answers
+            if a.get("data") and (code is None or a.get("type") == code)
+        ]
+        return values, warning
+
+    def _doh_query(self, domain: str, record_type: str) -> list[str]:
+        """Back-compat single-call DNS lookup honoring the routing mode."""
+        return self._dns(domain, record_type)[0]
 
     def _resolver_fallback(self) -> dns.resolver.Resolver:
         resolver = dns.resolver.Resolver(configure=True)
@@ -544,26 +685,9 @@ class StealthQueryEngine:
         return "\n".join(lines).strip()
 
     def dns_lookup(self, domain: str) -> dict[str, Any]:
+        """All record types in parallel over DoH (routing per mode, see _dns_answers)."""
         out = self._empty_dns_payload(domain)
-
-        # In public mode, avoid Tor-first DoH attempts and query resolver directly.
-        if self.config.route_mode == "public":
-            for rtype, key in (
-                ("A", "a"),
-                ("AAAA", "aaaa"),
-                ("NS", "ns"),
-                ("TXT", "txt"),
-                ("CNAME", "cname"),
-                ("CAA", "caa"),
-                ("SOA", "soa"),
-            ):
-                try:
-                    out[key] = self._resolver_query(domain, rtype, lifetime=DNS_LIFETIME_SECONDS)
-                except Exception as dns_exc:
-                    out[f"{key}_error"] = self._short_error(dns_exc)
-            return out
-
-        for rtype, key in (
+        record_types = (
             ("A", "a"),
             ("AAAA", "aaaa"),
             ("NS", "ns"),
@@ -571,46 +695,45 @@ class StealthQueryEngine:
             ("CNAME", "cname"),
             ("CAA", "caa"),
             ("SOA", "soa"),
-        ):
-            try:
-                out[key] = self._doh_query(domain, rtype)
-            except Exception as doh_exc:
-                if self.config.block_non_tor:
-                    out[f"{key}_error"] = self._short_error(doh_exc)
-                    continue
-
-                # Controlled fallback when user allows non-Tor traffic.
+        )
+        with ThreadPoolExecutor(max_workers=len(record_types)) as pool:
+            futures = {pool.submit(self._dns, domain, rtype): key for rtype, key in record_types}
+            for future, key in futures.items():
                 try:
-                    out[key] = self._resolver_query(domain, rtype, lifetime=DNS_LIFETIME_SECONDS)
-                    out[f"{key}_warning"] = "non-tor fallback used"
-                except Exception as dns_exc:
-                    out[f"{key}_error"] = f"doh={self._short_error(doh_exc)}; resolver={self._short_error(dns_exc)}"
-
+                    values, warning = future.result()
+                    out[key] = values
+                    if warning:
+                        out[f"{key}_warning"] = warning
+                except DnsNameError as exc:
+                    out[f"{key}_error"] = str(exc)
+                except Exception as exc:
+                    out[f"{key}_error"] = self._short_error(exc)
         return out
 
     def _route_dns(self, name: str, rtype: str) -> list[str]:
-        """Single-record lookup honoring the routing mode (public → resolver;
-        stealth → DoH over Tor, resolver fallback only if non-Tor is allowed)."""
-        if self.config.route_mode == "public":
-            return self._resolver_query(name, rtype, lifetime=DNS_LIFETIME_SECONDS)
-        try:
-            return self._doh_query(name, rtype)
-        except Exception:
-            if self.config.block_non_tor:
-                raise
-            return self._resolver_query(name, rtype, lifetime=DNS_LIFETIME_SECONDS)
+        """Single-record lookup honoring the routing mode (raises on failure)."""
+        return self._dns(name, rtype)[0]
 
     def tenant_probe(self, domain: str) -> dict[str, Any]:
         """Network half of the cloud tenant section (Microsoft endpoints + CNAMEs).
 
-        Routed like header_inspect: Tor in stealth mode, direct in public mode or
-        when Tor is down and non-Tor traffic is allowed.
+        Microsoft calls use the "thirdparty" route (Tor only in strict mode);
+        the CNAME lookups use the "dns" route.
         """
         try:
-            proxies = self._proxies()
+            proxies = self._proxies_for("thirdparty")
         except RuntimeError as exc:
             return {"domain": domain, "openid": {"error": self._short_error(exc)}, "realm": {}, "tor_routed": False}
-        return cloud_tenant.probe(domain, proxies, self._route_dns)
+        raw = cloud_tenant.probe(domain, proxies, self._route_dns)
+        if proxies and (raw.get("openid") or {}).get("error") and (raw.get("realm") or {}).get("error"):
+            # Both Microsoft calls failed over Tor (exit blocked?) — retry direct if allowed.
+            self._tor_failed()
+            if not self.config.block_non_tor:
+                raw = cloud_tenant.probe(domain, None, self._route_dns)
+                raw["route_warning"] = "tor blocked/unavailable for Microsoft; direct fallback used"
+        elif self.uses_tor("thirdparty") and not proxies:
+            raw["route_warning"] = "non-tor fallback used"
+        return raw
 
     def tenant_lookup(self, domain: str, dns_data: dict[str, Any] | None = None, mx_data: dict[str, Any] | None = None) -> dict[str, Any]:
         """Standalone cloud tenant lookup (console `m365`). Fetches TXT/MX if not supplied."""
@@ -648,53 +771,67 @@ class StealthQueryEngine:
 
     def mx_lookup(self, domain: str) -> dict[str, Any]:
         result: dict[str, Any] = {"domain": domain, "mx": []}
-
-        if self.config.route_mode == "public":
-            try:
-                answers = self._resolver_fallback().resolve(domain, "MX", lifetime=MX_LIFETIME_SECONDS)
-                result["mx"] = [
-                    {"priority": r.preference, "host": str(r.exchange).rstrip(".")}
-                    for r in sorted(answers, key=lambda x: x.preference)
-                ]
-            except dns.resolver.NoAnswer:
-                result["mx"] = []
-            except Exception as dns_exc:
-                result["mx_error"] = self._short_error(dns_exc)
-            return result
-
         try:
-            records = self._doh_query(domain, "MX")
-            parsed = []
-            for record in records:
-                parts = record.split(maxsplit=1)
-                if len(parts) == 2 and parts[0].isdigit():
-                    parsed.append({"priority": int(parts[0]), "host": parts[1].rstrip(".")})
-                else:
-                    parsed.append({"priority": None, "host": record})
-            result["mx"] = sorted(
-                parsed,
-                key=lambda item: item["priority"] if item["priority"] is not None else 65535,
-            )
+            records, warning = self._dns(domain, "MX")
+        except DnsNameError as exc:
+            result["mx_error"] = str(exc)
             return result
-        except Exception as doh_exc:
-            if self.config.block_non_tor:
-                result["mx_error"] = self._short_error(doh_exc)
-                return result
-
-        try:
-            answers = self._resolver_fallback().resolve(domain, "MX", lifetime=MX_LIFETIME_SECONDS)
-            result["mx"] = [
-                {"priority": r.preference, "host": str(r.exchange).rstrip(".")}
-                for r in sorted(answers, key=lambda x: x.preference)
-            ]
-            result["mx_warning"] = "non-tor fallback used"
-        except dns.resolver.NoAnswer:
-            result["mx"] = []
-            result["mx_warning"] = "non-tor fallback used"
-        except Exception as dns_exc:
-            result["mx_error"] = self._short_error(dns_exc)
-
+        except Exception as exc:
+            result["mx_error"] = self._short_error(exc)
+            return result
+        parsed = []
+        for record in records:
+            parts = record.split(maxsplit=1)
+            if len(parts) == 2 and parts[0].isdigit():
+                parsed.append({"priority": int(parts[0]), "host": parts[1].rstrip(".")})
+            else:
+                parsed.append({"priority": None, "host": record})
+        result["mx"] = sorted(
+            parsed,
+            key=lambda item: item["priority"] if item["priority"] is not None else 65535,
+        )
+        if warning:
+            result["mx_warning"] = warning
         return result
+
+    # -- registries (RDAP / WHOIS) ----------------------------------------
+
+    _RDAP_HEADERS = {"accept": "application/rdap+json, application/json"}
+
+    def _registry_get(self, url: str, timeout: Any) -> tuple[requests.Response, str | None]:
+        """GET an RDAP URL on the "registry" route.
+
+        Over Tor, a transport failure or a 403/429 (RDAP servers often block Tor
+        exits) falls back to direct unless Block Non-Tor is on.  Returns
+        (response, warning); raises on hard failure.
+        """
+        proxies = self._proxies_for("registry")  # raises if Tor required + blocked
+        if proxies:
+            try:
+                response = requests.get(url, headers=self._RDAP_HEADERS, proxies=proxies, timeout=timeout)
+                if response.status_code not in (403, 429) or self.config.block_non_tor:
+                    return response, None
+            except Exception:
+                self._tor_failed()
+                if self.config.block_non_tor:
+                    raise
+            warning = "tor blocked/unavailable for RDAP; direct fallback used"
+        else:
+            warning = "non-tor fallback used" if self.uses_tor("registry") else None
+        response = requests.get(url, headers=self._RDAP_HEADERS, proxies=None, timeout=timeout)
+        return response, warning
+
+    def _port43_allowed(self) -> bool:
+        """python-whois speaks raw TCP/43 and cannot use SOCKS, so in modes that
+        route registries through Tor it is skipped — unless Tor is down and
+        Block Non-Tor is off (then everything is already falling back to direct)."""
+        if not self.uses_tor("registry"):
+            return True
+        if self.config.block_non_tor:
+            return False
+        return not self.tor_engine.verify_circuit(cached=True)
+
+    PORT43_SKIPPED_NOTE = "port-43 WHOIS skipped in strict mode (cannot be routed through Tor); RDAP only"
 
     def whois_lookup(
         self,
@@ -707,9 +844,20 @@ class StealthQueryEngine:
         # retains org name, state, and country.  When RDAP already succeeded, skip
         # retries on port-43 so a blocked firewall rule fails fast.
         whois_domain = self._guess_domain_from_host(domain) if domain and not self._is_ip(domain) else domain
-        rdap_first = self._domain_rdap_lookup(whois_domain)
+        try:
+            rdap_first = self._domain_rdap_lookup(whois_domain)
+        except RuntimeError as exc:  # Tor required + unavailable
+            return {"domain": whois_domain, "whois_error": self._short_error(exc)}
 
-        # python-whois does not support SOCKS directly; this remains best-effort.
+        if not self._port43_allowed():
+            if rdap_first:
+                rdap_first["whois_warning"] = "; ".join(
+                    w for w in (rdap_first.get("whois_warning"), self.PORT43_SKIPPED_NOTE) if w
+                )
+                return rdap_first
+            return {"domain": whois_domain, "whois_error": f"RDAP returned no data; {self.PORT43_SKIPPED_NOTE}"}
+
+        # python-whois does not support SOCKS; only reached when port 43 is allowed.
         max_attempts = 1 if rdap_first else WHOIS_RETRY_MAX_ATTEMPTS
         data = None
         last_exc: Exception | None = None
@@ -817,25 +965,58 @@ class StealthQueryEngine:
                 return str(event.get("eventDate", "")).strip()
         return ""
 
-    @classmethod
-    def _domain_rdap_lookup(cls, domain: str) -> dict[str, Any] | None:
-        urls = [
-            f"https://rdap.org/domain/{domain}",
-        ]
+    _RDAP_BOOTSTRAP_URL = "https://data.iana.org/rdap/dns.json"
+    _rdap_bootstrap: dict[str, str] | None = None  # tld -> base URL (class-wide cache)
+    _rdap_bootstrap_lock = threading.Lock()
+
+    def _rdap_registry_base(self, domain: str) -> str:
+        """Registry RDAP base URL for the domain's TLD via the IANA bootstrap file.
+
+        Querying the registry directly (instead of the rdap.org redirector, which is
+        Cloudflare-fronted and often 403s Tor exits) keeps strict mode on Tor.
+        """
+        cls = type(self)
+        with cls._rdap_bootstrap_lock:
+            table = cls._rdap_bootstrap
+        if table is None:
+            table = {}
+            try:
+                response, _ = self._registry_get(self._RDAP_BOOTSTRAP_URL, RDAP_DOMAIN_TIMEOUT_SECONDS)
+                response.raise_for_status()
+                for entry in response.json().get("services", []):
+                    if isinstance(entry, list) and len(entry) == 2 and entry[1]:
+                        base = str(entry[1][0]).rstrip("/") + "/"
+                        for tld in entry[0]:
+                            table[str(tld).lower()] = base
+            except Exception:
+                return ""  # don't cache failures
+            with cls._rdap_bootstrap_lock:
+                cls._rdap_bootstrap = table
+        tld = domain.rsplit(".", 1)[-1].lower()
+        return table.get(tld, "")
+
+    def _domain_rdap_lookup(self, domain: str) -> dict[str, Any] | None:
+        cls = type(self)
+        urls = []
+        registry_base = self._rdap_registry_base(domain)
+        if registry_base:
+            urls.append(f"{registry_base}domain/{domain}")
+        urls.append(f"https://rdap.org/domain/{domain}")
         payload: dict[str, Any] | None = None
         used_url = ""
+        route_warning: str | None = None
 
         for url in urls:
             try:
-                response = requests.get(
-                    url,
-                    headers={"accept": "application/rdap+json, application/json"},
-                    timeout=RDAP_DOMAIN_TIMEOUT_SECONDS,
-                )
+                response, route_warning = self._registry_get(url, RDAP_DOMAIN_TIMEOUT_SECONDS)
                 response.raise_for_status()
                 payload = response.json()
                 used_url = url
                 break
+            except RuntimeError as exc:
+                if "Tor routing required" in str(exc):
+                    raise
+                continue
             except Exception:
                 continue
 
@@ -872,7 +1053,8 @@ class StealthQueryEngine:
             "creation_date": cls._domain_rdap_event_date(payload, ("registration", "registered", "create")),
             "updated_date": cls._domain_rdap_event_date(payload, ("last changed", "last update", "update")),
             "expiration_date": cls._domain_rdap_event_date(payload, ("expiration", "expiry", "expire")),
-            "whois_warning": f"domain WHOIS fallback via RDAP ({used_url})",
+            "whois_warning": f"domain WHOIS fallback via RDAP ({used_url})"
+            + (f"; {route_warning}" if route_warning else ""),
         }
         if registrar:
             normalized["registrar"] = registrar
@@ -889,11 +1071,7 @@ class StealthQueryEngine:
                     break
         if registrar_rdap_url:
             try:
-                r2 = requests.get(
-                    registrar_rdap_url,
-                    headers={"accept": "application/rdap+json, application/json"},
-                    timeout=RDAP_DOMAIN_TIMEOUT_SECONDS,
-                )
+                r2, _ = self._registry_get(registrar_rdap_url, RDAP_DOMAIN_TIMEOUT_SECONDS)
                 if r2.status_code < 400:
                     reg_payload = r2.json()
                     contacts: dict[str, dict[str, str]] = {}
@@ -916,6 +1094,13 @@ class StealthQueryEngine:
         normalized["domain_whois_record"] = cls._build_domain_whois_record(normalized, domain)
         return normalized
 
+    @staticmethod
+    def _reverse_name(ip: str) -> str:
+        try:
+            return ipaddress.ip_address(ip).reverse_pointer
+        except ValueError:
+            return ".".join(reversed(ip.split("."))) + ".in-addr.arpa"
+
     def address_lookup(self, domain: str, dns_data: dict[str, Any]) -> dict[str, Any]:
         result: dict[str, Any] = {
             "query": domain,
@@ -934,12 +1119,8 @@ class StealthQueryEngine:
                 )
                 return result
             try:
-                reverse_name = ".".join(reversed(domain.split("."))) + ".in-addr.arpa"
-                ptr_values = (
-                    self._resolver_query(reverse_name, "PTR", lifetime=DNS_LIFETIME_SECONDS)
-                    if self.config.route_mode == "public"
-                    else self._doh_query(reverse_name, "PTR")
-                )
+                reverse_name = self._reverse_name(domain)
+                ptr_values = self._route_dns(reverse_name, "PTR")
                 if ptr_values:
                     result["canonical_name"] = str(ptr_values[0]).rstrip(".")
                     if len(ptr_values) > 1:
@@ -951,13 +1132,27 @@ class StealthQueryEngine:
                 result["canonical_name"] = domain
                 result["address_lookup_error"] = self._short_error(exc)
         else:
+            # DoH (not the OS resolver) so the lookup follows the routing mode and
+            # never leaks as plaintext DNS. Mirrors gethostbyname_ex(): canonical
+            # name = end of the CNAME chain, aliases = names that pointed to it.
             try:
-                canonical, aliases, addresses = socket.gethostbyname_ex(domain)
-                result["canonical_name"] = canonical.rstrip(".")
-                result["aliases"] = [str(v).rstrip(".") for v in aliases if v]
-                result["addresses"] = [str(v) for v in addresses if v]
+                answers, _warning = self._dns_answers(domain, "A")
+                chain = [a for a in answers if a.get("type") == _DNS_TYPE_CODES["CNAME"]]
+                addresses = [
+                    str(a.get("data", "")).strip()
+                    for a in answers
+                    if a.get("type") == _DNS_TYPE_CODES["A"] and a.get("data")
+                ]
+                if chain:
+                    result["canonical_name"] = str(chain[-1].get("data", "")).rstrip(".")
+                    result["aliases"] = [str(a.get("name", "")).rstrip(".") for a in chain if a.get("name")]
+                else:
+                    result["canonical_name"] = domain
+                result["addresses"] = addresses
+                if not addresses:
+                    result["address_lookup_error"] = "no A record"
             except Exception as exc:
-                result["address_lookup_error"] = str(exc)
+                result["address_lookup_error"] = self._short_error(exc)
 
         # Merge in DNS answers to avoid empty or incomplete address sets.
         merged = []
@@ -993,10 +1188,12 @@ class StealthQueryEngine:
                     continue
         return None
 
-    @classmethod
-    def _ip_whois_fallback(cls, ip: str) -> dict[str, Any]:
+    def _ip_whois_fallback(self, ip: str) -> dict[str, Any]:
         """Port-43 WHOIS for IPs: RIPE/AFRINIC/APNIC/LACNIC RDAP omits route objects,
         so the ASN (origin:) and network description (descr:) only appear in WHOIS."""
+        cls = type(self)
+        if not self._port43_allowed():
+            return {}
         try:
             import whois as _whois
             data = _whois.whois(ip, timeout=WHOIS_TIMEOUT_SECONDS)
@@ -1273,8 +1470,12 @@ class StealthQueryEngine:
             self._network_whois_cache[ip_value] = (datetime.utcnow().timestamp(), dict(result))
             return result
 
-        proxies = self._proxies()
-        if not proxies and self.config.route_mode != "public":
+        try:
+            proxies = self._proxies_for("registry")
+        except RuntimeError as exc:
+            result["network_whois_error"] = self._short_error(exc)
+            return result
+        if not proxies and self.uses_tor("registry"):
             result["network_whois_warning"] = "non-tor fallback used"
 
         urls = [
@@ -1328,7 +1529,7 @@ class StealthQueryEngine:
             # Some RDAP providers block/rate-limit Tor exits; retry network WHOIS over public route once.
             should_public_retry = (
                 bool(proxies)
-                and self.config.route_mode != "public"
+                and not self.config.block_non_tor
                 and any(
                     marker in "; ".join(errors).lower()
                     for marker in ("403", "forbidden", "429", "timed out", "timeout")
@@ -1523,11 +1724,7 @@ class StealthQueryEngine:
 
         for url in urls:
             try:
-                response = requests.get(
-                    url,
-                    headers={"accept": "application/rdap+json, application/json"},
-                    timeout=RDAP_TIMEOUT_SECONDS,
-                )
+                response, _ = self._registry_get(url, RDAP_TIMEOUT_SECONDS)
                 response.raise_for_status()
                 payload = response.json()
                 used_url = url
@@ -1536,6 +1733,8 @@ class StealthQueryEngine:
                 err = self._short_error(exc)
                 if err and err not in errors:
                     errors.append(err)
+                if "Tor routing required" in err:
+                    break
 
         if payload is None:
             return {
@@ -1610,8 +1809,12 @@ class StealthQueryEngine:
 
     def header_inspect(self, url: str) -> dict[str, Any]:
         target = url if url.startswith(("http://", "https://")) else f"https://{url}"
-        proxies = self._proxies()
+        try:
+            proxies = self._proxies_for("target")
+        except RuntimeError as exc:
+            return {"url": target, "header_error": self._short_error(exc), "tor_routed": False}
         tor_routed = bool(proxies)
+        route_warning = "non-tor fallback used" if (self.uses_tor("target") and not proxies) else None
 
         try:
             parsed = urlparse(target)
@@ -1633,10 +1836,16 @@ class StealthQueryEngine:
 
             resolved_ips: set[str] = set()
             try:
-                addr_info = socket.getaddrinfo(host, None)
-                for entry in addr_info:
-                    if len(entry) >= 5 and isinstance(entry[4], tuple) and entry[4]:
-                        resolved_ips.add(str(entry[4][0]))
+                # Resolve via DoH (routing-aware) rather than the OS resolver,
+                # which would leak the target hostname as plaintext DNS.
+                if self._is_ip(host):
+                    resolved_ips.add(host)
+                else:
+                    for rtype in ("A", "AAAA"):
+                        try:
+                            resolved_ips.update(self._route_dns(host, rtype))
+                        except Exception:
+                            pass
             except OSError:
                 # If DNS resolution fails here, allow requests.get to return the canonical error.
                 pass
@@ -1681,15 +1890,37 @@ class StealthQueryEngine:
                 proxies=proxies,
                 allow_redirects=True,
             )
-            return {
+            out = {
                 "url": target,
                 "status_code": response.status_code,
                 "final_url": response.url,
                 "headers": dict(response.headers),
                 "tor_routed": tor_routed,
             }
+            if tor_routed and self._looks_like_tor_challenge(response):
+                out["header_warning"] = (
+                    "site appears to block or challenge Tor exits; headers may reflect "
+                    "the challenge page, not the real site"
+                )
+            if route_warning:
+                out["header_warning"] = "; ".join(w for w in (route_warning, out.get("header_warning")) if w)
+            return out
         except Exception as exc:
+            if tor_routed:
+                self._tor_failed()
             return {"url": target, "header_error": self._short_error(exc), "tor_routed": tor_routed}
+
+    @staticmethod
+    def _looks_like_tor_challenge(response: requests.Response) -> bool:
+        headers = {k.lower(): str(v).lower() for k, v in response.headers.items()}
+        if headers.get("cf-mitigated") == "challenge":
+            return True
+        if response.status_code in (403, 429, 503) and (
+            "cloudflare" in headers.get("server", "") or "akamai" in headers.get("server", "")
+            or "x-amzn-waf-action" in headers or "x-sucuri-id" in headers
+        ):
+            return True
+        return False
 
     def run_all(self, target: str, include_headers: bool = True) -> dict[str, Any]:
         return self.run_all_staged(target, include_headers=include_headers)
@@ -1834,6 +2065,9 @@ class StealthQueryEngine:
             if not header_future:
                 out["headers"] = {"url": target, "skipped": True}
                 emit(out)
+            else:
+                # Placeholder until the (possibly Tor-routed, slower) fetch lands.
+                out["headers"] = {"url": target, "pending": True, "tor_routed": self.uses_tor("target")}
             if not dns_future:
                 out["dns"] = self._empty_dns_payload(dns_target)
                 emit(out)
@@ -1853,7 +2087,7 @@ class StealthQueryEngine:
                     out[key] = result
                 except Exception as exc:
                     if key == "headers":
-                        out[key] = {"url": target, "header_error": self._short_error(exc), "tor_routed": self.config.route_mode == "stealth"}
+                        out[key] = {"url": target, "header_error": self._short_error(exc), "tor_routed": self.uses_tor("target")}
                     elif key == "whois":
                         out[key] = {"whois_error": self._short_error(exc)}
                     elif key == "mx":
@@ -1881,16 +2115,12 @@ class StealthQueryEngine:
         whois_data = out.get("whois", {"whois_error": "unable to derive domain for whois from IP target"})
         headers_data = out.get(
             "headers",
-            {"url": target, "skipped": True} if not include_headers else {"url": target, "tor_routed": self.config.route_mode == "stealth"},
+            {"url": target, "skipped": True} if not include_headers else {"url": target, "tor_routed": self.uses_tor("target")},
         )
 
         if is_ip:
             try:
-                reverse_name = ".".join(reversed(lookup_target.split("."))) + ".in-addr.arpa"
-                if self.config.route_mode == "public":
-                    dns_data["ptr"] = self._resolver_query(reverse_name, "PTR", lifetime=DNS_LIFETIME_SECONDS)
-                else:
-                    dns_data["ptr"] = self._doh_query(reverse_name, "PTR")
+                dns_data["ptr"] = self._route_dns(self._reverse_name(lookup_target), "PTR")
             except Exception as ptr_exc:
                 dns_data["ptr_error"] = self._short_error(ptr_exc)
 

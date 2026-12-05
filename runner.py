@@ -52,7 +52,13 @@ def execute_query(
     include_headers: bool = False,
     enrichment_manager: EnrichmentManager | None = None,
     enrichment_selection: str = "off",
+    headers_pending: bool = False,
 ) -> tuple[int, dict | None]:
+    """Run a core query (+ optional enrichment) and print the report.
+
+    headers_pending=True means the caller fetches HTTP headers in the
+    background (Tor-routed); the report shows them as pending.
+    """
     def render_query_banner() -> str:
         title = f"[ QUERY START ]  target={target}"
         border = "=" * max(64, len(title) + 6)
@@ -73,6 +79,8 @@ def execute_query(
         print("")
         start = time.monotonic()
         result = run_with_activity("Gathering results", lambda: query_engine.run_all(target, include_headers=include_headers))
+        if headers_pending:
+            result["headers"] = {"url": target, "pending": True, "tor_routed": True}
         if enrichment_manager and parse_enrichment_selection(enrichment_selection):
             result["enrichment"] = run_with_activity(
                 "Gathering enrichment",

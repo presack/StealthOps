@@ -126,6 +126,33 @@ def human_label(key: str) -> str:
 # Main CLI report
 # ---------------------------------------------------------------------------
 
+def format_headers_section(headers_data: dict) -> list[str]:
+    """HTTP HEADERS section lines (used by the full report and the console
+    `headers` command)."""
+    lines = ["=== HTTP HEADERS ===  [source: GET + response headers]"]
+    if headers_data.get("skipped"):
+        lines.append("Skipped (enable with 'headers on' or --headers; contacts the target)")
+        return lines
+    if headers_data.get("pending"):
+        lines.append(f"URL: {headers_data.get('url', '-')}")
+        lines.append("Fetching via Tor in the background - type 'headers' when the ready notice appears")
+        return lines
+    lines.append(f"URL: {headers_data.get('url', '-')}")
+    if "header_error" in headers_data:
+        lines.append(f"Tor Routed: {headers_data.get('tor_routed', '-')}")
+        lines.append(f"header_error: {headers_data.get('header_error')}")
+        return lines
+    lines.append(f"Status Code: {headers_data.get('status_code', '-')}")
+    lines.append(f"Final URL: {headers_data.get('final_url', '-')}")
+    lines.append(f"Tor Routed: {headers_data.get('tor_routed', '-')}")
+    if headers_data.get("header_warning"):
+        lines.append(f"[!] {headers_data['header_warning']}")
+    lines.append("headers:")
+    for key, value in headers_data.get("headers", {}).items():
+        lines.append(f"- {key}: {value}")
+    return lines
+
+
 def format_cli_report(result: dict, full: bool = False) -> str:
     address_data = result.get("address", {})
     dns_data = result.get("dns", {})
@@ -266,21 +293,7 @@ def format_cli_report(result: dict, full: bool = False) -> str:
         lines.append("- none")
 
     lines.append("")
-    lines.append("=== HTTP HEADERS ===  [source: GET + response headers]")
-    if headers_data.get("skipped"):
-        lines.append("Skipped (use --headers to enable)")
-    elif "header_error" in headers_data:
-        lines.append(f"URL: {headers_data.get('url', '-')}")
-        lines.append(f"Tor Routed: {headers_data.get('tor_routed', '-')}")
-        lines.append(f"header_error: {headers_data.get('header_error')}")
-    else:
-        lines.append(f"URL: {headers_data.get('url', '-')}")
-        lines.append(f"Status Code: {headers_data.get('status_code', '-')}")
-        lines.append(f"Final URL: {headers_data.get('final_url', '-')}")
-        lines.append(f"Tor Routed: {headers_data.get('tor_routed', '-')}")
-        lines.append("headers:")
-        for key, value in headers_data.get("headers", {}).items():
-            lines.append(f"- {key}: {value}")
+    lines.extend(format_headers_section(headers_data))
 
     extra_dns = []
     for field in ("cname", "caa", "soa", "ptr"):

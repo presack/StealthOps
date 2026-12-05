@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -40,6 +41,15 @@ class TorEngine:
         self.last_error: Optional[str] = None
         self.last_update_message: Optional[str] = None
         self.status_callback = status_callback
+        # Circuit verification cache: (monotonic timestamp, result). verify_circuit()
+        # costs a full Tor round trip (~2s), so callers on the query path pass
+        # max_age to reuse a recent result instead of re-checking per request.
+        self._verify_state: Optional[tuple[float, bool]] = None
+        self._verify_lock = threading.Lock()
+        # Serializes ensure_tor() so a background warm-up and an on-demand start
+        # never launch two Tor processes.
+        self._ensure_lock = threading.Lock()
+        self._warm_thread: Optional[threading.Thread] = None
 
         self.tor_update_mode = tor_update_mode
         self.prefer_system_tor = prefer_system_tor
@@ -248,6 +258,8 @@ class TorEngine:
                     "--ControlPort", str(self.control_port),
                     "--DataDirectory", str(self.data_dir.resolve()),
                     "--CookieAuthentication", "1",
+                    # Exit when StealthOps exits (stem's take_ownership does this on Windows).
+                    "__OwningControllerProcess", str(os.getpid()),
                     "--quiet",
                 ],
                 stdout=subprocess.DEVNULL,
@@ -280,7 +292,40 @@ class TorEngine:
         self.last_error = "tor did not open SOCKS port within timeout"
         return False
 
-    def verify_circuit(self, timeout: int = 12) -> bool:
+    # Successful verifications are reused for VERIFY_TTL_OK seconds; failures for
+    # VERIFY_TTL_FAIL (short, so a Tor that just finished bootstrapping is picked up).
+    VERIFY_TTL_OK = 300.0
+    VERIFY_TTL_FAIL = 30.0
+
+    def invalidate_verification(self) -> None:
+        """Forget the cached circuit check (call after a Tor-routed request fails)."""
+        with self._verify_lock:
+            self._verify_state = None
+
+    def verify_circuit(self, timeout: int = 12, cached: bool = False) -> bool:
+        """Check that the SOCKS proxy is a working Tor circuit.
+
+        cached=True reuses a recent result (see VERIFY_TTL_OK / VERIFY_TTL_FAIL);
+        the default always performs a fresh check (status commands, startup).
+        """
+        if cached:
+            # A background warm-up is bringing Tor up: wait for it rather than
+            # reporting "down" and letting the caller fall back to direct.
+            warm = self._warm_thread
+            if warm is not None and warm.is_alive() and warm is not threading.current_thread():
+                warm.join(timeout=timeout + 120)
+            with self._verify_lock:
+                state = self._verify_state
+            if state is not None:
+                age = time.monotonic() - state[0]
+                if age <= (self.VERIFY_TTL_OK if state[1] else self.VERIFY_TTL_FAIL):
+                    return state[1]
+        result = self._verify_circuit_uncached(timeout)
+        with self._verify_lock:
+            self._verify_state = (time.monotonic(), result)
+        return result
+
+    def _verify_circuit_uncached(self, timeout: int) -> bool:
         if not self._discover_active_proxy():
             self.last_error = "tor proxy unavailable"
             return False
@@ -305,14 +350,49 @@ class TorEngine:
             return False
 
     def ensure_tor(self) -> bool:
-        if self.is_proxy_running() and self.verify_circuit():
-            return True
+        with self._ensure_lock:
+            if self.is_verified() and self.is_proxy_running():
+                return True  # recently verified (e.g. by the background warm-up)
+            if self.is_proxy_running() and self.verify_circuit():
+                return True
 
-        started = self.start_tor()
-        if not started:
+            started = self.start_tor()
+            if not started:
+                return False
+
+            return self.verify_circuit()
+
+    def is_warming(self) -> bool:
+        warm = self._warm_thread
+        return warm is not None and warm.is_alive()
+
+    def is_verified(self) -> bool:
+        """Last circuit check succeeded and is still fresh (no network call)."""
+        with self._verify_lock:
+            state = self._verify_state
+        return bool(state and state[1] and time.monotonic() - state[0] <= self.VERIFY_TTL_OK)
+
+    def warm_up_async(self) -> bool:
+        """Start/verify Tor on a daemon thread so it is ready before it's needed.
+
+        Never downloads or prompts: if no Tor binary is available it does nothing
+        (the interactive install prompt stays tied to explicit actions). Returns
+        True if a warm-up was started.
+        """
+        if self.is_warming():
+            return True
+        if not self.is_proxy_running() and not self._select_tor_binary():
             return False
 
-        return self.verify_circuit()
+        def work() -> None:
+            try:
+                self.ensure_tor()
+            except Exception as exc:  # pragma: no cover - runtime dependent
+                self.last_error = f"tor warm-up failed: {exc}"
+
+        self._warm_thread = threading.Thread(target=work, name="tor-warmup", daemon=True)
+        self._warm_thread.start()
+        return True
 
     def manage_tor_runtime(self, force_update: bool = False) -> str:
         messages: list[str] = []

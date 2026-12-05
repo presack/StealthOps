@@ -7,7 +7,7 @@ import os
 
 from _version import __version__
 from console import _maybe_prompt_install_tor, run_console
-from core_ops import QueryConfig, StealthQueryEngine, internet_available
+from core_ops import DEFAULT_ROUTE_MODE, QueryConfig, StealthQueryEngine, internet_available, normalize_route_mode
 from enrichment import EnrichmentManager, parse_enrichment_selection
 from formatter import _c, color_enabled, interactive_stdio
 from runner import execute_enrichment_only, execute_query
@@ -45,10 +45,12 @@ def parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     query_grp.add_argument("--no-color", action="store_true", help="Disable ANSI color output")
 
     tor_grp = parser.add_argument_group("routing / Tor")
-    tor_grp.add_argument("--mode", choices=["stealth", "public"], default=None,
-                         help="Routing mode: stealth (via Tor) or public (direct); default: public")
+    tor_grp.add_argument("--mode", type=_route_mode_arg, default=None, metavar="{public,stealth,strict}",
+                         help="Routing mode: public (all direct), stealth (default: only target "
+                              "contact e.g. --headers via Tor), strict (target, DNS, RDAP and "
+                              "lookups via Tor; slower). DNS is always DNS-over-HTTPS.")
     tor_grp.add_argument("--block-non-tor", action="store_true",
-                         help="Abort the query if Tor is unavailable (stealth mode only)")
+                         help="Fail Tor-routed steps instead of falling back to direct when Tor is unavailable")
     tor_grp.add_argument("--install-tor", action="store_true",
                          help="Install or update the managed Tor runtime, then continue")
     tor_grp.add_argument("--tor-update", choices=["auto", "off", "force"], default="auto",
@@ -100,20 +102,30 @@ def create_tor_engine(args: argparse.Namespace, status_callback=None) -> TorEngi
     )
 
 
+def _route_mode_arg(value: str) -> str:
+    mode = normalize_route_mode(value)
+    if mode is None:
+        raise argparse.ArgumentTypeError("choose from public, stealth, strict")
+    return mode
+
+
 def run_cli(args: argparse.Namespace) -> int:
     target = args.query or args.target
     if not target:
         return 1
     target = refang(target)
 
-    route_mode = args.mode or "public"
+    route_mode = args.mode or DEFAULT_ROUTE_MODE
     tor_engine = create_tor_engine(args, status_callback=lambda msg: print(f"[privacy] tor_runtime={msg}"))
     if args.install_tor:
         print("[privacy] starting managed Tor install/update")
         message = tor_engine.manage_tor_runtime(force_update=True)
         print(f"[privacy] tor_runtime={message}")
-    tor_ok = tor_engine.ensure_tor() if route_mode == "stealth" else False
-    if route_mode == "stealth" and not tor_ok and not args.install_tor and not args.block_non_tor:
+    # Only bring Tor up if this run will route something through it: strict always;
+    # stealth only when headers (the sole target-contact step) are requested.
+    needs_tor = route_mode == "strict" or (route_mode == "stealth" and bool(args.headers) and not args.enrich_only)
+    tor_ok = tor_engine.ensure_tor() if needs_tor else False
+    if needs_tor and not tor_ok and not args.install_tor and not args.block_non_tor:
         tor_ok = _maybe_prompt_install_tor(tor_engine)
 
     query_engine = StealthQueryEngine(
@@ -130,8 +142,8 @@ def run_cli(args: argparse.Namespace) -> int:
         rc, _ = execute_enrichment_only(enrichment_manager, target, args.enrich, args.json, use_color=use_color)
         return rc
 
-    if route_mode == "stealth":
-        print(f"[privacy] tor_verified={tor_ok}")
+    if needs_tor:
+        print(f"[privacy] route_mode={route_mode} tor_verified={tor_ok}")
         if tor_engine.last_update_message:
             print(f"[privacy] tor_runtime={tor_engine.last_update_message}")
         if tor_engine.last_error:

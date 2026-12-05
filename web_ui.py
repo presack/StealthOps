@@ -18,7 +18,14 @@ from datetime import datetime
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-from core_ops import QueryConfig, StealthQueryEngine, internet_available
+from core_ops import (
+    DEFAULT_ROUTE_MODE,
+    ROUTE_MODE_SUMMARY,
+    QueryConfig,
+    StealthQueryEngine,
+    internet_available,
+    normalize_route_mode,
+)
 from enrichment import EnrichmentManager, PROVIDER_SPECS, parse_enrichment_selection, selection_to_csv
 from tor_engine import TorEngine
 from utils import refang
@@ -123,7 +130,19 @@ def build_app(
         tor_update_manifest=tor_update_manifest,
         prefer_system_tor=prefer_system_tor,
     )
-    query_engine = StealthQueryEngine(tor_engine, QueryConfig(block_non_tor=False, route_mode="public"))
+    # Personal mode defaults to stealth (only target contact via Tor); hosted
+    # server/training deployments stay public (no Tor in the container).
+    _initial_mode = "public" if (training_mode or server_mode) else DEFAULT_ROUTE_MODE
+    query_engine = StealthQueryEngine(tor_engine, QueryConfig(block_non_tor=False, route_mode=_initial_mode))
+    if _initial_mode != "public":
+        # Long-running server: bring Tor up in the background so the first
+        # Tor-routed request doesn't pay the cold start. Never downloads.
+        tor_engine.warm_up_async()
+
+    def _form_mode(value: str) -> str:
+        if training_mode:
+            return "public"
+        return normalize_route_mode(value, _initial_mode) or _initial_mode
     enrichment_manager = EnrichmentManager()
     jobs_lock = threading.Lock()
     jobs: dict[str, dict] = {}
@@ -154,8 +173,10 @@ def build_app(
             return sum(1 for job in jobs.values() if not bool(job.get("done")))
 
     def get_tor_ok() -> bool:
+        if tor_engine.is_warming():
+            return False  # don't block page renders on the warm-up
         if tor_engine.is_proxy_running():
-            return tor_engine.verify_circuit()
+            return tor_engine.verify_circuit(cached=True)
         return False
 
     def render_kv_rows(data: dict) -> str:
@@ -388,6 +409,22 @@ def build_app(
             )
 
         headers_rows = ""
+        if header_data.get("pending"):
+            via = " via Tor" if header_data.get("tor_routed") else ""
+            headers_rows += (
+                f"<tr><td class='py-1 pr-3 text-cyan-300 animate-pulse' colspan='2'>"
+                f"Fetching headers{via}\u2026 (fills in automatically)</td></tr>"
+            )
+        if header_data.get("header_warning"):
+            headers_rows += (
+                "<tr><td class='py-1 pr-3 text-amber-300 text-xs' colspan='2'>"
+                f"{html.escape(str(header_data['header_warning']))}</td></tr>"
+            )
+        if header_data.get("header_error"):
+            headers_rows += (
+                "<tr><td class='py-1 pr-3 text-red-400 text-xs' colspan='2'>"
+                f"{html.escape(str(header_data['header_error']))}</td></tr>"
+            )
         for key, value in header_data.get("headers", {}).items():
             headers_rows += (
                 "<tr>"
@@ -848,11 +885,22 @@ def build_app(
         username: str = "",
         enrichment_mgr: "EnrichmentManager | None" = None,
     ) -> str:
-        stealth_ready = get_tor_ok()
-        shield_class = "bg-cyan-600" if route_mode == "public" else ("bg-emerald-600" if stealth_ready else "bg-red-600")
-        shield_text = "PUBLIC MODE" if route_mode == "public" else ("STEALTH MODE READY" if stealth_ready else "STEALTH MODE UNAVAILABLE")
+        route_mode = normalize_route_mode(route_mode, "public") or "public"
+        stealth_ready = get_tor_ok() if route_mode != "public" else False
+        tor_starting = route_mode != "public" and not stealth_ready and tor_engine.is_warming()
+        if route_mode == "public":
+            shield_class, shield_text = "bg-cyan-600", "PUBLIC MODE"
+        elif route_mode == "stealth":
+            shield_class = "bg-emerald-600" if stealth_ready else "bg-amber-600"
+            shield_text = "STEALTH MODE READY" if stealth_ready else "STEALTH \u2014 TOR UNAVAILABLE (HEADERS BLOCKED)"
+        else:
+            shield_class = "bg-violet-600" if stealth_ready else "bg-red-600"
+            shield_text = "STRICT MODE READY" if stealth_ready else "STRICT MODE UNAVAILABLE"
+        if tor_starting:
+            shield_class = "bg-slate-600"
+            shield_text = f"{route_mode.upper()} — TOR STARTING…"
         warning = ""
-        if route_mode == "stealth" and not stealth_ready:
+        if route_mode != "public" and not stealth_ready and not tor_starting:
             warning = (
                 "<p class='text-red-400 text-sm mt-2'>Warning: "
                 + html.escape(str(tor_engine.last_error or "Tor unavailable"))
@@ -870,12 +918,8 @@ def build_app(
         result_html = render_results(results, False) if results else ""
 
         error_html = f"<p class='text-red-400 mt-3'>{html.escape(str(error))}</p>" if error else ""
-        stealth_active = "bg-emerald-600 text-white" if route_mode == "stealth" else "bg-slate-700 text-slate-200"
-        public_active = "bg-cyan-600 text-white" if route_mode == "public" else "bg-slate-700 text-slate-200"
-        switch_to = "stealth" if route_mode == "public" else "public"
-        switch_label = "Switch to Stealth Mode" if route_mode == "public" else "Switch to Public Mode"
         tor_manage = ""
-        if route_mode == "stealth" and not stealth_ready:
+        if route_mode != "public" and not stealth_ready and not tor_starting:
             tor_manage = f"""
     <section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>
       <h2 class='text-lg font-semibold'>Tor Setup</h2>
@@ -895,8 +939,11 @@ def build_app(
             run_button_label = "Run Query"
             run_button_class = "bg-cyan-600 hover:bg-cyan-500"
         else:
-            run_button_label = "Run Query (Stealth)" if route_mode == "stealth" else "Run Query (Public)"
-            run_button_class = "bg-emerald-600 hover:bg-emerald-500" if route_mode == "stealth" else "bg-cyan-600 hover:bg-cyan-500"
+            run_button_label = f"Run Query ({route_mode.capitalize()})"
+            run_button_class = {
+                "stealth": "bg-emerald-600 hover:bg-emerald-500",
+                "strict": "bg-violet-600 hover:bg-violet-500",
+            }.get(route_mode, "bg-cyan-600 hover:bg-cyan-500")
         parsed_selection = parse_enrichment_selection(enrich_selection)
         all_enabled_selected = parsed_selection == ["all-enabled"]
         selected_enrich = set(parsed_selection)
@@ -954,14 +1001,24 @@ def build_app(
             _route_note = ""
         else:
             _hdr_badge = f"<div class='px-4 py-2 rounded-full {shield_class} text-white text-sm font-semibold'>Privacy Shield: {shield_text}</div>"
+            _mode_active = {
+                "public": "bg-cyan-600 text-white",
+                "stealth": "bg-emerald-600 text-white",
+                "strict": "bg-violet-600 text-white",
+            }
+            _mode_buttons = "".join(
+                f"<button name='route_mode' value='{m}' title='{html.escape(ROUTE_MODE_SUMMARY[m])}' "
+                f"class='px-3 py-1 text-xs font-semibold "
+                f"{_mode_active[m] if m == route_mode else 'bg-slate-700 text-slate-300 hover:bg-slate-600'}'>"
+                f"{m.capitalize()}</button>"
+                for m in ("public", "stealth", "strict")
+            )
             _hdr_toggle = (
-                f"<form method='post' action='/mode'>"
-                f"<input type='hidden' name='route_mode' value='{html.escape(switch_to)}' />"
-                f"<button class='text-sm underline text-slate-300 hover:text-white'>{html.escape(switch_label)}</button>"
-                f"</form>"
+                f"<form method='post' action='/mode' class='inline-flex rounded-lg overflow-hidden border border-slate-600'>"
+                f"{_mode_buttons}</form>"
             )
             _form_route = f"<input type='hidden' name='route_mode' value='{html.escape(route_mode)}' />"
-            _route_note = "Tor-routed where available." if route_mode == "stealth" else "Fast public route."
+            _route_note = html.escape(ROUTE_MODE_SUMMARY.get(route_mode, "")) + "."
 
         # Download link — always visible
         _download_nav = (
@@ -1174,15 +1231,15 @@ def build_app(
     async def set_mode(route_mode: str = Form("public")) -> HTMLResponse:
         if training_mode:
             return HTMLResponse(render_page(route_mode="public"))
-        selected = "stealth" if route_mode == "stealth" else "public"
+        selected = _form_mode(route_mode)
         query_engine.config.route_mode = selected
-        notice = f"Routing mode set to {selected}."
-        if selected == "stealth":
+        notice = f"Routing mode set to {selected}: {ROUTE_MODE_SUMMARY[selected]}."
+        if selected != "public":
             tor_ok = tor_engine.ensure_tor()
             if tor_ok:
-                notice = "Routing mode set to stealth. Tor route verified."
+                notice += " Tor route verified."
             else:
-                notice = f"Routing mode set to stealth, but Tor is unavailable: {tor_engine.last_error or 'unknown error'}"
+                notice += f" Tor is unavailable: {tor_engine.last_error or 'unknown error'}"
         return HTMLResponse(
             render_page(
                 route_mode=selected,
@@ -1209,23 +1266,23 @@ def build_app(
             return HTMLResponse(
                 render_page(
                     target=target,
-                    route_mode="stealth" if route_mode == "stealth" else "public",
+                    route_mode=_form_mode(route_mode),
                     error=rate_limit_error,
                     update_source=tor_engine.preview_update_source(),
                     enrich_selection=enrich_selection,
                 )
             )
-        query_engine.config.route_mode = "stealth" if route_mode == "stealth" else "public"
-        query_engine.config.block_non_tor = query_engine.config.route_mode == "stealth"
-        if query_engine.config.route_mode == "stealth":
+        query_engine.config.route_mode = _form_mode(route_mode)
+        query_engine.config.block_non_tor = query_engine.config.route_mode != "public"
+        if query_engine.config.route_mode != "public":
             tor_engine.ensure_tor()
         try:
             results = query_engine.run_all(target.strip())
             if parse_enrichment_selection(enrich_selection):
                 results["enrichment"] = enrichment_manager.run(target.strip(), enrich_selection)
             notice = ""
-            if query_engine.config.route_mode == "stealth" and not tor_engine.verify_circuit():
-                notice = f"Stealth mode selected, but Tor is not verified: {tor_engine.last_error or 'unknown error'}"
+            if query_engine.config.route_mode != "public" and not tor_engine.verify_circuit(cached=True):
+                notice = f"{query_engine.config.route_mode.capitalize()} mode selected, but Tor is not verified: {tor_engine.last_error or 'unknown error'}"
             return HTMLResponse(
                 render_page(
                     results=results,
@@ -1274,7 +1331,7 @@ def build_app(
                 },
                 status_code=503,
             )
-        selected_mode = "stealth" if route_mode == "stealth" else "public"
+        selected_mode = _form_mode(route_mode)
         target_value = refang(target.strip())
         force_refresh = str(form.get("force_refresh", "")).strip() == "1"
         session_username = getattr(request.state, "username", "") if server_mode else ""
@@ -1316,11 +1373,11 @@ def build_app(
             local_engine = StealthQueryEngine(
                 tor_engine,
                 QueryConfig(
-                    block_non_tor=selected_mode == "stealth",
+                    block_non_tor=selected_mode != "public",
                     route_mode=selected_mode,
                 ),
             )
-            if selected_mode == "stealth":
+            if selected_mode != "public":
                 tor_engine.ensure_tor()
 
             # Per-user enrichment manager for SERVER_MODE
@@ -1850,7 +1907,7 @@ def build_app(
             message = tor_engine.manage_tor_runtime(force_update=bool(force_update))
         return HTMLResponse(
             render_page(
-                route_mode="stealth",
+                route_mode=query_engine.config.route_mode,
                 notice=message,
                 update_source=tor_engine.preview_update_source(),
             )
