@@ -36,6 +36,7 @@ import requests
 import budget
 import cache
 import entities as ent
+from extract import find_contacts, find_trackers
 from core_ops import COLLECTOR_TRAFFIC_CLASSES, QueryConfig, StealthQueryEngine, normalize_route_mode
 from enrichment.manager import (
     PROVIDER_ALIASES,
@@ -314,7 +315,7 @@ class StealthService:
                 }
             core = {name: cls for name, cls in COLLECTOR_TRAFFIC_CLASSES.items()}
             return self._envelope("list_providers", None, results={"providers": providers, "core_collectors": core},
-                                  cap=MAX_LIST_CAP)
+                                  cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP)
         return self._safe("list_providers", None, run)
 
     def _resolve_providers(self, requested: list[str] | str | None, target_type: str, warnings: list[str],
@@ -485,6 +486,66 @@ class StealthService:
             result["rrtype_filter"] = want
         return result
 
+    def urlscan_search(self, query: str, limit: int = 25, cursor: str | None = None, defang: bool = False,
+                       fresh: bool = False) -> dict[str, Any]:
+        """Search urlscan.io's index of existing scans (never submits a scan)."""
+        def run() -> dict[str, Any]:
+            from enrichment.providers import urlscan
+            self._refresh_keys()
+            q = refang(str(query or "").strip())
+            if not q:
+                return self._envelope("urlscan_search", query, error="empty_query")
+            if len(q) > 1000:
+                return self._envelope("urlscan_search", q[:80], error="query_too_long")
+            reason = self._skip_reason("urlscan", "domain")
+            if reason:
+                return self._envelope("urlscan_search", q, error=reason)
+            size = max(1, min(int(limit or 25), 100))
+            cache_key = f"{q}\x1f{size}\x1f{cursor or ''}"
+            hit = None if fresh else cache.get(cache_key, "urlscan:search")
+            cached_at = None
+            if hit:
+                payload, fetched = hit
+                cached_at = _iso(fetched)
+            else:
+                if self.enforce_budgets:
+                    self._wait_for_minute_budget("urlscan")
+                    verdict = budget.check("urlscan")
+                    if not verdict.allowed:
+                        return self._envelope("urlscan_search", q, error="budget_exhausted",
+                                              quota={"urlscan": budget.snapshot("urlscan")})
+                payload = {"error": "missing_api_key"}
+                for key in self.manager._keys.get("urlscan", []):
+                    payload = urlscan.search(q, key, size=size, search_after=cursor)
+                    budget.record("urlscan")
+                    err = str(payload.get("error") or "")
+                    if not any(code in err for code in ("http 401", "http 403", "http 429")):
+                        break
+                payload = redact_obj(payload, self._secrets())
+                if not payload.get("error"):
+                    cache.put(cache_key, "urlscan:search", payload)
+            error = payload.get("error")
+            found: list[dict[str, Any]] = []
+            for scan in payload.get("scans") or []:
+                link, when = scan.get("result_link"), scan.get("time")
+                for etype, value, relation in (("url", scan.get("url"), "scanned page URL"),
+                                               ("domain", scan.get("domain"), "scanned page domain"),
+                                               ("ip", scan.get("ip"), "scanned page IP"),
+                                               ("asn", scan.get("asn"), "scanned page ASN")):
+                    if value and ent.classify(str(value)) == etype:
+                        found.append(ent._entity(etype, str(value), "urlscan", relation, link=link,
+                                                 first_seen=when, last_seen=when))
+            entry = {"ok": not error, "class": "passive-third-party", "cached_at": cached_at,
+                     "data": payload, "error": error}
+            warnings = [f"urlscan: {error}"] if error else []
+            if payload.get("has_more"):
+                warnings.append(f"more results: call again with cursor={payload.get('next_cursor')!r}")
+            return self._envelope("urlscan_search", q, target_type="query", results={"urlscan": entry},
+                                  entities=ent.dedupe(found), warnings=warnings, defang=defang,
+                                  quota={"urlscan": budget.snapshot("urlscan")}, cap=MAX_LIST_CAP,
+                                  result_cap=size, next_cursor=payload.get("next_cursor"))
+        return self._safe("urlscan_search", query, run)
+
     # ------------------------------------------------------------ registries
 
     def rdap_domain(self, domain: str) -> dict[str, Any]:
@@ -605,7 +666,7 @@ class StealthService:
                                   entities=ent.dedupe(found),
                                   route={"mode": "tor-only", "passive_only": False, "tor_verified": True,
                                          "fallback_used": False, "via": "Cloudflare DoH over Tor"},
-                                  cap=MAX_LIST_CAP)
+                                  cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP)
         return self._safe("ns_lookup", domain, run)
 
     def _tor_fetch(self, url: str, max_bytes: int) -> dict[str, Any]:
@@ -709,12 +770,18 @@ class StealthService:
                 "tor_challenge_suspected": StealthQueryEngine._looks_like_tor_challenge(resp),
                 "elapsed_seconds": round(time.monotonic() - started, 2),
             }
+            textual = any(t in ctype.lower() for t in ("html", "javascript", "json", "text", "xml")) or title is not None
+            if textual:
+                data["trackers"] = find_trackers(text)
+                data["contacts"] = find_contacts(text)
             if include_body and not got["truncated"] and got["size"] <= BODY_RETURN_LIMIT:
                 data["body"] = text
             elif include_body:
                 data["body_omitted"] = f"body larger than {BODY_RETURN_LIMIT} bytes or truncated"
             found = [ent._entity("url", a, "active_fetch", "asset referenced by page") for a in assets
                      if ent.classify(a) == "url"]
+            found += ent.identifier_entities(data.get("trackers"), data.get("contacts"), "active_fetch",
+                                             where="fetched page")
             host = urlparse(resp.url).hostname or ""
             if host and host != urlparse(clean).hostname and ent.classify(host) in ("domain", "ip"):
                 found.append(ent._entity(ent.classify(host), host, "active_fetch", "redirect destination"))
@@ -724,7 +791,7 @@ class StealthService:
             return self._envelope("active_fetch", clean, target_type="url",
                                   results={"fetch": {"ok": True, "class": "active-target", "cached_at": None,
                                                      "data": data, "error": None}},
-                                  entities=ent.dedupe(found), warnings=warnings, sent=True, cap=MAX_LIST_CAP,
+                                  entities=ent.dedupe(found), warnings=warnings, sent=True, cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP,
                                   route={"mode": "tor-only", "passive_only": False, "tor_verified": True,
                                          "fallback_used": False})
         return self._safe("active_fetch", url, run)

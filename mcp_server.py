@@ -153,6 +153,15 @@ def build_server(service: Any, allow_active: bool = False):
         return await call(service.dns_history, name, providers, rrtype=rrtype, limit=limit, offset=offset,
                           defang=defang)
 
+    @server.tool(annotations=passive)
+    async def urlscan_search(query: str, limit: int = 25, cursor: str | None = None, defang: bool = False,
+                             fresh: bool = False) -> dict[str, Any]:
+        """Search urlscan.io's index of EXISTING scans (never submits a scan, never contacts the
+        target). Query syntax examples: domain:example.com, page.ip:1.2.3.4, hash:<sha256 of a
+        resource>, page.title:"Sign in", page.asn:AS13335, date:>now-30d. limit up to 100; when
+        `next_cursor` is set, call again with cursor=next_cursor for the next page."""
+        return await call(service.urlscan_search, query, limit=limit, cursor=cursor, defang=defang, fresh=fresh)
+
     @server.tool(annotations=tor_read)
     async def ns_lookup(domain: str, types: list[str] | None = None) -> dict[str, Any]:
         """Current DNS records (default NS, MX, TXT) via Cloudflare DNS-over-HTTPS *through Tor*,

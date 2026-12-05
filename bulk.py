@@ -34,6 +34,7 @@ TRIAGE_COLUMNS = [
     "VT Reputation",
     "AbuseIPDB Score",
     "AbuseIPDB Risk",
+    "AbuseIPDB Categories",
     "GreyNoise",
     "Shodan",
     "OTX Pulses",
@@ -158,6 +159,9 @@ def flatten_result(target: str, result: dict) -> dict[str, str]:
         if score is not None:
             row["AbuseIPDB Score"] = str(score)
         row["AbuseIPDB Risk"] = _safe(abuse.get("risk_level"))
+        cats = abuse.get("category_counts") or {}
+        if isinstance(cats, dict) and cats:
+            row["AbuseIPDB Categories"] = ", ".join(f"{name} x{count}" for name, count in list(cats.items())[:4])
 
     # GreyNoise (IP: classification + risk, ASN: total host count)
     gn = providers.get("greynoise") or {}

@@ -155,13 +155,13 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 
 **Web UI:** navigate to `/bulk`, paste indicators into the text box, select providers (VT + AbuseIPDB + GreyNoise + OTX pre-checked), and submit. A progress bar tracks completion; click Download CSV when done.
 
-**Triage columns** (26 total — blank where not applicable to the indicator type):
+**Triage columns** (27 total — blank where not applicable to the indicator type):
 
 | Group | Columns |
 |---|---|
 | Core | Target, Type, PTR/Hostname, Resolved IPs, ASN, Organization, Country, CIDR, City |
 | Domain | Registrar, Created, Expires, Domain Status, Nameservers, MX Hosts, M365 Tenant, M365 Auth |
-| Threat intel | VT Malicious, VT Reputation, AbuseIPDB Score, AbuseIPDB Risk, GreyNoise, Shodan, OTX Pulses, IPv4 Prefixes |
+| Threat intel | VT Malicious, VT Reputation, AbuseIPDB Score, AbuseIPDB Risk, AbuseIPDB Categories, GreyNoise, Shodan, OTX Pulses, IPv4 Prefixes |
 | | Notes |
 
 ![Web UI](assets/screenshot-web.png)
@@ -274,11 +274,12 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 |---|---|---|
 | `lookup` | Passive enrichment from every configured provider (Validin only when named) | providers only |
 | `dns_history` | DNSDB / Validin passive DNS with first/last seen, including subdomains | providers only |
+| `urlscan_search` | Search urlscan.io's index of existing scans (`domain:`, `page.ip:`, `hash:`, `page.title:` ...), paged with a cursor; never submits a scan | urlscan.io only |
 | `rdap_domain` | Registry + registrar RDAP and WHOIS in one normalized schema (ISO dates, emails, privacy-proxy ID); registrable domain from the bundled Public Suffix List, so `name.com.de` / `name.us.com` go to their own registry | registries only (via Tor with `--mode strict`) |
 | `list_providers` | Providers, traffic class, key configured yes/no, quota used/remaining | nothing |
 | `ns_lookup` | Current NS/MX/TXT via DNS-over-HTTPS **through Tor**; flags Cloudflare NS pairs and verification tokens | Tor → Cloudflare DNS |
 | `tor_status` | Verifies the Tor circuit, exit IP | Tor |
-| `active_fetch` | *With `--allow-active` only.* One GET through Tor: status, redirects, headers, title, body SHA-256, asset URLs | **the target, via Tor** |
+| `active_fetch` | *With `--allow-active` only.* One GET through Tor: status, redirects, headers, title, body SHA-256, asset URLs, analytics/ad IDs and contact handles found in the page | **the target, via Tor** |
 | `asset_hash` | *With `--allow-active` only.* SHA-256 of one asset (up to 20 MB) through Tor | **the target, via Tor** |
 
 Also: the `stealthops://methodology` resource (passive-first playbook, pivot techniques, attribution language) and an `investigate_target` prompt.

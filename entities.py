@@ -3,9 +3,13 @@
 Each entity is one observation with its provenance, the unit the future case
 store ingests:
 
-    {"type": "ip" | "domain" | "url" | "asn" | "email" | "hash",
+    {"type": "ip" | "domain" | "url" | "asn" | "email" | "hash" | "tracker" | "contact",
      "value": "...", "source": "<provider>", "relation": "<how it relates>",
      "first_seen": "...", "last_seen": "...", "link": "..."}
+
+`tracker` values are analytics/ad account IDs (e.g. "G-AB12CD34EF",
+"ca-pub-123..."), with `kind`; `contact` values are handles or invite links
+("t.me/name", "discord.gg/code"), with `kind`.  Both come from extract.py.
 
 Extraction is deliberately conservative: known payload fields per provider
 plus a few generic record shapes.  Unknown fields are left in `data`; nothing
@@ -72,7 +76,7 @@ def classify(value: str) -> str | None:
 def _entity(etype: str, value: str, source: str, relation: str, **extra: Any) -> dict[str, Any]:
     out = {"type": etype, "value": value.rstrip(".") if etype == "domain" else value,
            "source": source, "relation": relation}
-    for key in ("first_seen", "last_seen", "link", "count"):
+    for key in ("first_seen", "last_seen", "link", "count", "kind"):
         if extra.get(key) not in (None, ""):
             out[key] = extra[key]
     return out
@@ -177,6 +181,11 @@ def extract(source: str, payload: Any, exclude: Iterable[str] = ()) -> list[dict
                         found.append(_entity(etype, value, source, relation,
                                              first_seen=item.get("first_seen"), last_seen=item.get("last_seen")))
                         break
+    found.extend(identifier_entities(payload.get("trackers"), payload.get("contacts"), source))
+    comments = payload.get("report_comments")
+    if isinstance(comments, list):
+        text = "\n".join(str(c.get("comment") or "") for c in comments if isinstance(c, dict))
+        found.extend(text_entities(text, source, "mentioned in abuse report comment"))
     for key, relation in (("asn", "announced by"), ("registrant_email", "registrant email"), ("abuse_email", "abuse contact")):
         value = str(payload.get(key) or "").strip()
         if key == "asn" and value.isdigit():
@@ -226,6 +235,32 @@ def dedupe(items: Iterable[dict[str, Any]], exclude: Iterable[str] = ()) -> list
 # ---------------------------------------------------------------------------
 # Defanging
 # ---------------------------------------------------------------------------
+
+def identifier_entities(trackers: Any, contacts: Any, source: str, where: str = "page") -> list[dict[str, Any]]:
+    """Entities for extract.find_trackers / find_contacts output."""
+    found: list[dict[str, Any]] = []
+    for item in trackers if isinstance(trackers, list) else []:
+        if isinstance(item, dict) and item.get("value"):
+            found.append(_entity("tracker", str(item["value"]), source, f"{item.get('label') or 'tracker'} on {where}",
+                                 kind=item.get("kind")))
+    for item in contacts if isinstance(contacts, list) else []:
+        if not isinstance(item, dict) or not item.get("value"):
+            continue
+        etype = "email" if item.get("kind") == "email" else "contact"
+        found.append(_entity(etype, str(item["value"]), source, f"{item.get('label') or 'contact'} on {where}",
+                             kind=item.get("kind")))
+    return found
+
+
+def text_entities(text: str, source: str, relation: str) -> list[dict[str, Any]]:
+    """IPs, URLs and e-mails mentioned in free text (untrusted: tier 'review')."""
+    from extract import find_indicators
+    found = find_indicators(text)
+    out = [_entity("ip", ip, source, relation) for ip in found["ips"]]
+    out += [_entity("url", url, source, relation) for url in found["urls"] if classify(url) == "url"]
+    out += [_entity("email", email, source, relation) for email in found["emails"]]
+    return out
+
 
 def defang(value: str) -> str:
     """hxxp(s):// scheme, [.] for dots, [:] for IPv6 colons — reversed by utils.refang."""

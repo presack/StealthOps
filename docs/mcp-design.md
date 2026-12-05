@@ -1,6 +1,6 @@
 # StealthOps MCP server: design note
 
-Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). Next: v1.1.24 `urlscan_search` + tracker/contact extraction; then evidence files, wildcard/CDN noise detection, the remaining C2 tools, the case store.
+Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). v1.1.24 adds `urlscan_search`, tracker/contact extraction and AbuseIPDB report comments. Next: evidence files, wildcard/CDN noise detection, the remaining C2 tools, the case store.
 
 Implementation notes that differ from the draft:
 - MCP SDK 2.x renamed FastMCP to `MCPServer` (`mcp.server.mcpserver`); the server targets that API.
@@ -163,6 +163,12 @@ From the first live investigation:
 - **Rate safety (manager, so CLI/bulk benefit too):** per-provider concurrency caps (`PROVIDER_CONCURRENCY`, Censys/Shodan/SecurityTrails/Validin 1, VT/DNSDB 2) and two retries on HTTP 429; the service also waits up to 20 s for a per-minute budget window instead of failing a burst.
 - **Registrable domains:** bundled Public Suffix List (`psl.py`, `resources/public_suffix_list.dat`, private section included, refreshed at release time, never fetched at runtime). CentralNic zones (`com.de`, `us.com`, ...) go to `rdap.centralnic.com/<zone>/`; port 43 is skipped for them (the TLD server answers for the parent zone). A registry answer for a different name is discarded with `registration_scope_warning`; platform subdomains (`*.github.io`) get the same warning.
 - **`rdap_domain` schema:** ISO dates (placeholders dropped, disagreeing values kept in `*_values`), status tokens, sorted lower-case nameservers, `emails` always a list, `privacy_proxy` (Withheld for Privacy ID, per domain), socket noise moved from `raw_whois` to `warnings`.
+
+## v1.1.24
+
+- `urlscan_search(query, limit, cursor)`: urlscan search API only (GET, never submits), cached under `urlscan:search`, counted against the `urlscan` budget, key rotation on 401/403/429. urlscan's `has_more` is unreliable, so a full page with a larger `total` also yields `next_cursor` (the last row's `sort`, passed back as `search_after`).
+- `extract.py` (zero imports): `find_trackers` / `find_contacts` / `find_indicators`. `active_fetch` returns `trackers` and `contacts`; entities types `tracker` and `contact` (with `kind`). Planned reuse: `urlscan_result` DOM.
+- AbuseIPDB: the verbose check's `reports` (newest ~100) are digested into `reports`, `report_comments` (distinct, with `times_reported`), `category_counts` (+ `category_counts_basis`), `reporter_countries`; comment IPs/URLs/e-mails become entities ("mentioned in abuse report comment"). Bulk CSV gains `AbuseIPDB Categories` (27 columns).
 
 ## Open items
 - **Validin licence:** MCP use by you personally fits the single-user licence. Validin stays `personal_only`, so it is unavailable when SERVER_MODE or TRAINING_MODE is set.

@@ -803,11 +803,38 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
         sev = "high" if risk_level == "high" else ("medium" if risk_level == "medium" else "low")
         lines.append(f"- risk_level: {color_severity(risk_level, sev, use_color)}")
         lines.append(f"- abuse_confidence_score: {color_severity(str(score), sev, use_color)}")
-        for key in ("target_type", "ip_address", "country_code", "usage_type", "isp", "domain", "total_reports", "last_reported_at", "is_whitelisted"):
+        for key in ("target_type", "ip_address", "country_code", "usage_type", "isp", "domain", "total_reports",
+                    "distinct_reporters", "last_reported_at", "is_whitelisted", "is_tor"):
             value = payload.get(key)
             if value in (None, "", []):
                 continue
             lines.append(f"- {key}: {value}")
+        hostnames = payload.get("hostnames") or []
+        if hostnames:
+            lines.append(f"- hostnames: {', '.join(str(h) for h in hostnames)}")
+        cats = payload.get("category_counts") or {}
+        if cats:
+            basis = payload.get("reports_returned")
+            scope = f"newest {basis} reports" if basis else f"{payload.get('report_window_days', 90)}d"
+            lines.append(f"- categories ({scope}): "
+                         + ", ".join(f"{name} x{count}" for name, count in cats.items()))
+        countries = payload.get("reporter_countries") or {}
+        if countries:
+            lines.append("- reporter_countries: " + ", ".join(f"{c} x{n}" for c, n in countries.items()))
+        comments = payload.get("report_comments") or []
+        if comments:
+            shown = comments if full else comments[:5]
+            lines.append(f"- report comments ({len(comments)} distinct, newest first; reporter-written, unverified):")
+            for item in shown:
+                when = str(item.get("last_reported_at") or "")[:10]
+                times = item.get("times_reported") or 1
+                suffix = f" (x{times})" if times > 1 else ""
+                text = str(item.get("comment") or "")
+                if not full and len(text) > 200:
+                    text = text[:197] + "..."
+                lines.append(f"  [{when}]{suffix} {text}")
+            if not full and len(comments) > len(shown):
+                lines.append(f"  ... (+{len(comments) - len(shown)} more; use 'full')")
 
     def greynoise_render(provider: str, payload: dict, lines: list[str], use_color: bool) -> None:
         lines.append(provider_header(provider, use_color))
