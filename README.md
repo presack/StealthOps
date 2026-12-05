@@ -1,6 +1,6 @@
 # StealthOps
 
-Privacy-hardened OSINT and network reconnaissance. DNS, WHOIS, MX records, HTTP headers, and 17 threat-intel enrichment providers — with optional Tor routing for operational security.
+Privacy-hardened OSINT and network reconnaissance. DNS, WHOIS, MX records, HTTP headers, Microsoft 365 / Google Workspace tenant discovery, and 19 threat-intel enrichment providers — with optional Tor routing for operational security.
 
 ![Web dashboard](assets/screenshot-web-result.png)
 
@@ -57,6 +57,8 @@ Key commands:
 8.8.8.8                       look up a target (any IP, domain, or URL)
                               defanged indicators accepted: 8.8[.]8.8, example[.]com
 last / reload / full          recall / re-fetch (bypass cache) / expand last result
+m365 example.com              Microsoft 365 tenant + Google Workspace check only
+                              (also accepts an email address or URL)
 
 # Enrichment
 enrich all                    persistent mode: run all providers on every query
@@ -80,6 +82,27 @@ mode public                   direct route
 # Other
 help                          grouped command reference
 web                           launch web server in background
+```
+
+---
+
+### Cloud tenant discovery (Microsoft 365 / Google Workspace)
+
+Every domain or URL query includes a **Cloud tenant** section — free, no API key, routed through Tor in stealth mode:
+
+- **Microsoft 365 / Entra ID** — tenant ID, organization name, initial `*.onmicrosoft.com` domain (from DKIM), Managed vs Federated sign-in and the federated identity provider host (ADFS, Okta, Ping…), and cloud (Commercial, GCC, GCC High, DoD, China).
+- **Google Workspace** — detected from MX and SPF; `google-site-verification` tokens are listed as pivot values.
+
+It is not gated on M365-looking DNS, so tenants behind third-party mail gateways (Proofpoint, Mimecast) are still found. Consumer domains (gmail.com, outlook.com) are labeled as consumer accounts, not organization tenants. Subdomains fall back to the parent domain's tenant.
+
+```
+=== CLOUD TENANT ===  [source: login.microsoftonline.com + DNS]
+Microsoft 365 / Entra: tenant found
+  Tenant ID: 64afd9ba-0ecf-4acf-bc36-935f6235ba8b
+  Org Name: Massachusetts Institute of Technology
+  Initial Domain: mitprod.onmicrosoft.com
+  Auth: Federated -> okta.mit.edu
+  Cloud: Commercial | region NA
 ```
 
 ---
@@ -126,12 +149,12 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 
 **Web UI:** navigate to `/bulk`, paste indicators into the text box, select providers (VT + AbuseIPDB + GreyNoise + OTX pre-checked), and submit. A progress bar tracks completion; click Download CSV when done.
 
-**Triage columns** (24 total — blank where not applicable to the indicator type):
+**Triage columns** (26 total — blank where not applicable to the indicator type):
 
 | Group | Columns |
 |---|---|
 | Core | Target, Type, PTR/Hostname, Resolved IPs, ASN, Organization, Country, CIDR, City |
-| Domain | Registrar, Created, Expires, Domain Status, Nameservers, MX Hosts |
+| Domain | Registrar, Created, Expires, Domain Status, Nameservers, MX Hosts, M365 Tenant, M365 Auth |
 | Threat intel | VT Malicious, VT Reputation, AbuseIPDB Score, AbuseIPDB Risk, GreyNoise, Shodan, OTX Pulses, IPv4 Prefixes |
 | | Notes |
 
@@ -141,14 +164,14 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 
 ## Enrichment providers
 
-17 providers. Run `stealthops --configure-keys` to enter keys interactively, or use `set-key` in console mode.
+19 providers. Run `stealthops --configure-keys` to enter keys interactively, or use `set-key` in console mode.
 
 | Provider | Alias | Targets | Key required |
 |---|---|---|---|
 | VirusTotal | `vt` | IP · Domain · URL | Yes |
 | ViewDNS | `vd` | IP · Domain · URL | Yes |
 | MXToolbox | `mx` | IP · Domain · URL | Yes |
-| DNSDB | `ddb` | IP · Domain · URL | Yes |
+| DNSDB | `ddb` | IP · Domain · URL | Yes (APIv2; domain lookups include subdomains + their IP history) |
 | urlscan.io | `us` | IP · Domain · URL | Yes |
 | AlienVault OTX | `otx` | IP · Domain | Yes |
 | Shodan | — | IP · ASN | Yes |
@@ -162,6 +185,8 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 | BGPView | `bv` | ASN | No (free) |
 | Spamhaus ASN-DROP | — | ASN | No (free) |
 | RIPEstat | `rs` | ASN | No (free) |
+| Wayback Machine | `wb` | Domain | No (free) |
+| Validin | `vl` | IP · Domain | Yes — on-demand only, personal mode only |
 
 Keys are stored in `%LOCALAPPDATA%\StealthOps\keys.env` (Windows) or `~/.config/stealthops/keys.env` (Linux). Environment variables take precedence if set.
 
