@@ -127,7 +127,8 @@ def run_cli(args: argparse.Namespace) -> int:
         if not parse_enrichment_selection(args.enrich):
             print("error: --enrich-only requires --enrich with one or more providers")
             return 1
-        return execute_enrichment_only(enrichment_manager, target, args.enrich, args.json, use_color=use_color)
+        rc, _ = execute_enrichment_only(enrichment_manager, target, args.enrich, args.json, use_color=use_color)
+        return rc
 
     if route_mode == "stealth":
         print(f"[privacy] tor_verified={tor_ok}")
