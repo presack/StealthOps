@@ -1,12 +1,15 @@
 """StealthOps MCP server (stdio only).
 
-    stealthops mcp [--allow-active] [--mode stealth|strict|public]
+    stealthops mcp [--allow-active] [--allow-downloads] [--mode stealth|strict|public]
 
 Exposes the service layer (service.py) as MCP tools.  Local only: stdio
 transport, no network listener, no telemetry.  Passive tools are always
 available; the two tools that contact the target (`active_fetch`,
 `asset_hash`) are registered only with --allow-active, and even then go
-through a verified Tor circuit with no fallback.
+through a verified Tor circuit with no fallback.  `vt_download` (malware
+samples from VirusTotal into the evidence store) is registered only with
+--allow-downloads: it never touches the target, but it brings live malware
+onto this machine, so it has its own switch.
 
 MCP tool annotations are hints a client may ignore or auto-approve; the
 --allow-active switch is the real gate.
@@ -37,6 +40,8 @@ Rules this server enforces:
 - Active tools (active_fetch, asset_hash), when enabled, contact the target through a verified Tor
   circuit only. If Tor is unavailable they return {"error": "tor_unavailable", "sent": false}.
   Ask the user before each active call.
+- vt_download, when enabled, saves a malware sample from VirusTotal to the local evidence store
+  (read-only, never executed, never returned). Ask the user before each download.
 - Provider quotas are enforced: "budget_exhausted" means stop using that provider until resets_at.
 
 Results use one shape (schema_version 1). Prefer the `entities` list (type, value, source, relation(s),
@@ -84,7 +89,7 @@ def _default_cache_path() -> None:
         pass
 
 
-def build_server(service: Any, allow_active: bool = False):
+def build_server(service: Any, allow_active: bool = False, allow_downloads: bool = False):
     """Create the MCPServer bound to *service* (a service.StealthService)."""
     import anyio
     from mcp.server.mcpserver import MCPServer
@@ -166,6 +171,20 @@ def build_server(service: Any, allow_active: bool = False):
         cursor=next_cursor for the next page."""
         return await call(service.urlscan_search, query, limit=limit, cursor=cursor, defang=defang, fresh=fresh)
 
+    @server.tool(annotations=passive)
+    async def vt_relations(target: str, relationships: list[str] | None = None, limit: int = 10,
+                           cursor: str | None = None, defang: bool = False, fresh: bool = False) -> dict[str, Any]:
+        """VirusTotal relationships (passive, VirusTotal only). For a domain or IP: files that
+        contact it when run (communicating_files), were downloaded from it (downloaded_files) or
+        contain it (referrer_files) — default all three. For a file hash (MD5/SHA-1/SHA-256):
+        contacted_domains, contacted_ips, itw_urls (default), plus contacted_urls, itw_domains,
+        execution_parents, dropped_files; file relationships need a premium/GTI key. Each file
+        has name, type, size, detections, threat label, first submission, `downloadable` and a
+        VT link. limit up to 40 per relationship; to page, name one relationship and pass its
+        cursor. Zero-detection referrer files of popular domains are usually noise."""
+        return await call(service.vt_relations, target, relationships, limit=limit, cursor=cursor,
+                          defang=defang, fresh=fresh)
+
     @server.tool(annotations=tor_read)
     async def ns_lookup(domain: str, types: list[str] | None = None) -> dict[str, Any]:
         """Current DNS records (default NS, MX, TXT) via Cloudflare DNS-over-HTTPS *through Tor*,
@@ -204,6 +223,20 @@ def build_server(service: Any, allow_active: bool = False):
             never executed); off by default because assets can be malware."""
             return await call(service.asset_hash, url, save_evidence=save_evidence)
 
+    if allow_downloads:
+        download = ToolAnnotations(read_only_hint=False, open_world_hint=True, destructive_hint=False,
+                                   idempotent_hint=True)
+
+        @server.tool(annotations=download)
+        async def vt_download(file_hash: str, max_bytes: int = 33554432) -> dict[str, Any]:
+            """DOWNLOADS LIVE MALWARE to this machine. Fetches one sample from VirusTotal (needs a
+            key with download privileges) and saves it to the local evidence store: read-only,
+            marked as downloaded from the internet, never executed, never returned in the result.
+            Does not contact the target. Verifies the bytes against the hash; nothing is saved on
+            a mismatch or if the file exceeds max_bytes (default 32 MB, max 128 MB). Ask the user
+            first. Returns hashes, size and evidence paths."""
+            return await call(service.vt_download, file_hash, max_bytes=max_bytes)
+
     @server.resource("stealthops://methodology", name="methodology", title="Investigation methodology",
                      mime_type="text/markdown",
                      description="Passive-first workflow, pivot techniques and attribution language")
@@ -241,6 +274,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="stealthops mcp", description="Run the StealthOps MCP server over stdio")
     parser.add_argument("--allow-active", action="store_true",
                         help="Register active_fetch / asset_hash (contact the target, Tor-only, no fallback)")
+    parser.add_argument("--allow-downloads", action="store_true",
+                        help="Register vt_download (malware samples from VirusTotal into the evidence store)")
     parser.add_argument("--mode", default="stealth", choices=["public", "stealth", "strict"],
                         help="Routing for registry/Microsoft lookups (strict = via Tor, no fallback). "
                              "Default: stealth")
@@ -271,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
-    server = build_server(service, allow_active=args.allow_active)
+    server = build_server(service, allow_active=args.allow_active, allow_downloads=args.allow_downloads)
     server.run("stdio")
     return 0
 

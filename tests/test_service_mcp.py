@@ -263,7 +263,8 @@ class TestBudgetsAndShape:
 # 4. Server startup / tool listing / install hint
 # ---------------------------------------------------------------------------
 
-PASSIVE_TOOLS = {"lookup", "list_providers", "rdap_domain", "dns_history", "ns_lookup", "tor_status", "urlscan_search"}
+PASSIVE_TOOLS = {"lookup", "list_providers", "rdap_domain", "dns_history", "ns_lookup", "tor_status", "urlscan_search",
+                 "vt_relations"}
 ACTIVE_TOOLS = {"active_fetch", "asset_hash"}
 
 

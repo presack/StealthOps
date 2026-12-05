@@ -364,6 +364,8 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("    <provider> [target]            run single provider (uses last target if omitted)")
             print("    providers                      provider status, keys, aliases, and session usage")
             print("    m365 [domain]                  Microsoft 365 tenant + Google Workspace check (free, no key)")
+            print("    vtrel [target] [rel ...]       VirusTotal relationships (files <-> domains/IPs; hash pivots)")
+            print("    vtdl <hash>                    Download a sample from VirusTotal to the evidence store (asks first)")
             print("")
             print(f"  {_h('Keys')}")
             print("    set-key [provider key]         add or update API key (no args = wizard)")
@@ -608,6 +610,42 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
 
         if cmd == "status":
             print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color))
+            print("")
+            continue
+
+        if cmd in {"vtrel", "vtdl"}:
+            from formatter import format_vt_relations
+            from service import StealthService
+            svc = StealthService(tor_engine=tor_engine, manager=enrichment_manager, load_keystore=False)
+            try:
+                if cmd == "vtrel":
+                    vt_target = refang(parts[1]) if len(parts) > 1 else (last_target or "")
+                    if not vt_target:
+                        print("usage: vtrel <domain|ip|hash> [relationship ...]")
+                        print("")
+                        continue
+                    vt_result = svc.vt_relations(vt_target, parts[2:] or None, limit=10)
+                else:
+                    if len(parts) < 2:
+                        print("usage: vtdl <md5|sha1|sha256>")
+                        print("")
+                        continue
+                    import evidence as _evidence
+                    answer = input(f"Download LIVE MALWARE sample {parts[1]} from VirusTotal into "
+                                   f"{_evidence.root()}? (stored read-only, never run) [y/N] ").strip().lower()
+                    if answer not in {"y", "yes"}:
+                        print("cancelled")
+                        print("")
+                        continue
+                    vt_result = svc.vt_download(parts[1])
+            except KeyboardInterrupt:
+                _print_interrupted()
+                continue
+            if emit_json:
+                import json as _json
+                print(_json.dumps(vt_result, indent=2, default=str))
+            else:
+                print(format_vt_relations(vt_result, use_color))
             print("")
             continue
 

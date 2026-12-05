@@ -22,6 +22,11 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
   time, Tor exit, headers, flags) to the user's evidence folder; `evidence.record_path` and
   `evidence.sha256` in the result are what to cite. Saved files are read-only `.bin` files
   and are never opened or run. `asset_hash` saves only with `save_evidence=true`.
+- **Samples only with approval.** `vt_download` exists only when the server was started
+  with `--allow-downloads`. It contacts VirusTotal, never the target, but it puts live
+  malware on the user's machine: ask before each download. The sample is saved read-only
+  to the evidence folder, verified against the hash, never returned in the result and never
+  opened. Analysis belongs in an isolated VM; endpoint antivirus may quarantine the file.
 - **Page flags are leads.** `obfuscated_inline_script` (packers, javascript-obfuscator,
   eval of decoded data) and `noscript_decoy_suspected` (different content for clients
   without JavaScript, i.e. scanners) are common on phishing kits but also on legitimate
@@ -103,6 +108,7 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 | Page title / HTML hash | same `http.title` or body hash on other hosts | medium; generic titles are noise |
 | urlscan search | `urlscan_search`: `domain:`, `page.ip:`, `hash:<resource sha256>`, `page.title:"..."`, `page.asn:`, `date:>now-30d`; page with `cursor` | depends on the field; `hash:` on a non-library resource is strong |
 | Analytics / ad IDs | `active_fetch` `trackers` (GA4 `G-`, `UA-`, `GTM-`, AdSense `ca-pub-`, Meta pixel, Yandex Metrica, ...); pivot with each tracker's `urlscan_query` | strong when the same ID is on two sites, **unless** it ships with a template or theme (check whether many unrelated sites share it) |
+| VirusTotal relationships | `vt_relations` on a domain/IP: `communicating_files` (malware calls home here: strong), `downloaded_files` (payload hosting), `referrer_files` (a file merely contains the string: weak); on a hash: `contacted_domains` / `contacted_ips`, `itw_urls` (where it was downloaded) | strong when the files are detected and the infrastructure isn't shared; weak for zero-detection referrer files and for CDN/cloud infrastructure that every sample contacts |
 | Contact handles | `active_fetch` `contacts`: Telegram / Discord / WhatsApp / Signal links, e-mails, GitHub | strong for operator attribution when unique; ignore platform-wide links |
 | Asset filenames with `?v=` | kit build versions in asset URLs (`active_fetch` `asset_urls`) | medium |
 | Registrar + creation-date clustering | same registrar, nameservers and created within hours | medium |
@@ -117,6 +123,14 @@ AdSense (`filename:"adsbygoogle.js?client=ca-pub-..."`) is unverified. Universal
 `UA-` and Meta pixel IDs don't appear in a loader filename and can't be pivoted this way.
 Many hits for one ID are often repeat scans of the same site: look at the distinct
 `domain`s.
+
+**VirusTotal relationship noise.** Sandboxes record every connection, so `contacted_domains`
+includes OS and CDN traffic (Microsoft, Akamai/Edgecast `*.phicdn.net`, certificate checks):
+pivot only on infrastructure that isn't platform-wide. On popular domains, `referrer_files`
+is mostly installers and documents that mention the domain. Counts can be huge (42,000+
+communicating files for a famous sinkhole): a big count means "well known", not "the
+operator's". Read `detections` and `threat_label` per file, and `first_submission` to
+place samples in your time window.
 
 **Privacy-proxy IDs are per domain.** Withheld for Privacy (Namecheap) issues a new
 `<hash>.protect@` address for every domain, not one per customer. Two domains with the

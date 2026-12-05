@@ -6,7 +6,7 @@ import ctypes
 import os
 import sys
 from datetime import datetime, timezone
-from typing import Callable
+from typing import Any, Callable
 
 _ANSI_READY: bool | None = None
 
@@ -498,6 +498,43 @@ def build_enrichment_consensus(enrichment_data: dict) -> list[str]:
 # ---------------------------------------------------------------------------
 # Enrichment report
 # ---------------------------------------------------------------------------
+
+def format_vt_relations(result: dict[str, Any], use_color: bool = False, full: bool = False) -> str:
+    """Console rendering of a service.vt_relations / vt_download envelope."""
+    lines = [f"=== VIRUSTOTAL {result.get('tool', '').upper().replace('_', ' ')} ===  [{result.get('target')}]"]
+    if result.get("error"):
+        lines.append(f"- error: {result['error']}")
+    for rel, entry in (result.get("results") or {}).items():
+        data = (entry or {}).get("data") or {}
+        if result.get("tool") == "vt_download":
+            if data.get("evidence"):
+                lines.append(f"- saved: {data['evidence'].get('body_path')}")
+                lines.append(f"- sha256 {data.get('sha256')}  md5 {data.get('md5')}  size {data.get('size')}")
+                lines.append(f"- {data.get('link')}")
+            continue
+        if entry.get("error"):
+            lines.append(f"[{rel}] error: {entry['error']}")
+            continue
+        total = data.get("total")
+        lines.append(f"[{rel}] {data.get('relation', '')}: {total if total is not None else '?'} total, "
+                     f"{data.get('detected_in_page', 0)} of {data.get('returned', 0)} shown detected")
+        items = data.get("items") or []
+        for item in items if full else items[:10]:
+            det = item.get("detections") or "-"
+            if item.get("type") == "file":
+                label = f" {item['threat_label']}" if item.get("threat_label") else ""
+                dl = " [downloadable]" if item.get("downloadable") else ""
+                lines.append(f"  {det:>7} {item.get('sha256')} {item.get('name') or '?'} "
+                             f"({item.get('file_type') or '?'}, {item.get('size') or '?'} B, "
+                             f"first {str(item.get('first_submission') or '?')[:10]}){label}{dl}")
+            else:
+                value = item.get("domain") or item.get("ip") or item.get("url") or item.get("id")
+                extra = item.get("as_owner") or item.get("registrar") or ""
+                lines.append(f"  {det:>7} {value} {extra}".rstrip())
+    for warning in result.get("warnings") or []:
+        lines.append(f"! {warning}")
+    return colorize_report("\n".join(lines), use_color)
+
 
 def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
     def ts_to_iso(value: object) -> str:

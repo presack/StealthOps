@@ -1,6 +1,6 @@
 # StealthOps MCP server: design note
 
-Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). v1.1.24 adds `urlscan_search`, tracker/contact extraction and AbuseIPDB report comments. v1.1.25: evidence files + page flags. v1.1.26: noise detection (F) + research-instance retest fixes. v1.1.27: OTX overhaul + urlscan tracker-ID search. v1.1.28: retest follow-ups (comments, privacy services, wildcard tri-state). Next, wildcard/CDN noise detection, the remaining C2 tools, the case store.
+Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). v1.1.24 adds `urlscan_search`, tracker/contact extraction and AbuseIPDB report comments. v1.1.25: evidence files + page flags. v1.1.26: noise detection (F) + research-instance retest fixes. v1.1.27: OTX overhaul + urlscan tracker-ID search. v1.1.28: retest follow-ups (comments, privacy services, wildcard tri-state). v1.1.29: VirusTotal relationships + opt-in sample download. Next, wildcard/CDN noise detection, the remaining C2 tools, the case store.
 
 Implementation notes that differ from the draft:
 - MCP SDK 2.x renamed FastMCP to `MCPServer` (`mcp.server.mcpserver`); the server targets that API.
@@ -201,6 +201,12 @@ From the first live investigation:
 - **Wildcard tri-state**: `wildcard_dns_suspected` is `null` with `wildcard_basis: "no passive-DNS/subdomain provider in this lookup"` when no provider returned subdomain / rrset / scan lists; otherwise `wildcard_basis` lists the providers examined.
 - **urlscan**: zero hits after a tracker rewrite warn about GA4-via-GTM (search the GTM- ID) and suggest `hash:` / `page.title:` / `domain:` pivots; unrewritable tracker shapes (UA-, Meta pixel) get the same alternatives; `total == 10000` is flagged as urlscan's count ceiling.
 - **Docs**: methodology notes that MCP clients may cache tool schemas until reconnect.
+
+## v1.1.29
+
+- **`vt_relations`** (passive, VT only): `virustotal.relations()` → `/api/v3/{domains|ip_addresses|files}/{id}/{relationship}`. Domain/IP: `communicating_files`, `downloaded_files`, `referrer_files` (default all). Hash (MD5/SHA-1/SHA-256): `contacted_domains`, `contacted_ips`, `itw_urls` (default), `contacted_urls`, `itw_domains`, `execution_parents`, `dropped_files` (premium/GTI; a 403 says so). Items normalized per object type (file: sha256, name, type, size, detections "m/total", threat label, first submission, `downloadable`, GUI link). `total` = `meta.count`, `next_cursor` = `meta.cursor`; paging needs one relationship. Cache scope `vt:relations`; each relationship is one VT call against the `virustotal` budget (default 4/minute: a premium key should raise `STEALTHOPS_BUDGET_VIRUSTOTAL`; the budget-exhausted warning says how). Entities: hash/domain/ip/url with the relationship's human relation.
+- **`vt_download`** (MCP only with `--allow-downloads`, separate from `--allow-active` because it never touches the target): `/files/{hash}/download_url` → short-lived signed GCS URL (an access token: never returned, logged or put in errors; transport errors report the exception type only) → streamed with a byte cap (default 32 MB, max 128 MB) through a session with `trust_env=False`, no redirects. Bytes must match the requested MD5/SHA-1/SHA-256 and be complete, else nothing is saved. Saved through `evidence.save` (read-only `.bin`, Mark-of-the-Web, record with hashes). Own budget `virustotal_download` (20/day) on top of the API call. Verified live 2026-12-05 with a download-enabled key (on a benign sample).
+- **Console**: `vtrel [target] [rel ...]`, `vtdl <hash>` (y/N confirmation) via `StealthService` sharing the console's manager and Tor engine; `formatter.format_vt_relations`.
 
 ## Open items
 - **Validin licence:** MCP use by you personally fits the single-user licence. Validin stays `personal_only`, so it is unavailable when SERVER_MODE or TRAINING_MODE is set.
