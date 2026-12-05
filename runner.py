@@ -84,7 +84,9 @@ def execute_query(
         if enrichment_manager and parse_enrichment_selection(enrichment_selection):
             result["enrichment"] = run_with_activity(
                 "Gathering enrichment",
-                lambda: enrichment_manager.run(target, enrichment_selection),
+                lambda: enrichment_manager.run(
+                    target, enrichment_selection, passive_only=query_engine.config.passive_only,
+                ),
             )
             result["enrichment"]["_use_color"] = bool(use_color)
         elapsed = time.monotonic() - start
@@ -106,6 +108,7 @@ def execute_enrichment_only(
     selection: str,
     emit_json: bool,
     use_color: bool = False,
+    passive_only: bool = False,
 ) -> tuple[int, dict | None]:
     try:
         if not internet_available(timeout=1.0):
@@ -124,7 +127,7 @@ def execute_enrichment_only(
             print(border)
         print("")
         start = time.monotonic()
-        result = run_with_activity("Gathering enrichment", lambda: enrichment_manager.run(target, selection))
+        result = run_with_activity("Gathering enrichment", lambda: enrichment_manager.run(target, selection, passive_only=passive_only))
         result["_use_color"] = bool(use_color)
         elapsed = time.monotonic() - start
         if emit_json:

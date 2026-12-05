@@ -81,6 +81,7 @@ mode strict                   target, DNS, RDAP and lookups via Tor (slower)
 mode public                   everything direct
 headers on                    fetch HTTP headers (contacts the target; via Tor in stealth/strict)
 headers                       show headers for the last target (fetched in the background)
+passive on                    third-party sources only: no live DNS, PTR or headers (see below)
 
 # Other
 help                          grouped command reference
@@ -117,6 +118,7 @@ stealthops 8.8.8.8
 stealthops example.com --enrich all
 stealthops example.com --headers          # headers fetched via Tor (default stealth mode)
 stealthops example.com --mode strict
+stealthops example.com --passive-only --enrich all   # third-party sources only
 stealthops 8.8.8.8 --enrich vt,shodan --json
 stealthops --web
 stealthops --providers
@@ -173,8 +175,8 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 | Provider | Alias | Targets | Key required |
 |---|---|---|---|
 | VirusTotal | `vt` | IP · Domain · URL | Yes |
-| ViewDNS | `vd` | IP · Domain · URL | Yes |
-| MXToolbox | `mx` | IP · Domain · URL | Yes |
+| ViewDNS | `vd` | IP · Domain · URL | Yes (its live DNS lookups are skipped in passive-only runs) |
+| MXToolbox | `mx` | IP · Domain · URL | Yes (*resolver* class: live checks against the target's nameservers) |
 | DNSDB | `ddb` | IP · Domain · URL | Yes (APIv2; domain lookups include subdomains + their IP history) |
 | urlscan.io | `us` | IP · Domain · URL | Yes |
 | AlienVault OTX | `otx` | IP · Domain | Yes |
@@ -192,7 +194,9 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 | Wayback Machine | `wb` | Domain | No (free) |
 | Validin | `vl` | IP · Domain | Yes — on-demand only, personal mode only |
 
-Keys are stored in `%LOCALAPPDATA%\StealthOps\keys.env` (Windows) or `~/.config/stealthops/keys.env` (Linux). Environment variables take precedence if set.
+Keys are stored in `%LOCALAPPDATA%\StealthOps\keys.env` (Windows) or `~/.config/stealthops/keys.env` (Linux). Environment variables take precedence if set. Keys are redacted from all output, including provider error messages, which can otherwise contain the request URL with the key in it.
+
+`stealthops --providers` shows each provider's **traffic class**: `passive` (only the provider sees the lookup) or `resolver` (the provider resolves the name live, so the target's nameservers are queried).
 
 ---
 
@@ -224,6 +228,18 @@ stealthops --console                        # then: mode public|stealth|strict
 ```
 
 `stealth-all` is accepted as an alias for `strict`.
+
+### Passive-only
+
+`--passive-only` (console: `passive on`) uses **third-party data sources only**. Nothing reaches the target or its nameservers, not even through Tor:
+
+| Runs | Skipped |
+|---|---|
+| RDAP / WHOIS, network WHOIS for IP targets, ASN lookups | Live DNS (A/AAAA/NS/TXT/MX…), reverse DNS (PTR) |
+| Microsoft tenant ID / org / federation (asks Microsoft, not the target) | HTTP headers |
+| Enrichment providers' stored data (VirusTotal, Shodan, DNSDB, urlscan search…) | MXToolbox; ViewDNS live DNS lookups; urlscan scan submission |
+
+Why skip DNS? Even through a public resolver, the target's authoritative nameservers are asked, and the operator of a freshly registered attacker domain may watch those logs. Use DNSDB or Validin history instead. Routing modes still apply to what does run.
 
 Tor discovery order: `TOR_PATH` env var → managed runtime → bundled → system PATH.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+from contextvars import ContextVar
 import os
 from urllib.parse import urlparse
 
@@ -43,6 +44,17 @@ def normalize_asn(value: str) -> str | None:
     if number <= 0 or number > 4294967295:
         return None
     return str(number)
+
+
+# Set by EnrichmentManager for the duration of a passive-only run: adapters
+# must not trigger anything that makes a third party contact the target
+# (e.g. urlscan scan submission).  Context-local, so concurrent runs in other
+# threads are unaffected.
+_PASSIVE_ONLY: ContextVar[bool] = ContextVar("stealthops_passive_only", default=False)
+
+
+def passive_only_active() -> bool:
+    return _PASSIVE_ONLY.get()
 
 
 def short_http_error(response: requests.Response) -> str:

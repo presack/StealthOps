@@ -40,6 +40,9 @@ def parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
                            help="Enrichment providers: off, all, or comma-separated list (e.g. virustotal,spur)")
     query_grp.add_argument("--enrich-only", action="store_true",
                            help="Run enrichment providers only, skip core query (requires --enrich)")
+    query_grp.add_argument("--passive-only", action="store_true",
+                           help="Third-party sources only: skip live DNS, PTR, HTTP headers and providers "
+                                "that query the target's nameservers (MXToolbox; ViewDNS live lookups)")
     query_grp.add_argument("--pdf", nargs="?", const=True, default=None, metavar="PATH",
                            help="Save a PDF report after the query (default path: ~/Downloads)")
     query_grp.add_argument("--no-color", action="store_true", help="Disable ANSI color output")
@@ -123,6 +126,9 @@ def run_cli(args: argparse.Namespace) -> int:
         print(f"[privacy] tor_runtime={message}")
     # Only bring Tor up if this run will route something through it: strict always;
     # stealth only when headers (the sole target-contact step) are requested.
+    if args.passive_only and args.headers:
+        print("[privacy] --passive-only: ignoring --headers (header fetch contacts the target)")
+        args.headers = False
     needs_tor = route_mode == "strict" or (route_mode == "stealth" and bool(args.headers) and not args.enrich_only)
     tor_ok = tor_engine.ensure_tor() if needs_tor else False
     if needs_tor and not tor_ok and not args.install_tor and not args.block_non_tor:
@@ -130,7 +136,7 @@ def run_cli(args: argparse.Namespace) -> int:
 
     query_engine = StealthQueryEngine(
         tor_engine,
-        QueryConfig(block_non_tor=args.block_non_tor, route_mode=route_mode),
+        QueryConfig(block_non_tor=args.block_non_tor, route_mode=route_mode, passive_only=args.passive_only),
     )
     enrichment_manager = EnrichmentManager()
     use_color = color_enabled(args.no_color) and not args.json
@@ -139,7 +145,9 @@ def run_cli(args: argparse.Namespace) -> int:
         if not parse_enrichment_selection(args.enrich):
             print("error: --enrich-only requires --enrich with one or more providers")
             return 1
-        rc, _ = execute_enrichment_only(enrichment_manager, target, args.enrich, args.json, use_color=use_color)
+        rc, _ = execute_enrichment_only(
+            enrichment_manager, target, args.enrich, args.json, use_color=use_color, passive_only=args.passive_only,
+        )
         return rc
 
     if needs_tor:

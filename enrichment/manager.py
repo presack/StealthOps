@@ -28,7 +28,17 @@ from .providers import (
     virustotal,
     wayback,
 )
-from .providers._shared import classify_target
+from .providers._shared import _PASSIVE_ONLY, classify_target
+
+from utils import expand_secret, redact, redact_obj, secret_values_from_env
+
+# Traffic classes (who can observe a lookup):
+#   passive-third-party  only the provider sees it; the target cannot
+#   resolver             the provider resolves names live, so the target's
+#                        authoritative nameservers are queried (by the provider)
+#   active-target        sends traffic to the target itself (no provider does)
+TRAFFIC_CLASSES = ("passive-third-party", "resolver", "active-target")
+TRAFFIC_CLASS_SHORT = {"passive-third-party": "passive", "resolver": "resolver", "active-target": "active"}
 
 _PROVIDER_ADAPTERS = {
     "virustotal": virustotal,
@@ -66,6 +76,9 @@ class ProviderSpec:
     # personal_only: licence is single-user — unavailable in SERVER_MODE and
     # TRAINING_MODE regardless of which keys are configured.
     personal_only: bool = False
+    # Who can observe the lookup (see TRAFFIC_CLASSES).  Passive-only runs skip
+    # anything that isn't "passive-third-party".
+    traffic_class: str = "passive-third-party"
 
 
 PROVIDER_SPECS: dict[str, ProviderSpec] = {
@@ -74,7 +87,8 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
     "censys": ProviderSpec("censys", "Censys", ("CENSYS_API_KEY", "CENSYS_API_ID", "CENSYS_API_SECRET"), True, ("ip", "asn")),
     "spur": ProviderSpec("spur", "Spur", ("SPUR_API_KEY",), True, ("ip",)),
     "viewdns": ProviderSpec("viewdns", "ViewDNS", ("VIEWDNS_API_KEY",), True, ("ip", "domain", "url")),
-    "mxtoolbox": ProviderSpec("mxtoolbox", "MXToolbox", ("MXTOOLBOX_API_KEY",), True, ("ip", "domain", "url")),
+    # Live DNS/MX/SPF/DMARC/PTR checks: MXToolbox queries the target's nameservers.
+    "mxtoolbox": ProviderSpec("mxtoolbox", "MXToolbox", ("MXTOOLBOX_API_KEY",), True, ("ip", "domain", "url"), traffic_class="resolver"),
     "abuseipdb": ProviderSpec("abuseipdb", "AbuseIPDB", ("ABUSEIPDB_API_KEY",), True, ("ip",)),
     "ipinfo": ProviderSpec("ipinfo", "IPinfo", (), True, ("ip",)),
     "greynoise": ProviderSpec("greynoise", "GreyNoise", ("GREYNOISE_API_KEY",), True, ("ip", "asn")),
@@ -226,6 +240,25 @@ class EnrichmentManager:
         """Re-read keys from os.environ without resetting usage counters."""
         self._keys = self._load_keys()
 
+    def secret_values(self) -> set[str]:
+        """Every key this manager could send, plus secret-looking env values."""
+        values = secret_values_from_env()
+        for keys in self._keys.values():
+            for key in keys:
+                values |= expand_secret(key)
+        return values
+
+    def _redacted(self, payload: Any) -> Any:
+        return redact_obj(payload, self.secret_values())
+
+    def _error_payload(self, exc: BaseException) -> dict[str, Any]:
+        return {"error": redact(str(exc), self.secret_values())}
+
+    @staticmethod
+    def passive_allowed(provider: str) -> bool:
+        spec = PROVIDER_SPECS.get(provider)
+        return bool(spec) and spec.traffic_class == "passive-third-party"
+
     def usage_snapshot(self) -> dict[str, dict[str, int]]:
         with self._usage_lock:
             return {name: dict(counters) for name, counters in self._usage.items()}
@@ -246,6 +279,7 @@ class EnrichmentManager:
                 "adapter_ready": spec.adapter_ready,
                 "opt_in": spec.opt_in,
                 "target_types": list(spec.target_types),
+                "traffic_class": spec.traffic_class,
                 "usage": usage.get(name, {"attempts": 0, "success": 0, "errors": 0}),
             }
         return status
@@ -275,12 +309,13 @@ class EnrichmentManager:
                 if prov not in short_alias or len(alias) < len(short_alias[prov]):
                     short_alias[prov] = alias
 
-        C_NAME, C_ALIAS, C_TARGETS, C_STATUS, C_KEY, C_CALLS = 20, 5, 18, 12, 22, 5
+        C_NAME, C_ALIAS, C_TARGETS, C_CLASS, C_STATUS, C_KEY, C_CALLS = 20, 5, 18, 8, 12, 22, 5
 
         hdr = (
             f"  {_c('Provider'.ljust(C_NAME), '1;97')}"
             f"  {_c('Alias'.ljust(C_ALIAS), '1;97')}"
             f"  {_c('Targets'.ljust(C_TARGETS), '1;97')}"
+            f"  {_c('Class'.ljust(C_CLASS), '1;97')}"
             f"  {_c('Status'.ljust(C_STATUS), '1;97')}"
             f"  {_c('Key'.ljust(C_KEY), '1;97')}"
             f"  {_c('Calls'.rjust(C_CALLS), '1;97')}"
@@ -289,6 +324,7 @@ class EnrichmentManager:
             f"  {_c('─' * C_NAME, '90')}"
             f"  {_c('─' * C_ALIAS, '90')}"
             f"  {_c('─' * C_TARGETS, '90')}"
+            f"  {_c('─' * C_CLASS, '90')}"
             f"  {_c('─' * C_STATUS, '90')}"
             f"  {_c('─' * C_KEY, '90')}"
             f"  {_c('─' * C_CALLS, '90')}"
@@ -323,6 +359,7 @@ class EnrichmentManager:
             name_col   = display[:C_NAME].ljust(C_NAME)
             alias_col  = alias_str[:C_ALIAS].ljust(C_ALIAS)
             target_col = target_label[:C_TARGETS].ljust(C_TARGETS)
+            class_col  = TRAFFIC_CLASS_SHORT.get(spec.traffic_class, spec.traffic_class)[:C_CLASS].ljust(C_CLASS)
             if not provider_available_in_mode(name):
                 status_text = "○ personal"
             elif has_key and spec.opt_in:
@@ -338,6 +375,7 @@ class EnrichmentManager:
                 f"  {_c(name_col, color)}"
                 f"  {_c(alias_col, color)}"
                 f"  {_c(target_col, color)}"
+                f"  {_c(class_col, color)}"
                 f"  {_c(status_col, color)}"
                 f"  {_c(key_col, color)}"
                 f"  {_c(calls_col, color)}"
@@ -347,6 +385,8 @@ class EnrichmentManager:
         if any(PROVIDER_SPECS[n].opt_in for n in PROVIDER_SPECS):
             lines.append("")
             lines.append(_c("  ● on demand = excluded from 'all'/bulk; run by alias (e.g. vl <target>)", "90"))
+        lines.append(_c("  Class: passive = only the provider sees it; resolver = provider queries the"
+                        " target's nameservers (skipped by --passive-only)", "90"))
         lines.append("")
         return lines
 
@@ -380,7 +420,14 @@ class EnrichmentManager:
                     resolved.append(name)
         return resolved
 
-    def run(self, target: str, raw_selection: str) -> dict[str, Any]:
+    def run(self, target: str, raw_selection: str, passive_only: bool = False) -> dict[str, Any]:
+        token = _PASSIVE_ONLY.set(bool(passive_only))
+        try:
+            return self._run(target, raw_selection, bool(passive_only))
+        finally:
+            _PASSIVE_ONLY.reset(token)
+
+    def _run(self, target: str, raw_selection: str, passive_only: bool) -> dict[str, Any]:
         requested = parse_enrichment_selection(raw_selection)
         if not requested:
             return {"enabled": False, "selection": [], "providers": {}}
@@ -410,18 +457,23 @@ class EnrichmentManager:
                     "target_type": target_type,
                 })
                 continue
+            if passive_only and not self.passive_allowed(provider):
+                out["skipped"].append({"provider": provider, "reason": "not_passive"})
+                continue
             keys = self._keys.get(provider, [])
             if self._provider_requires_key(provider) and not keys:
                 out["skipped"].append({"provider": provider, "reason": "missing_api_key"})
                 continue
             try:
                 payload = self._run_provider_with_fallback(provider, target, keys)
-                payload = self._with_summary(provider, payload)
+                payload = self._redacted(self._with_summary(provider, payload))
                 out["providers"][provider] = payload
                 self._record_usage(provider, error=bool(payload.get("error")))
             except Exception as exc:
-                out["providers"][provider] = {"error": str(exc)}
+                out["providers"][provider] = self._error_payload(exc)
                 self._record_usage(provider, error=True)
+        if passive_only:
+            out["passive_only"] = True
         return out
 
     @staticmethod
@@ -490,8 +542,17 @@ class EnrichmentManager:
         )
         return any(marker in text for marker in retry_markers)
 
-    def run_one(self, target: str, provider: str) -> dict[str, Any]:
-        """Run a single named provider and return its payload dict."""
+    def run_one(self, target: str, provider: str, passive_only: bool = False) -> dict[str, Any]:
+        """Run a single named provider and return its payload dict (keys redacted)."""
+        if passive_only and not self.passive_allowed(provider):
+            return {"error": "not_passive: provider queries target-controlled nameservers"}
+        token = _PASSIVE_ONLY.set(bool(passive_only))
+        try:
+            return self._run_one(target, provider)
+        finally:
+            _PASSIVE_ONLY.reset(token)
+
+    def _run_one(self, target: str, provider: str) -> dict[str, Any]:
         keys = self._keys.get(provider, [])
         target_type, _ = classify_target(target)
         if not provider_available_in_mode(provider):
@@ -502,12 +563,12 @@ class EnrichmentManager:
             return {"error": "missing_api_key"}
         try:
             payload = self._run_provider_with_fallback(provider, target, keys)
-            payload = self._with_summary(provider, payload)
+            payload = self._redacted(self._with_summary(provider, payload))
             self._record_usage(provider, error=bool(payload.get("error")))
             return payload
         except Exception as exc:
             self._record_usage(provider, error=True)
-            return {"error": str(exc)}
+            return self._error_payload(exc)
 
     def _run_provider_with_fallback(self, provider: str, target: str, keys: list[str]) -> dict[str, Any]:
         if not self._provider_requires_key(provider):

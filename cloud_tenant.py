@@ -302,7 +302,10 @@ def format_lines(section: dict[str, Any]) -> list[str]:
         lines.append(f"Google Workspace: {google['workspace']}")
         lines.append(f"  DNS Signals: {'; '.join(google.get('dns_signals') or [])}")
     else:
-        lines.append("Google Workspace: no signals")
+        lines.append(
+            "Google Workspace: not checked (passive-only: needs live DNS)"
+            if section.get("dns_skipped") else "Google Workspace: no signals"
+        )
     if google.get("site_verification"):
         lines.append(f"  Site Verification: {', '.join(google['site_verification'])}")
     if section.get("tor_routed"):

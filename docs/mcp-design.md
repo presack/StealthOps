@@ -1,0 +1,150 @@
+# StealthOps MCP server: design note
+
+Status: **Phase 1 done** (2026-12-05, uncommitted at time of writing). Phases 2-5 not started.
+Source: research-instance prompt, adjusted after a review against v1.1.21.
+
+## Goals
+
+1. Let any MCP client (Claude Code, Claude Desktop, others) use StealthOps for infrastructure research.
+2. Enforce the privacy rules in code, not in notes:
+   - active traffic is Tor-only and never falls back to direct;
+   - lookups are passive by default.
+3. Return structured, stable results instead of text an agent has to parse.
+4. Leave the CLI, console, web, bulk and PDF behaviour unchanged.
+
+## Decisions (agreed 2026-12-05)
+
+| # | Decision |
+|---|---|
+| D1 | **Active tools are off by default.** The server only registers them when it is launched with `stealthops mcp --allow-active`. Client approval prompts are a second layer, not the safeguard: MCP annotations are hints a client may ignore or auto-approve. |
+| D2 | **Hard per-provider budgets** (per day and per minute) are enforced in the MCP path. Defaults follow the free tiers and can be overridden. The CLI, console and web count usage in the same ledger but are never blocked. |
+| D3 | **The MCP SDK is bundled into the PyInstaller binary.** It is a normal dependency, not an optional extra. StealthOps is not a pip package, so the binary is the main distribution. Most of the SDK's dependencies (pydantic, starlette, anyio, uvicorn) are already bundled. Source installs without the SDK get an install hint from `stealthops mcp`. |
+| D4 | **The prompt's Phase C is split.** C1 exposes existing capabilities. C2 adds new provider endpoints one at a time. |
+
+## Traffic classes
+
+Every collector and provider gets one class. Routing categories from v1.1.21 stay; the classes are a user-facing layer over them.
+
+| Class | Meaning | Members today |
+|---|---|---|
+| `passive-third-party` | Queries a third party only; the target can't observe it | All enrichment providers, RDAP / WHOIS, Microsoft cloud-tenant endpoints |
+| `resolver` | Queries a public resolver (DoH). The target's authoritative nameserver is still asked, so a fresh domain's operator can see that *someone* looked (not who) | `dns_lookup`, MX, PTR, tenant DKIM / autodiscover CNAME lookups, the header SSRF pre-check |
+| `active-target` | Sends traffic to the target or its infrastructure | Header fetch; MCP `active_fetch` and `asset_hash` |
+
+`passive_only=True` (CLI `--passive-only`, and the MCP default) skips everything outside `passive-third-party`. Live DNS is skipped; history comes from DNSDB / Validin instead.
+
+## Safety model
+
+| Rule | Enforcement |
+|---|---|
+| Active traffic is Tor-only with no fallback | The MCP engine is built with `block_non_tor=True`, and active MCP tools call a separate `tor_get()` that refuses to run without a verified circuit. The circuit check can be reused for at most **60 s** in the MCP path (300 s elsewhere). If Tor is down: `{"error": "tor_unavailable", "sent": false}` and zero requests. No parameter can change this. |
+| Active tools are GET-only | One request per call. No forms, cookies, auth or POSTs. Redirects are followed through Tor up to a small limit. Bodies are capped (`max_bytes`, assets at 20 MB, truncation detected), kept in memory only and never written to disk. |
+| Proxy can't be bypassed | Tor-routed sessions use `trust_env=False` and an explicit `socks5h` proxy, in **all modes**. Current `requests` already prefers explicit proxies, so this is hardening, not a fix. |
+| API keys never appear in output | A central `redact()` step runs on every provider result and error string, plus a logging filter. **This also fixes a leak that exists today:** Shodan, ViewDNS, MXToolbox and ipinfo send the key as a URL parameter, `requests` puts the URL in connection-error messages, and `manager.py` stores `str(exc)` as the provider error, so a key can reach the CLI or a PDF. The fix applies to all modes. |
+| Local only | stdio transport only. No listener, no telemetry. Outbound calls go only to the providers a tool uses, and through Tor for active tools. |
+| Nothing on stdout but MCP | The server uses the service layer, which never prints, and redirects `sys.stdout` to stderr for the whole process. The Tor status callback logs to stderr. |
+| No public scans | MCP forces `URLSCAN_SUBMIT_ON_MISS` off whatever the environment says. Scan submission isn't exposed in C1. If it's added later, it needs an explicit argument and private visibility only. |
+| Data leaves the machine | Tool results go to the AI provider. This is stated in the README, the methodology resource and the server's `instructions` field. |
+
+## Budgets
+
+- **Storage:** a ledger table in the existing cache SQLite (`provider_usage`: provider, day, minute bucket, calls), shared across processes.
+- **Enforcement:** MCP checks the budget *before* a call. If it's exhausted it returns `{"error": "budget_exhausted", "provider": ..., "resets_at": ...}`.
+- **Defaults** (overridable with `STEALTHOPS_BUDGET_<PROVIDER>=day[/minute]` in `keys.env`):
+
+| Provider | Default |
+|---|---|
+| Validin | 10/day (Community tier) |
+| VirusTotal | 500/day, 4/minute |
+| Shodan | host lookups uncapped; searches 100/month and must be opted into per call |
+| urlscan | follows its published per-day search limits |
+| Others | uncapped by default, still counted |
+
+- **Visibility:** every result's `quota` block shows calls used and remaining, plus what the provider reports where available (Shodan `api-info`, AbuseIPDB headers).
+- **Opt-in providers** (Validin) still only run when named explicitly.
+
+## Result shape (`schema_version: 1`)
+
+```json
+{
+  "schema_version": 1,
+  "tool": "lookup",
+  "target": "example.com", "target_type": "domain", "defanged": false,
+  "route": {"mode": "stealth", "passive_only": true, "tor_verified": null, "fallback_used": false},
+  "results": {
+    "<provider>": {"ok": true, "class": "passive-third-party", "cached_at": null, "data": {}, "error": null}
+  },
+  "entities": [{"type": "ip", "value": "203.0.113.7", "source": "dnsdb", "first_seen": "...", "last_seen": "...", "link": "..."}],
+  "warnings": [], "truncated": false, "next_offset": null,
+  "quota": {"<provider>": {"used_today": 3, "limit_today": 10}},
+  "generated_at": "2026-12-05T17:00:00Z"
+}
+```
+
+- **`entities`** is the bridge to the future case store: each observation carries its provenance (source, first/last seen, link).
+- **Size guard:** lists are capped (default 50) with `truncated` and `next_offset` set. `defang=true` rewrites indicator fields.
+
+## Phases and files
+
+### Phase 1: hardening (benefits every mode; no behaviour change apart from the leak fix)
+| File | Change |
+|---|---|
+| `utils.py` | `redact(text, secrets)` plus secret collection from the key store and environment |
+| `enrichment/manager.py` | Redact provider results and errors (lines ~423 and ~510); add `traffic_class` to `ProviderSpec`; budget hook (count everywhere, enforce only if asked) |
+| `core_ops.py` | Merge the five fallback paths into one `_route_request(category, ...)` helper; `trust_env=False` Tor sessions; `QueryConfig.passive_only`; collector → class table |
+| `main.py` / `console.py` | `--passive-only` flag; class column in `--providers` / `providers` |
+| `requirements-dev.txt` (new), `tests/` | pytest; tests for redaction (fake keys planted in errors, then grep the output), no-fallback, and passive-only (mocked `requests`, asserting which hosts were contacted) |
+
+### Phase 2: service layer
+| File | Change |
+|---|---|
+| `service.py` (new) | Never prints. `lookup()`, `rdap_domain()`, `dns_history()`, `ns_lookup()`, `tor_status()`, `active_fetch()`, `asset_hash()` return the result shape above. Builds a fresh engine per call, so the MCP server's concurrent calls are safe. |
+| `budget.py` (new) | SQLite ledger, defaults, `check()` / `record()` |
+| `tor_engine.py` | `verify_circuit(max_age=...)`; `exit_ip` from the check response |
+
+### Phase 3: MCP server (C1)
+| File | Change |
+|---|---|
+| `mcp_server.py` (new) | FastMCP over stdio (API checked against the installed SDK version). Tools below; `--allow-active` flag; server `instructions` field; stdout → stderr |
+| `resources/methodology.md` (new) | Investigation playbook resource `stealthops://methodology` |
+| `main.py` | `stealthops mcp [--allow-active]` dispatched before the existing argument parsing; install hint if the SDK is missing |
+| `requirements.txt`, `StealthOps.spec` | Add `mcp`; hidden imports; bundle `resources/` |
+| `tests/` | MCP safety tests (below) |
+
+### Phase 4: docs and release
+README section "Using StealthOps with AI assistants (MCP)", CLAUDE.md, version bump and release. A Claude Code plugin layout is optional; ask first.
+
+### Phase 5: C2 provider tools (one release each), then the case store
+
+## MCP tools
+
+### C1 (existing capabilities)
+| Tool | Class | Notes |
+|---|---|---|
+| `lookup(target, providers?, defang?, offset?)` | passive-third-party | Enrichment-only semantics; Validin only if named |
+| `list_providers()` | none | Class, key configured (yes/no, never the value), budget state |
+| `rdap_domain(domain)` | passive-third-party | Existing registry RDAP (IANA lookup table) plus the registrar referral; check whether `.de` is already covered before adding a DENIC special case |
+| `dns_history(name, rrtype?, limit?)` | passive-third-party | DNSDB (v2, including subdomain IP history) and Validin if named |
+| `ns_lookup(domain, types?)` | resolver | DoH **through Tor**; flags a Cloudflare NS pair |
+| `tor_status()` | none | Fresh circuit check, exit IP, age |
+| `active_fetch(url, max_bytes?, include_body?)` | active-target | Only with `--allow-active`. Status, headers subset, title, body SHA256, asset URLs; the Tor challenge-page flag carries over |
+| `asset_hash(url)` | active-target | Only with `--allow-active`. SHA256 and size, 20 MB cap |
+
+Resources: `stealthops://methodology`. Prompt: `investigate_target` (passive enrichment → history → pivots → active checks only with approval).
+
+### C2 (new provider endpoints). Proposed order, to confirm with the research instance
+1. **`shodan_host(ip, history=true)`:** banner history per IP. Uses an endpoint we already call (with `history=true`), so it's the cheapest, and it's high value for spotting infrastructure changes over time.
+2. **`urlscan_result(uuid)`:** resource list with per-resource SHA256. It's the prerequisite for hash pivots.
+3. **`fingerprint_search(kind, value, since_days?)`:** Shodan `http.title_hash` / `http.html_hash`, URLScan `hash:` / `filename:` / `page.title:`. Costs search credits, so it is subject to the budget. Uses Shodan's `dd/mm/yyyy` date format, which needs verifying live.
+4. **`vt_relations(target, relation)`:** VirusTotal relationships. The most rate-limited, with the 4/minute free tier.
+
+## Safety tests (required before release)
+1. **Active tools when Tor is down:** with Tor mocked as down, active tools return `tor_unavailable` and the mocked `requests` / socket layer records **zero** calls.
+2. **Redaction:** plant fake keys, force provider errors (connection errors with keyed URLs, HTTP 4xx bodies), and run every tool and the CLI JSON. The output and logs must contain no key.
+3. **Passive tools never contact the target:** run with requests mocked and confirm the target's hostname or IP never appears in a requested host.
+4. **Server startup:** the server starts over stdio and lists its tools, with the active tools present only when `--allow-active` is set; `stealthops mcp` prints an install hint when the SDK is missing.
+5. **Behaviour unchanged:** before/after runs of `stealthops example.com`, `--enrich vt --json`, and `bulk` match, apart from timestamps.
+
+## Open items
+- **Validin licence:** MCP use by you personally fits the single-user licence. Validin stays `personal_only`, so it is unavailable when SERVER_MODE or TRAINING_MODE is set.
+- **Plugin packaging** (MCP config plus a methodology skill): decide after Phase 4.

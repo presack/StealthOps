@@ -49,6 +49,42 @@ def internet_available(timeout: float = 1.0) -> bool:
 class QueryConfig:
     block_non_tor: bool = False
     route_mode: str = "stealth"
+    # Third-party sources only: no live DNS (even via DoH the target's
+    # nameservers get asked), no PTR, no header fetch.  RDAP/WHOIS and the
+    # Microsoft tenant endpoints still run (only the registry / Microsoft see them).
+    passive_only: bool = False
+
+
+class PassiveOnlySkip(RuntimeError):
+    """A resolver/active-class step was requested during a passive-only run."""
+
+
+PASSIVE_SKIP_NOTE = "skipped (passive-only: live DNS and target contact disabled)"
+
+# Who can observe each core collector (same vocabulary as enrichment
+# ProviderSpec.traffic_class).  passive_only runs only "passive-third-party".
+COLLECTOR_TRAFFIC_CLASSES: dict[str, str] = {
+    "whois": "passive-third-party",          # RDAP registries / port-43 WHOIS
+    "network_whois": "passive-third-party",  # RIR RDAP
+    "asn_rdap": "passive-third-party",
+    "tenant": "passive-third-party",         # Microsoft login endpoints (DNS half skipped when passive)
+    "address": "resolver",
+    "dns": "resolver",
+    "mx": "resolver",
+    "ptr": "resolver",
+    "headers": "active-target",
+}
+
+
+def routed_get(url: str, proxies: dict[str, str] | None = None, **kwargs: Any) -> requests.Response:
+    """requests.get that, when given proxies (Tor), ignores proxy-related
+    environment variables (HTTP(S)_PROXY / NO_PROXY / ALL_PROXY) entirely, so
+    nothing in the environment can reroute or bypass a Tor-routed request."""
+    if not proxies:
+        return requests.get(url, proxies=proxies, **kwargs)
+    with requests.Session() as session:
+        session.trust_env = False
+        return session.get(url, proxies=proxies, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +153,19 @@ class StealthQueryEngine:
         """True if this route mode sends *category* traffic through Tor."""
         return category in TOR_CATEGORIES.get(self.config.route_mode, frozenset())
 
+    def _fallback_allowed(self) -> bool:
+        """Single policy point: may a Tor-routed step go direct when Tor fails?
+
+        False when Block Non-Tor is on.  Every "non-tor fallback used" path
+        checks this, never block_non_tor directly.
+        """
+        return not self.config.block_non_tor
+
+    def _require_live(self, what: str) -> None:
+        """Choke point for resolver/active traffic: refuse during passive-only runs."""
+        if self.config.passive_only:
+            raise PassiveOnlySkip(f"{what} {PASSIVE_SKIP_NOTE}")
+
     def _proxies_for(self, category: str) -> dict[str, str] | None:
         """Tor proxies for a category, or None for direct.
 
@@ -129,7 +178,7 @@ class StealthQueryEngine:
         if self.tor_engine.verify_circuit(cached=True):
             proxy = self.tor_engine.proxy_url
             return {"http": proxy, "https": proxy}
-        if self.config.block_non_tor:
+        if not self._fallback_allowed():
             raise RuntimeError("Tor routing required but unavailable (Block Non-Tor Traffic enabled)")
         return None
 
@@ -153,6 +202,8 @@ class StealthQueryEngine:
             session = self._doh_sessions.get(tor)
             if session is None:
                 session = requests.Session()
+                if tor:
+                    session.trust_env = False  # env proxy vars can't reroute Tor DoH
                 adapter = requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=16)
                 session.mount("https://", adapter)
                 self._doh_sessions[tor] = session
@@ -179,6 +230,7 @@ class StealthQueryEngine:
         Returns (answers, warning).  Answers are DoH-style dicts
         {"name", "type", "data"}; CNAME chain entries are included.
         """
+        self._require_live(f"DNS {record_type} {name}:")
         warning: str | None = None
         if self.uses_tor("dns"):
             proxies = self._proxies_for("dns")  # raises if Tor required + blocked
@@ -189,7 +241,7 @@ class StealthQueryEngine:
                     raise
                 except Exception:
                     self._tor_failed()
-                    if self.config.block_non_tor:
+                    if not self._fallback_allowed():
                         raise
             warning = "non-tor fallback used"
         try:
@@ -197,7 +249,7 @@ class StealthQueryEngine:
         except DnsNameError:
             raise
         except Exception as doh_exc:
-            if self.uses_tor("dns") and self.config.block_non_tor:
+            if self.uses_tor("dns") and not self._fallback_allowed():
                 raise
             try:
                 values = self._resolver_query(name, record_type, lifetime=DNS_LIFETIME_SECONDS)
@@ -728,7 +780,7 @@ class StealthQueryEngine:
         if proxies and (raw.get("openid") or {}).get("error") and (raw.get("realm") or {}).get("error"):
             # Both Microsoft calls failed over Tor (exit blocked?) — retry direct if allowed.
             self._tor_failed()
-            if not self.config.block_non_tor:
+            if self._fallback_allowed():
                 raw = cloud_tenant.probe(domain, None, self._route_dns)
                 raw["route_warning"] = "tor blocked/unavailable for Microsoft; direct fallback used"
         elif self.uses_tor("thirdparty") and not proxies:
@@ -808,12 +860,12 @@ class StealthQueryEngine:
         proxies = self._proxies_for("registry")  # raises if Tor required + blocked
         if proxies:
             try:
-                response = requests.get(url, headers=self._RDAP_HEADERS, proxies=proxies, timeout=timeout)
-                if response.status_code not in (403, 429) or self.config.block_non_tor:
+                response = routed_get(url, proxies, headers=self._RDAP_HEADERS, timeout=timeout)
+                if response.status_code not in (403, 429) or not self._fallback_allowed():
                     return response, None
             except Exception:
                 self._tor_failed()
-                if self.config.block_non_tor:
+                if not self._fallback_allowed():
                     raise
             warning = "tor blocked/unavailable for RDAP; direct fallback used"
         else:
@@ -827,7 +879,7 @@ class StealthQueryEngine:
         Block Non-Tor is off (then everything is already falling back to direct)."""
         if not self.uses_tor("registry"):
             return True
-        if self.config.block_non_tor:
+        if not self._fallback_allowed():
             return False
         return not self.tor_engine.verify_circuit(cached=True)
 
@@ -1494,10 +1546,10 @@ class StealthQueryEngine:
             for url in urls:
                 future_map[
                     pool.submit(
-                        requests.get,
+                        routed_get,
                         url,
+                        proxies,
                         headers={"accept": "application/rdap+json, application/json"},
-                        proxies=proxies,
                         timeout=(1.5, remaining),
                     )
                 ] = url
@@ -1529,7 +1581,7 @@ class StealthQueryEngine:
             # Some RDAP providers block/rate-limit Tor exits; retry network WHOIS over public route once.
             should_public_retry = (
                 bool(proxies)
-                and not self.config.block_non_tor
+                and self._fallback_allowed()
                 and any(
                     marker in "; ".join(errors).lower()
                     for marker in ("403", "forbidden", "429", "timed out", "timeout")
@@ -1809,6 +1861,8 @@ class StealthQueryEngine:
 
     def header_inspect(self, url: str) -> dict[str, Any]:
         target = url if url.startswith(("http://", "https://")) else f"https://{url}"
+        if self.config.passive_only:
+            return {"url": target, "skipped": True, "skip_reason": PASSIVE_SKIP_NOTE}
         try:
             proxies = self._proxies_for("target")
         except RuntimeError as exc:
@@ -1884,10 +1938,10 @@ class StealthQueryEngine:
             pass
 
         try:
-            response = requests.get(
+            response = routed_get(
                 target,
+                proxies,
                 timeout=HTTP_TIMEOUT_SECONDS,
-                proxies=proxies,
                 allow_redirects=True,
             )
             out = {
@@ -1941,6 +1995,9 @@ class StealthQueryEngine:
 
         lookup_target = self._normalize_lookup_target(target)
         is_ip = self._is_ip(lookup_target)
+        passive = self.config.passive_only
+        if passive:
+            include_headers = False
         out: dict[str, Any] = {}
 
         # ASN targets skip DNS/WHOIS/MX/headers — only RDAP autnum lookup applies.
@@ -1993,7 +2050,18 @@ class StealthQueryEngine:
         whois_target = lookup_target
         network_ip = lookup_target if is_ip else None
 
-        if is_ip:
+        if is_ip and passive:
+            # Reverse DNS asks the IP's (possibly attacker-run) reverse zone: skip.
+            address_data = {
+                "query": lookup_target,
+                "canonical_name": lookup_target,
+                "aliases": [],
+                "addresses": [lookup_target],
+                "address_lookup_error": f"reverse DNS {PASSIVE_SKIP_NOTE}",
+            }
+            dns_target = lookup_target
+            whois_target = ""
+        elif is_ip:
             # For IP targets, use reverse DNS host for DNS/WHOIS context when available.
             placeholder_dns = self._empty_dns_payload(lookup_target)
             address_data = self.address_lookup(lookup_target, placeholder_dns)
@@ -2020,10 +2088,15 @@ class StealthQueryEngine:
         emit({"address": address_data} if address_data else {})
 
         with ThreadPoolExecutor(max_workers=6) as pool:
-            dns_future = pool.submit(self.dns_lookup, dns_target) if not self._is_ip(dns_target) else None
+            live = not passive
+            dns_future = pool.submit(self.dns_lookup, dns_target) if live and not self._is_ip(dns_target) else None
             # Cloud tenant (M365 / Google) — domain targets only; free + keyless.
             tenant_future = pool.submit(self.tenant_probe, lookup_target) if not is_ip else None
-            mx_future = pool.submit(self.mx_lookup, whois_target or dns_target) if not self._is_ip(whois_target or dns_target) else None
+            mx_future = (
+                pool.submit(self.mx_lookup, whois_target or dns_target)
+                if live and not self._is_ip(whois_target or dns_target)
+                else None
+            )
 
             def on_whois_retry(next_attempt: int, total_attempts: int, reason: str) -> None:
                 retry_snapshot = dict(out)
@@ -2042,7 +2115,7 @@ class StealthQueryEngine:
             network_future = pool.submit(self.network_whois_lookup, {}, network_ip) if network_ip else None
             address_future = (
                 pool.submit(self.address_lookup, lookup_target, self._empty_dns_payload(lookup_target))
-                if not is_ip
+                if live and not is_ip
                 else None
             )
 
@@ -2064,15 +2137,21 @@ class StealthQueryEngine:
 
             if not header_future:
                 out["headers"] = {"url": target, "skipped": True}
+                if passive:
+                    out["headers"]["skip_reason"] = PASSIVE_SKIP_NOTE
                 emit(out)
             else:
                 # Placeholder until the (possibly Tor-routed, slower) fetch lands.
                 out["headers"] = {"url": target, "pending": True, "tor_routed": self.uses_tor("target")}
             if not dns_future:
                 out["dns"] = self._empty_dns_payload(dns_target)
+                if passive:
+                    out["dns"]["dns_error"] = PASSIVE_SKIP_NOTE
                 emit(out)
             if not mx_future:
                 out["mx"] = {"domain": dns_target, "mx": []}
+                if passive and not is_ip:
+                    out["mx"]["mx_error"] = PASSIVE_SKIP_NOTE
                 emit(out)
             if not whois_future:
                 out["whois"] = {"whois_error": "unable to derive domain for whois from IP target"}
@@ -2118,7 +2197,7 @@ class StealthQueryEngine:
             {"url": target, "skipped": True} if not include_headers else {"url": target, "tor_routed": self.uses_tor("target")},
         )
 
-        if is_ip:
+        if is_ip and not passive:
             try:
                 dns_data["ptr"] = self._route_dns(self._reverse_name(lookup_target), "PTR")
             except Exception as ptr_exc:
@@ -2134,7 +2213,11 @@ class StealthQueryEngine:
             out["dns"] = dns_data
             emit(out)
 
-        if not is_ip:
+        if not is_ip and passive:
+            address_data = dict(address_data)
+            address_data["address_lookup_error"] = PASSIVE_SKIP_NOTE
+            out["address"] = address_data
+        elif not is_ip:
             existing_address = out.get("address", address_data if isinstance(address_data, dict) else {})
             if not isinstance(existing_address, dict):
                 existing_address = {}
@@ -2160,7 +2243,10 @@ class StealthQueryEngine:
             out["address"] = address_data
             emit(out)
 
-        network_whois_data = out.get("network_whois") or self.network_whois_lookup(dns_data, ip_override=network_ip)
+        if passive and not network_ip:
+            network_whois_data = {"network_whois_error": "no IP (live DNS not queried in passive-only mode)"}
+        else:
+            network_whois_data = out.get("network_whois") or self.network_whois_lookup(dns_data, ip_override=network_ip)
         out["network_whois"] = network_whois_data
         emit(out)
 
@@ -2176,6 +2262,10 @@ class StealthQueryEngine:
         if tenant_raw is not None:
             tenant = cloud_tenant.build(tenant_raw, dns_data.get("txt", []), mx_data.get("mx", []))
             final["tenant"] = self._tenant_parent_fallback(lookup_target, tenant)
+            if passive and isinstance(final["tenant"], dict):
+                final["tenant"]["dns_skipped"] = True
+        if passive:
+            final["passive_only"] = True
         emit(final)
         return final
     @staticmethod

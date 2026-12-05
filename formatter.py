@@ -131,7 +131,10 @@ def format_headers_section(headers_data: dict) -> list[str]:
     `headers` command)."""
     lines = ["=== HTTP HEADERS ===  [source: GET + response headers]"]
     if headers_data.get("skipped"):
-        lines.append("Skipped (enable with 'headers on' or --headers; contacts the target)")
+        if headers_data.get("skip_reason"):
+            lines.append(f"Headers {headers_data['skip_reason']}")
+        else:
+            lines.append("Skipped (enable with 'headers on' or --headers; contacts the target)")
         return lines
     if headers_data.get("pending"):
         lines.append(f"URL: {headers_data.get('url', '-')}")
@@ -203,6 +206,9 @@ def format_cli_report(result: dict, full: bool = False) -> str:
         return "\n".join(asn_lines)
 
     lines: list[str] = []
+    if result.get("passive_only"):
+        lines.append("[passive-only] third-party sources only: live DNS, MX, PTR and HTTP headers were not queried")
+        lines.append("")
     lines.append("=== ADDRESS LOOKUP ===  [source: resolver + DNS records]")
     for field in ["query", "canonical_name", "derived_domain", "aliases", "addresses", "address_lookup_error"]:
         if field in address_data:

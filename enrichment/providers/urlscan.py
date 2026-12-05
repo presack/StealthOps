@@ -7,7 +7,7 @@ from typing import Any
 
 import requests
 
-from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, short_http_error
+from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, passive_only_active, short_http_error
 
 
 def run(target: str, key: str) -> dict[str, Any]:
@@ -74,7 +74,10 @@ def run(target: str, key: str) -> dict[str, Any]:
         "recent_scans": scans,
     }
 
-    submit_on_miss = str(os.environ.get("URLSCAN_SUBMIT_ON_MISS", "")).strip().lower() in {"1", "true", "yes"}
+    submit_on_miss = (
+        str(os.environ.get("URLSCAN_SUBMIT_ON_MISS", "")).strip().lower() in {"1", "true", "yes"}
+        and not passive_only_active()  # a scan makes urlscan.io visit the target
+    )
     if not scans and submit_on_miss and target_type == "url":
         submit_resp = requests.post(
             "https://urlscan.io/api/v1/scan/",

@@ -94,6 +94,8 @@ def render_status_lines(
         tor_status = f"Unavailable ({err})"
 
     block_mode = "On" if query_engine.config.block_non_tor else "Off"
+    if query_engine.config.passive_only:
+        route = f"{route} | PASSIVE ONLY"
     output_mode = "JSON" if emit_json else "Pretty"
     route_color = {"strict": "95", "stealth": "96"}.get(mode, "93")
     route_disp = _c(use_color, route, route_color)
@@ -186,8 +188,13 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
     bg_notices: list[str] = []
     at_prompt = False
 
+    def _core_scope() -> str:
+        # Passive-only results have no live DNS/headers: never let them stand in
+        # for (or be replaced by) a full result in the cache.
+        return "full-passive" if query_engine.config.passive_only else "full"
+
     def _headers_in_background() -> bool:
-        return include_headers and query_engine.uses_tor("target")
+        return include_headers and query_engine.uses_tor("target") and not query_engine.config.passive_only
 
     def _start_bg_headers(target_value: str, result_data: dict) -> None:
         result_data["headers"] = {"url": target_value, "pending": True, "tor_routed": True}
@@ -206,11 +213,11 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 stored = session_history.get(target_value)
                 if stored is not None:
                     stored["headers"] = fetched
-                hit = _cache_module.get(target_value, "full")
+                hit = _cache_module.get(target_value, _core_scope())
                 if hit is not None:
                     cached_payload = dict(hit[0])
                     cached_payload["headers"] = fetched
-                    _cache_module.put(target_value, "full", cached_payload)
+                    _cache_module.put(target_value, _core_scope(), cached_payload)
                 state = "error" if fetched.get("header_error") else f"HTTP {fetched.get('status_code', '-')}"
                 notice = f"[headers] {target_value}: ready via Tor ({state}) - type 'headers' to view"
                 if at_prompt:
@@ -243,7 +250,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             _start_bg_headers(target_value, cached_data)
         else:
             cached_data["headers"] = query_engine.header_inspect(target_value)
-            _cache_module.put(target_value, "full", cached_data)
+            _cache_module.put(target_value, _core_scope(), cached_data)
         return cached_data
 
     def _ensure_tor_for_mode() -> bool:
@@ -375,6 +382,8 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("                                     stealth - target contact (headers) via Tor; rest direct [default]")
             print("                                     strict  - target, DNS, RDAP and lookups via Tor; slower")
             print("    block <on|off>                 fail Tor-routed steps instead of falling back to direct")
+            print("    passive <on|off>               third-party sources only: skip live DNS, PTR, headers and")
+            print("                                     providers that query the target's nameservers (MXToolbox)")
             print("    tor install|status             Tor runtime management")
             print("")
             print(f"  {_h('Session')}")
@@ -538,7 +547,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 print("")
                 continue
             try:
-                rc, _enrich = execute_enrichment_only(enrichment_manager, target, "all-enabled", emit_json, use_color=use_color)
+                rc, _enrich = execute_enrichment_only(enrichment_manager, target, "all-enabled", emit_json, use_color=use_color, passive_only=query_engine.config.passive_only)
             except KeyboardInterrupt:
                 _print_interrupted()
                 continue
@@ -644,7 +653,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 print("")
                 continue
             target = refang(parts[1])
-            _cache_hit = _cache_module.get(target, "full")
+            _cache_hit = _cache_module.get(target, _core_scope())
             if _cache_hit is not None:
                 _cached_data, _cached_ts = _cache_hit
                 _cached_data = _refresh_cached_headers(target, _cached_data)
@@ -671,7 +680,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 continue
             if rc == 0 and _result:
                 last_target = target
-                _cache_module.put(target, "full", _result)
+                _cache_module.put(target, _core_scope(), _result)
                 session_history.pop(target, None)
                 session_history[target] = _result
                 if len(session_history) > 50:
@@ -697,7 +706,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 print("")
                 continue
             try:
-                rc, _enrich = execute_enrichment_only(enrichment_manager, target, provider_cmd, emit_json, use_color=use_color)
+                rc, _enrich = execute_enrichment_only(enrichment_manager, target, provider_cmd, emit_json, use_color=use_color, passive_only=query_engine.config.passive_only)
             except KeyboardInterrupt:
                 _print_interrupted()
                 continue
@@ -756,6 +765,16 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                     print(f"[privacy] tor_runtime={tor_engine.last_update_message}")
                 if tor_engine.last_error:
                     print(f"[privacy] notice={tor_engine.last_error}")
+            print("")
+            continue
+
+        if cmd == "passive":
+            if len(parts) != 2 or parts[1].lower() not in {"on", "off"}:
+                print("usage: passive <on|off>   (on = third-party sources only: no live DNS, PTR or headers)")
+                print("")
+                continue
+            query_engine.config.passive_only = parts[1].lower() == "on"
+            print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color))
             print("")
             continue
 
@@ -833,7 +852,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 continue
             if rc == 0 and _result:
                 last_target = target
-                _cache_module.put(target, "full", _result)
+                _cache_module.put(target, _core_scope(), _result)
                 session_history.pop(target, None)
                 session_history[target] = _result
                 if len(session_history) > 10:
@@ -999,7 +1018,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
         if shorthand_target != raw:
             print(f"→ Refanged: {shorthand_target}")
         if shorthand_target:
-            _cache_hit = _cache_module.get(shorthand_target, "full")
+            _cache_hit = _cache_module.get(shorthand_target, _core_scope())
             if _cache_hit is not None:
                 _cached_data, _cached_ts = _cache_hit
                 _cached_data = _refresh_cached_headers(shorthand_target, _cached_data)
@@ -1026,7 +1045,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 continue
             if rc == 0 and _result:
                 last_target = shorthand_target
-                _cache_module.put(shorthand_target, "full", _result)
+                _cache_module.put(shorthand_target, _core_scope(), _result)
                 session_history.pop(shorthand_target, None)
                 session_history[shorthand_target] = _result
                 if len(session_history) > 50:

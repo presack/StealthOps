@@ -7,7 +7,7 @@ from typing import Any
 
 import requests
 
-from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, env_flag, extract_domain_from_url, short_http_error
+from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, env_flag, extract_domain_from_url, passive_only_active, short_http_error
 
 
 def run(target: str, key: str) -> dict[str, Any]:
@@ -28,8 +28,11 @@ def run(target: str, key: str) -> dict[str, Any]:
                     "longitude": node.get("longitude"),
                 })
 
-        rdns_payload, rdns_error = _get("reversedns", {"ip": normalized}, key)
-        if not rdns_error and isinstance(rdns_payload, dict):
+        # reversedns / dnsrecord are live lookups (ViewDNS queries the target's
+        # nameservers), so passive-only runs skip them.
+        live_ok = not passive_only_active()
+        rdns_payload, rdns_error = _get("reversedns", {"ip": normalized}, key) if live_ok else ({}, "skipped")
+        if live_ok and not rdns_error and isinstance(rdns_payload, dict):
             response_node = rdns_payload.get("response", {})
             records = response_node.get("rdns", []) if isinstance(response_node, dict) else []
             if isinstance(records, list):
@@ -78,7 +81,7 @@ def run(target: str, key: str) -> dict[str, Any]:
 
     whois_payload, whois_error = _get("whois/v2", {"domain": domain}, key)
     if whois_error:
-        fallback = _domain_dnsrecord_fallback(domain, key, target_type)
+        fallback = None if passive_only_active() else _domain_dnsrecord_fallback(domain, key, target_type)
         if fallback:
             out.update(fallback)
             out["partial_whois_error"] = whois_error
@@ -99,11 +102,14 @@ def run(target: str, key: str) -> dict[str, Any]:
             "registrant_email": _pick_value(node, reg, keys=("registrantEmail", "registrant_email", "email")),
         })
 
-    dnsrecord_payload, dnsrecord_error = _get("dnsrecord", {"domain": domain}, key)
-    if not dnsrecord_error and isinstance(dnsrecord_payload, dict):
-        out.update(_extract_dns_records(dnsrecord_payload))
-    elif dnsrecord_error:
-        out["dnsrecord_error"] = dnsrecord_error
+    if passive_only_active():
+        out["dnsrecord_skipped"] = "passive-only (live DNS lookup)"
+    else:
+        dnsrecord_payload, dnsrecord_error = _get("dnsrecord", {"domain": domain}, key)
+        if not dnsrecord_error and isinstance(dnsrecord_payload, dict):
+            out.update(_extract_dns_records(dnsrecord_payload))
+        elif dnsrecord_error:
+            out["dnsrecord_error"] = dnsrecord_error
 
     sub_payload, sub_error = _get("subdomains", {"domain": domain}, key)
     if not sub_error and isinstance(sub_payload, dict):

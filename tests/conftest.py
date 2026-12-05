@@ -1,0 +1,149 @@
+"""Shared fixtures: a network jail that records every outbound attempt.
+
+Nothing in the test suite may reach the network.  The jail patches the three
+places traffic can leave from (requests' Session.request, socket connect /
+sendto, and getaddrinfo) and records where each attempt was headed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+from dataclasses import dataclass, field
+from typing import Any, Callable
+from urllib.parse import urlencode, urlparse
+
+import pytest
+import requests
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+
+@dataclass
+class Call:
+    kind: str            # "http" | "socket" | "getaddrinfo"
+    method: str
+    url: str
+    host: str
+    proxies: dict | None = None
+
+
+@dataclass
+class NetJail:
+    calls: list[Call] = field(default_factory=list)
+    # responder(method, url, kwargs) -> requests.Response | Exception | None
+    responder: Callable[[str, str, dict], Any] | None = None
+
+    def hosts(self) -> set[str]:
+        return {c.host for c in self.calls if c.host}
+
+    def http_hosts(self) -> set[str]:
+        return {c.host for c in self.calls if c.kind == "http"}
+
+    def direct_http(self) -> list[Call]:
+        return [c for c in self.calls if c.kind == "http" and not c.proxies]
+
+
+def make_response(url: str, status: int = 404, body: Any = None, content_type: str = "application/json") -> requests.Response:
+    resp = requests.Response()
+    resp.status_code = status
+    resp.url = url
+    payload = {} if body is None else body
+    resp._content = (json.dumps(payload) if not isinstance(payload, (bytes, str)) else payload)
+    if isinstance(resp._content, str):
+        resp._content = resp._content.encode()
+    resp.headers["content-type"] = content_type
+    resp.encoding = "utf-8"
+    return resp
+
+
+@pytest.fixture
+def netjail(monkeypatch: pytest.MonkeyPatch) -> NetJail:
+    jail = NetJail()
+
+    def fake_request(self, method, url, params=None, **kwargs):  # noqa: ANN001
+        full = url
+        if params:
+            full = f"{url}{'&' if '?' in url else '?'}{urlencode(params, doseq=True)}"
+        proxies = kwargs.get("proxies") or None
+        jail.calls.append(Call("http", str(method).upper(), full, urlparse(full).hostname or "", proxies))
+        if jail.responder is not None:
+            out = jail.responder(str(method).upper(), full, kwargs)
+            if isinstance(out, BaseException):
+                raise out
+            if out is not None:
+                return out
+        return make_response(full)
+
+    def fake_getaddrinfo(host, *args, **kwargs):  # noqa: ANN001
+        jail.calls.append(Call("getaddrinfo", "", "", str(host)))
+        raise socket.gaierror("network disabled in tests")
+
+    def fake_connect(self, address):  # noqa: ANN001
+        host = address[0] if isinstance(address, tuple) else str(address)
+        jail.calls.append(Call("socket", "connect", "", str(host)))
+        raise OSError("network disabled in tests")
+
+    def fake_sendto(self, data, *args):  # noqa: ANN001
+        address = args[-1]
+        host = address[0] if isinstance(address, tuple) else str(address)
+        jail.calls.append(Call("socket", "sendto", "", str(host)))
+        raise OSError("network disabled in tests")
+
+    monkeypatch.setattr(requests.sessions.Session, "request", fake_request)
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket.socket, "connect", fake_connect)
+    monkeypatch.setattr(socket.socket, "sendto", fake_sendto)
+    return jail
+
+
+class FakeTor:
+    """Stand-in for TorEngine: no process, circuit state set by the test."""
+
+    socks_host = "127.0.0.1"
+    socks_port = 9150
+    proxy_url = "socks5h://127.0.0.1:9150"
+
+    def __init__(self, up: bool) -> None:
+        self.up = up
+        self.last_error = None if up else "tor down (test)"
+
+    def verify_circuit(self, timeout: int = 12, cached: bool = False) -> bool:
+        return self.up
+
+    def invalidate_verification(self) -> None:
+        pass
+
+    def is_proxy_running(self) -> bool:
+        return self.up
+
+    def is_verified(self) -> bool:
+        return self.up
+
+    def is_warming(self) -> bool:
+        return False
+
+
+@pytest.fixture
+def tor_down() -> FakeTor:
+    return FakeTor(up=False)
+
+
+@pytest.fixture
+def tor_up() -> FakeTor:
+    return FakeTor(up=True)
+
+
+@pytest.fixture
+def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # noqa: ANN001
+    """No real keys, no keystore, no cache file outside tmp."""
+    for name in list(os.environ):
+        upper = name.upper()
+        if upper.endswith(("_API_KEY", "_API_ID", "_API_SECRET", "_TOKEN")) or upper.startswith(("URLSCAN_", "VALIDIN_", "DNSDB_", "VIEWDNS_", "MXTOOLBOX_")):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CACHE_PATH", str(tmp_path / "cache.db"))
+    monkeypatch.setenv("STEALTHOPS_KEYS_DIR", str(tmp_path / "keys"))
