@@ -34,8 +34,27 @@ def _open() -> sqlite3.Connection:
     return conn
 
 
+# Entries are keyed by code version, so a release never serves results shaped
+# (or computed) by an older build: after an upgrade every lookup is fresh once.
+# Bump CACHE_SCHEMA to invalidate between releases (source runs).
+CACHE_SCHEMA = 1
+# Scopes kept across upgrades to protect tight quotas (Validin: 10/day); their
+# payloads are raw provider data that doesn't depend on our parsing fixes.
+_UNVERSIONED_PREFIXES = ("validin:",)
+
+
+def _version_tag() -> str:
+    try:
+        from _version import __version__
+    except Exception:  # pragma: no cover
+        __version__ = "0"
+    return f"{__version__}+{CACHE_SCHEMA}"
+
+
 def _cache_key(target: str, scope: str) -> str:
-    return hashlib.sha256(f"{target.lower()}|{scope}".encode()).hexdigest()
+    if scope.startswith(_UNVERSIONED_PREFIXES):
+        return hashlib.sha256(f"{target.lower()}|{scope}".encode()).hexdigest()
+    return hashlib.sha256(f"{target.lower()}|{scope}|{_version_tag()}".encode()).hexdigest()
 
 
 def get(target: str, scope: str, ttl: int = _TTL_DEFAULT) -> tuple[dict, int] | None:

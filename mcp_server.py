@@ -132,7 +132,7 @@ def build_server(service: Any, allow_active: bool = False):
         return await call(service.list_providers)
 
     @server.tool(annotations=passive)
-    async def rdap_domain(domain: str) -> dict[str, Any]:
+    async def rdap_domain(domain: str, fresh: bool = False) -> dict[str, Any]:
         """Registration data for a domain in one normalized schema: registrar, ISO dates, status,
         nameservers, emails, privacy-proxy ID (e.g. Withheld for Privacy), registrant hints.
 
@@ -141,8 +141,9 @@ def build_server(service: Any, allow_active: bool = False):
         own registry (CentralNic), not the parent zone. A `registration_scope_warning` says when
         a record can't describe the queried name (platform subdomains like *.github.io, or a
         registry answering for a different domain). Asks registries only, never the target;
-        routed through Tor when the server runs with --mode strict."""
-        return await call(service.rdap_domain, domain)
+        routed through Tor when the server runs with --mode strict. Cached 6 hours (per release);
+        fresh=true re-queries the registries."""
+        return await call(service.rdap_domain, domain, fresh=fresh)
 
     @server.tool(annotations=passive)
     async def dns_history(name: str, providers: list[str] | None = None, rrtype: str | None = None,

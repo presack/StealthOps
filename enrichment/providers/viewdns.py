@@ -84,9 +84,9 @@ def run(target: str, key: str) -> dict[str, Any]:
         fallback = None if passive_only_active() else _domain_dnsrecord_fallback(domain, key, target_type)
         if fallback:
             out.update(fallback)
-            out["partial_whois_error"] = whois_error
-        else:
-            out["error"] = whois_error
+        # The other sub-calls still run; the result is an error only if all fail
+        # (decided at the end), so reverse-IP/subdomain data isn't thrown away.
+        out["partial_whois_error"] = whois_error
     else:
         node = whois_payload.get("response", {}) if isinstance(whois_payload, dict) else {}
         reg = node.get("registryData", {}) if isinstance(node, dict) else {}
@@ -198,6 +198,11 @@ def run(target: str, key: str) -> dict[str, Any]:
     else:
         out["pivot_lookups_skipped"] = True
 
+    meta = {"source", "target_type", "domain", "pivot_lookups_skipped"}
+    has_data = any(v not in (None, "", [], {}) for k, v in out.items()
+                   if k not in meta and not k.endswith("_error"))
+    if not has_data and out.get("partial_whois_error"):
+        out["error"] = out.pop("partial_whois_error")
     return out
 
 

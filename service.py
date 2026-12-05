@@ -407,6 +407,11 @@ class StealthService:
         error = payload.get("error") if isinstance(payload, dict) else "invalid_payload"
         if isinstance(payload, dict) and not error:
             cache.put(target, write_scope, payload)
+        elif error and _has_list_data(payload):
+            # Core data arrived but a sub-call failed: partial, not a failure.
+            entry["partial_errors"] = {"error": str(error)[:200]}
+            entry.update(ok=True, data=payload, error=None, partial=True)
+            return entry, budget.snapshot(provider)
         entry.update(ok=not error, data=payload, error=error or None)
         return entry, budget.snapshot(provider)
 
@@ -443,7 +448,7 @@ class StealthService:
                 if dropped:
                     entry["data"] = data
                     entry["collapsed_rrtypes"] = dropped
-                partial = _partial_errors(data)
+                partial = {**entry.get("partial_errors", {}), **_partial_errors(data)}
                 if partial:
                     entry["partial_errors"] = partial
                     warnings.extend(f"{name}: {k}: {v}" for k, v in partial.items())
@@ -451,6 +456,8 @@ class StealthService:
                     warnings.append(f"{name}: {entry['error']}")
                 if entry.get("ok"):
                     found.extend(ent.extract(name, data, exclude=[clean, _host(clean)]))
+            if target_type in ("domain", "url"):
+                warnings.extend(_scope_warnings(_host(clean), results))
             entities = ent.dedupe(found)
             noise_block = noise.assess(_host(clean) if target_type in ("domain", "url") else clean,
                                        target_type, results)
@@ -458,6 +465,9 @@ class StealthService:
             if noise_block.get("wildcard_dns_suspected"):
                 warnings.append("wildcard DNS suspected: subdomain->IP links and random-label names are tagged "
                                 "noise=wildcard_dns_suspected and listed last; evidence in noise.wildcard_evidence")
+            if noise_block.get("known_benign_scanner"):
+                warnings.append(f"known benign scanner ({noise_block['known_benign_scanner_reason']}): abuse "
+                                "reports and scan activity are expected for research scanners; not a threat actor")
             if noise_block.get("shared_infrastructure"):
                 warnings.append(f"shared infrastructure ({noise_block['shared_infrastructure_reason']}): co-hosted "
                                 "domains are not evidence of a relationship; tagged noise=shared_infrastructure")
@@ -559,13 +569,23 @@ class StealthService:
 
     # ------------------------------------------------------------ registries
 
-    def rdap_domain(self, domain: str) -> dict[str, Any]:
+    def rdap_domain(self, domain: str, fresh: bool = False) -> dict[str, Any]:
         def run() -> dict[str, Any]:
             clean = _host(refang(str(domain or "").strip()))
             if not clean or classify_target(clean)[0] != "domain":
                 return self._envelope("rdap_domain", domain, error="not_a_domain")
             engine = self._engine(passive=True)
-            hit = cache.get(clean, "mcp:rdap")
+            hit = None if fresh else cache.get(clean, "mcp:rdap")
+            if hit:
+                # A cached record for a different registrable domain (e.g. the parent
+                # zone, written before the registry-zone fix) is never served.
+                try:
+                    import psl
+                    want = (psl.registration_domain(clean) or "").lower()
+                except Exception:
+                    want = ""
+                if want and str(hit[0].get("domain") or "").lower() not in ("", want):
+                    hit = None
             cached_at = None
             if hit:
                 record, fetched = hit
@@ -858,6 +878,37 @@ class StealthService:
                                   warnings=warnings, sent=True, route={"mode": "tor-only", "passive_only": False, "tor_verified": True,
                                                     "fallback_used": False})
         return self._safe("asset_hash", url, run)
+
+
+def _has_list_data(payload: Any) -> bool:
+    return isinstance(payload, dict) and any(isinstance(v, list) and v for v in payload.values())
+
+
+_PROVIDER_DOMAIN_FIELDS = ("domain_name", "apex_domain", "registered_domain")
+
+
+def _scope_warnings(host: str, results: dict[str, Any]) -> list[str]:
+    """Flag provider data that describes a different registrable domain than the
+    target's (e.g. the parent zone com.de for <name>.com.de)."""
+    try:
+        import psl
+        want = (psl.registration_domain(host) or "").lower()
+    except Exception:
+        return []
+    out: list[str] = []
+    for name, entry in results.items():
+        data = (entry or {}).get("data")
+        if not isinstance(data, dict):
+            continue
+        for field in _PROVIDER_DOMAIN_FIELDS:
+            got = str(data.get(field) or "").strip().rstrip(".").lower()
+            if got and want and got not in (want, host) and want.endswith("." + got):
+                entry["registration_scope_warning"] = (
+                    f"{name} reports {field}={got}, the parent zone of {want}: its registration fields "
+                    f"describe {got}, not the target")
+                out.append(f"{name}: {entry['registration_scope_warning']}")
+                break
+    return out
 
 
 def _host(value: str) -> str:

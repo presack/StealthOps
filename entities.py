@@ -31,6 +31,8 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$", re.I)
 
 # Provider list fields that hold indicators (value strings, possibly with a
 # trailing "(first..last, hits=n)" annotation) -> relation label.
+_REPORTER_TOOL_MARKERS = ("abuseipdb", "fail2ban", "crowdsec", "sefinek")
+
 _LIST_FIELDS: dict[str, str] = {
     "reverseip_domains": "co-hosted (reverse IP)",
     "reverse_ns_domains": "shares nameserver",
@@ -151,8 +153,10 @@ def _scan_rows(rows: Iterable[Any], source: str) -> list[dict[str, Any]]:
 
 def extract(source: str, payload: Any, exclude: Iterable[str] = ()) -> list[dict[str, Any]]:
     """Entities observed in one provider payload (deduplicated, target excluded)."""
-    if not isinstance(payload, dict) or payload.get("error"):
+    if not isinstance(payload, dict):
         return []
+    # A payload with an error may still carry data from sub-calls that worked
+    # (partial results); extract whatever is there.
     found: list[dict[str, Any]] = []
     for key in ("rrsets", "subdomain_rrsets", "rdata_records"):
         rows = payload.get(key)
@@ -257,7 +261,13 @@ def text_entities(text: str, source: str, relation: str) -> list[dict[str, Any]]
     from extract import find_indicators
     found = find_indicators(text)
     out = [_entity("ip", ip, source, relation) for ip in found["ips"]]
-    out += [_entity("url", url, source, relation) for url in found["urls"] if classify(url) == "url"]
+    for url in found["urls"]:
+        if classify(url) != "url":
+            continue
+        item = _entity("url", url, source, relation)
+        if any(marker in url.lower() for marker in _REPORTER_TOOL_MARKERS):
+            item["noise"] = "reporter_tool"  # the reporter's tooling, not about the IP
+        out.append(item)
     out += [_entity("email", email, source, relation) for email in found["emails"]]
     return out
 

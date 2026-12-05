@@ -824,7 +824,7 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
         comments = payload.get("report_comments") or []
         if comments:
             shown = comments if full else comments[:5]
-            lines.append(f"- report comments ({len(comments)} distinct, newest first; reporter-written, unverified):")
+            lines.append(f"- report comments ({len(comments)} distinct patterns, most reported first; reporter-written, unverified):")
             for item in shown:
                 when = str(item.get("last_reported_at") or "")[:10]
                 times = item.get("times_reported") or 1

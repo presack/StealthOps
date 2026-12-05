@@ -194,6 +194,12 @@ def assess(target: str, target_type: str, results: dict[str, Any]) -> dict[str, 
         out["shared_infrastructure"] = bool(reason)
         out["shared_infrastructure_reason"] = reason
         out["co_hosted_domains"] = co_hosted or None
+        gn = (results.get("greynoise") or {}).get("data") or {}
+        if isinstance(gn, dict) and str(gn.get("classification") or "").lower() == "benign":
+            out["known_benign_scanner"] = True
+            out["known_benign_scanner_reason"] = f"GreyNoise benign: {gn.get('name') or 'unnamed'}"
+        else:
+            out["known_benign_scanner"] = False
     return out
 
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import re
+
 import requests
 
 from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, short_http_error
@@ -29,6 +31,26 @@ def _category_names(values: Any) -> list[str]:
         except (TypeError, ValueError):
             continue
     return names
+
+
+_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b", re.I)
+_TIME_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b"
+                      r"|\b\d{1,2}:\d{2}:\d{2}\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\b", re.I)
+_URL_RE = re.compile(r"(?i)\bhttps?://[^\s)\]>\"']+")
+_NUM_RE = re.compile(r"\b\d+\b")
+# Reporter tooling that signs its comments; not information about the IP.
+REPORTER_TOOL_MARKERS = ("abuseipdb", "fail2ban", "crowdsec", "sefinek", "ufw-abuseipdb", "abuseipdb-reporter")
+
+
+def comment_pattern(text: str) -> str:
+    """Comment with the parts that vary per report replaced, for grouping:
+    IPs, timestamps, numbers (ports, counts, TTLs) and reporter-tool URLs."""
+    pattern = _URL_RE.sub(lambda m: "<reporter-tool>" if any(k in m.group(0).lower() for k in REPORTER_TOOL_MARKERS)
+                          else "<url>", text)
+    pattern = _IP_RE.sub("<ip>", pattern)
+    pattern = _TIME_RE.sub("<time>", pattern)
+    pattern = _NUM_RE.sub("<n>", pattern)
+    return " ".join(pattern.split())
 
 
 def _clean_comment(text: Any) -> str:
@@ -61,19 +83,22 @@ def _digest_reports(reports: Any) -> dict[str, Any]:
             kept.append({"reported_at": row.get("reportedAt"), "categories": cats, "comment": comment or None,
                          "reporter_country": country})
         if comment:
-            key = comment.lower()
+            pattern = comment_pattern(comment)
+            key = pattern.lower()
             if key in seen_comments:
                 seen_comments[key]["times_reported"] += 1
                 seen_comments[key]["first_reported_at"] = row.get("reportedAt")
             elif len(comments) < MAX_COMMENTS:
-                entry = {"comment": comment, "categories": cats, "last_reported_at": row.get("reportedAt"),
-                         "first_reported_at": row.get("reportedAt"), "times_reported": 1}
+                # `comment` is the newest real example; `pattern` is what was grouped.
+                entry = {"comment": comment, "pattern": pattern, "categories": cats,
+                         "last_reported_at": row.get("reportedAt"), "first_reported_at": row.get("reportedAt"),
+                         "times_reported": 1}
                 seen_comments[key] = entry
                 comments.append(entry)
     return {
         "reports_returned": len(rows),
         "reports": kept,
-        "report_comments": comments,
+        "report_comments": sorted(comments, key=lambda c: -c["times_reported"]),
         "category_counts": dict(sorted(category_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
         # AbuseIPDB's verbose check returns only the newest reports (about 100),
         # so counts describe those, not total_reports.

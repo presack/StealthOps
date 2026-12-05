@@ -115,7 +115,14 @@ def run(target: str, key: str) -> dict[str, Any]:
     noise = bool(data.get("noise"))
     riot = bool(data.get("riot"))
     classification = str(data.get("classification") or "").strip().lower()
-    risk_level = "high" if classification == "malicious" else ("low" if riot else ("medium" if noise else "low"))
+    # benign = a known research/commercial scanner (Shodan, Censys, ...); riot =
+    # common business service.  Only unclassified scanning is "medium".
+    if classification == "malicious":
+        risk_level = "high"
+    elif classification == "benign" or riot:
+        risk_level = "low"
+    else:
+        risk_level = "medium" if noise else "low"
     return {
         "source": "greynoise",
         "target_type": target_type,

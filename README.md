@@ -286,7 +286,7 @@ Also: the `stealthops://methodology` resource (passive-first playbook, pivot tec
 
 Every tool returns the same JSON shape (`schema_version: 1`), with an `entities` list in which each observation carries its `source`, `relations`, `first_seen`/`last_seen` and `link`. Lists inside provider data are cut to 10 items; `entities` is complete and paged (`next_offset`; later pages return entities only). `summary: true` returns provider data as counts (automatic for very large results). Providers that didn't run are listed in `skipped` with the reason (e.g. `missing_api_key`), and partial provider failures appear in `warnings`. `defang: true` defangs indicators.
 
-`lookup` also flags noise: a `noise` block reports suspected wildcard DNS (with the evidence) and CDN or mass-shared-hosting IPs, and the entities those make unreliable carry a `noise` tag and are listed last.
+`lookup` also flags noise: a `noise` block reports suspected wildcard DNS (with the evidence), CDN or mass-shared-hosting IPs, and known benign scanners (GreyNoise "benign", e.g. Shodan), and the entities those make unreliable carry a `noise` tag and are listed last. Cached results are tied to the StealthOps version, so an upgrade never serves results from the old build; `fresh: true` re-queries.
 
 Registry lookups ask registries, never the target. To route them through Tor too, start the server with `stealthops mcp --mode strict`.
 

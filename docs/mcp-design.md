@@ -1,6 +1,6 @@
 # StealthOps MCP server: design note
 
-Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). v1.1.24 adds `urlscan_search`, tracker/contact extraction and AbuseIPDB report comments. v1.1.25: evidence files + page flags. v1.1.26: noise detection (F). Next, wildcard/CDN noise detection, the remaining C2 tools, the case store.
+Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). v1.1.24 adds `urlscan_search`, tracker/contact extraction and AbuseIPDB report comments. v1.1.25: evidence files + page flags. v1.1.26: noise detection (F) + research-instance retest fixes. Next, wildcard/CDN noise detection, the remaining C2 tools, the case store.
 
 Implementation notes that differ from the draft:
 - MCP SDK 2.x renamed FastMCP to `MCPServer` (`mcp.server.mcpserver`); the server targets that API.
@@ -181,6 +181,13 @@ From the first live investigation:
 - `noise.py` (zero imports, no network): `assess(target, type, results)` → `noise` block; `tag_entities()` adds `noise` to affected entities and sorts them last.
 - Wildcard (domains): `*.` rrname in passive DNS (alone sufficient), or ≥2 of: subdomain count at a provider cap (`PROVIDER_LIST_CAPS`, or a round thousand ≥1000), ≥3 random/probe labels (or ≥20% of labels; entropy ≥3.3 with <25% vowels, or `notexist*`-style probes), ≥80% of ≥10 subdomains sharing one A/AAAA set. Tags: subdomain A/AAAA entities (not the apex's) and random-label names.
 - Shared infrastructure (IPs): `CDN_ASNS` (CDNs only) or CDN names in the ASN owner (CloudFront/Azure Front Door share ASNs with dedicated hosts, so name-only), Cloudflare's published ranges as the no-ASN fallback, or ≥200 co-hosted domains. Cloud/VPS ASNs are deliberately excluded. Tags co-hosted/reverse-IP domains; IP entities in CDN space get `noise: cdn_ip` + `platform`.
+
+## v1.1.26 retest fixes
+
+- **Cache versioning:** `cache._cache_key` includes `__version__` + `CACHE_SCHEMA` (bump the latter to invalidate between releases), except `validin:` scopes (raw-ish data, 10/day quota). `rdap_domain(fresh)`; a cached registration record whose `domain` differs from today's PSL registrable domain is refetched. Provider data whose `domain_name`/`apex_domain` is the parent zone of the registrable domain gets `registration_scope_warning` (entry + warnings).
+- **Partial providers:** a provider error with list data is `ok: true, partial: true` with `partial_errors.error`; `entities.extract` no longer drops payloads that carry `error`. ViewDNS domain WHOIS failure is `partial_whois_error`, and `error` only when no sub-call returned data.
+- **Benign scanners:** GreyNoise `classification: benign` → risk low; `noise.known_benign_scanner` (+ reason) and a warning.
+- **AbuseIPDB:** comments grouped by `comment_pattern()` (IPs/times/numbers/reporter-tool URLs replaced), sorted by `times_reported`; reporter-tool URLs from comments tagged `noise=reporter_tool`.
 
 ## Open items
 - **Validin licence:** MCP use by you personally fits the single-user licence. Validin stays `personal_only`, so it is unavailable when SERVER_MODE or TRAINING_MODE is set.
