@@ -1,6 +1,6 @@
 # StealthOps MCP server: design note
 
-Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). v1.1.24 adds `urlscan_search`, tracker/contact extraction and AbuseIPDB report comments. v1.1.25: evidence files + page flags. v1.1.26: noise detection (F) + research-instance retest fixes. v1.1.27: OTX overhaul + urlscan tracker-ID search. Next, wildcard/CDN noise detection, the remaining C2 tools, the case store.
+Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). v1.1.24 adds `urlscan_search`, tracker/contact extraction and AbuseIPDB report comments. v1.1.25: evidence files + page flags. v1.1.26: noise detection (F) + research-instance retest fixes. v1.1.27: OTX overhaul + urlscan tracker-ID search. v1.1.28: retest follow-ups (comments, privacy services, wildcard tri-state). Next, wildcard/CDN noise detection, the remaining C2 tools, the case store.
 
 Implementation notes that differ from the draft:
 - MCP SDK 2.x renamed FastMCP to `MCPServer` (`mcp.server.mcpserver`); the server targets that API.
@@ -193,6 +193,14 @@ From the first live investigation:
 
 - **OTX** (`otx.py` rewritten): `/general` caps pulses at 50 (`count` = 50 even with `limit`), so `pulse_count_capped` + `pulse_count_display: "50+"`, plus one `/search/pulses` call for `pulse_search_hits` (full-text, approximate). Pulses deduped by name (`copies`), ranked curated → non-aggregator → subscribers; each carries id, link, author, dates, TLP, adversary, malware families, ATT&CK IDs, tags, counts, `curated`, `aggregator`. `pulse_authors` / `distinct_authors` expose author concentration. `related_adversaries` / `related_malware_families`, `validation`, `false_positive_reports`. Risk: reputation < 0 → high; any curated pulse → medium; else low + `risk_note`. Geo renamed `otx_*`; `noise.geo_disagreement` when OTX's ASN differs from other providers. Timeout (6, 20) with one retry. Entities type `pulse` (aggregators tagged `noise=aggregator_pulse`).
 - **urlscan tracker IDs** (verified live): bare IDs, quoted IDs, `page.url:` and `hash:` find nothing; `text.content` / `request.url` are paid-plan fields (403); `filename:"js?id=G-…"` / `filename:"gtm.js?id=GTM-…"` work. `extract.urlscan_tracker_query()` maps IDs to queries; trackers carry `urlscan_query`; `urlscan_search` rewrites bare G-/AW-/GTM- IDs (`query_rewritten_from`) and warns on zero-hit tracker-shaped queries.
+
+## v1.1.28
+
+- **AbuseIPDB comment patterns**: the IPv6 branch of the IP regex matched clock times (`19:42:22` → `<time> <ip>`) and ran before the time regex. Now full timestamps (ISO, `YYYY-MM-DD HH:MM:SS`, fraction, `Z`/`UTC`/offset, bare clock times) are replaced first; IPv6 needs a hex letter or `::`; `::ffff:` IPv4-mapped handled. Schemeless reporter-tool URLs (`github.com/sefinek/...`) → `<reporter-tool>`. "Blocked/Dropped/Banned … on <host> [" → `<host>`, so UFW reports from different reporter hosts merge.
+- **Privacy services** (`service._PRIVACY_SERVICES`): Withheld for Privacy (per-domain ID), Private by Design (Porkbun; contact web form, no handle), Domains By Proxy, Contact Privacy Inc. (Tucows; "Customer NNN" handle, scope unverified), PrivacyGuardian.org (NameSilo; `pw-<hex>@` handle, scope unverified), Domain Protection Services, Super Privacy Service, Perfect Privacy, PrivacyProtect, Identity Protection Service, generic "whois privacy". `privacy_proxy` gains `id_scope` and `contact_form`; record gains `contact_forms` (URLs from contact e-mail fields) and `redacted_for_privacy` (GDPR redaction, not a proxy). Service names carry the registrar ("Withheld for Privacy (Namecheap)").
+- **Wildcard tri-state**: `wildcard_dns_suspected` is `null` with `wildcard_basis: "no passive-DNS/subdomain provider in this lookup"` when no provider returned subdomain / rrset / scan lists; otherwise `wildcard_basis` lists the providers examined.
+- **urlscan**: zero hits after a tracker rewrite warn about GA4-via-GTM (search the GTM- ID) and suggest `hash:` / `page.title:` / `domain:` pivots; unrewritable tracker shapes (UA-, Meta pixel) get the same alternatives; `total == 10000` is flagged as urlscan's count ceiling.
+- **Docs**: methodology notes that MCP clients may cache tool schemas until reconnect.
 
 ## Open items
 - **Validin licence:** MCP use by you personally fits the single-user licence. Validin stays `personal_only`, so it is unavailable when SERVER_MODE or TRAINING_MODE is set.

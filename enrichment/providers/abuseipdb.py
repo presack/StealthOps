@@ -33,9 +33,17 @@ def _category_names(values: Any) -> list[str]:
     return names
 
 
-_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b", re.I)
-_TIME_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b"
-                      r"|\b\d{1,2}:\d{2}:\d{2}\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\b", re.I)
+# IPv6 needs a hex letter or "::" so clock times (19:42:22) never match.
+_IP_RE = re.compile(r"(?:(?<![\w:])::ffff:)?\b(?:\d{1,3}\.){3}\d{1,3}\b"
+                    r"|(?<![\w:])(?=[0-9a-f:]*(?:[a-f]|::))(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![\w:])", re.I)
+# Full timestamps first: ISO / "YYYY-MM-DD HH:MM:SS" with fraction, zone or "UTC"; bare clock times too.
+_TIMESTAMP_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}(?:[T ,]+\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?)?"
+    r"(?:\s*(?:Z|UTC|GMT|[+-]\d{2}:?\d{2}|[A-Z]{3,4}\b))?|\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?(?:\s*(?:UTC|GMT|Z)\b)?")
+# Reporter tools quoted without a scheme ("github.com/sefinek/UFW-AbuseIPDB-Reporter").
+_BARE_TOOL_RE = re.compile(r"(?i)\b(?:www\.)?(?:github\.com|gitlab\.com|abuseipdb\.com|crowdsec\.net)/[^\s)\]>\"',]+")
+# Reporter host names in known formats ("Blocked by UFW on hub [22/tcp]").
+_REPORTER_HOST_RE = re.compile(r"(?i)\b((?:blocked|dropped|banned|rejected)\b[^\[\n]{0,40}?\bon) [A-Za-z0-9][\w.-]{0,62}(?= \[)")
 _URL_RE = re.compile(r"(?i)\bhttps?://[^\s)\]>\"']+")
 _NUM_RE = re.compile(r"\b\d+\b")
 # Reporter tooling that signs its comments; not information about the IP.
@@ -45,10 +53,14 @@ REPORTER_TOOL_MARKERS = ("abuseipdb", "fail2ban", "crowdsec", "sefinek", "ufw-ab
 def comment_pattern(text: str) -> str:
     """Comment with the parts that vary per report replaced, for grouping:
     IPs, timestamps, numbers (ports, counts, TTLs) and reporter-tool URLs."""
-    pattern = _URL_RE.sub(lambda m: "<reporter-tool>" if any(k in m.group(0).lower() for k in REPORTER_TOOL_MARKERS)
-                          else "<url>", text)
+    def tool_or(other: str):  # noqa: ANN202
+        return lambda m: "<reporter-tool>" if any(k in m.group(0).lower() for k in REPORTER_TOOL_MARKERS) else other
+
+    pattern = _URL_RE.sub(tool_or("<url>"), text)
+    pattern = _BARE_TOOL_RE.sub(lambda m: tool_or(m.group(0))(m), pattern)
+    pattern = _TIMESTAMP_RE.sub("<time>", pattern)
     pattern = _IP_RE.sub("<ip>", pattern)
-    pattern = _TIME_RE.sub("<time>", pattern)
+    pattern = _REPORTER_HOST_RE.sub(r"\1 <host>", pattern)
     pattern = _NUM_RE.sub("<n>", pattern)
     return " ".join(pattern.split())
 

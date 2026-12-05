@@ -5,6 +5,10 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 
 ## 0. Ground rules
 
+- **Tool schemas after an upgrade.** Some MCP clients cache tool schemas for the life of
+  a session. After upgrading StealthOps, a new parameter (e.g. `fresh` on `rdap_domain`
+  and `urlscan_search`) may be rejected or silently dropped until the client reconnects
+  to the server or a new session starts.
 - **Passive first.** Exhaust third-party data (`lookup`, `dns_history`, `rdap_domain`)
   before anything that touches the target. Passive tools never contact the target or
   its nameservers.
@@ -118,6 +122,13 @@ Many hits for one ID are often repeat scans of the same site: look at the distin
 `<hash>.protect@` address for every domain, not one per customer. Two domains with the
 *same* ID are linked (strong); *different* IDs prove nothing, which is the normal case
 even for one owner. Don't report "different WfP hashes" as evidence of separate actors.
+`rdap_domain` names the service in `privacy_proxy.service` (Porkbun's Private by Design,
+Domains By Proxy, Contact Privacy (Tucows), PrivacyGuardian (NameSilo), Domain Protection
+Services, Super Privacy Service (Dynadot), ...). Most expose no handle at all
+(`id: null`, note "no clustering handle"); a few publish one whose scope is unverified
+(`id_scope: "unverified"`): treat a match as a lead to confirm, not a link. Porkbun-style
+web contact forms are in `contact_forms`, not `emails`. `redacted_for_privacy: true` is
+registry/registrar GDPR redaction, which is not a proxy service and gives no handle.
 
 **Noise flags.** `lookup` (and `dns_history`) returns a `noise` block and tags affected
 entities with `noise` (they are listed last):
@@ -126,7 +137,11 @@ entities with `noise` (they are listed last):
   (`notexists123`, `x7f3kq9z2m1a`), most subdomains resolving to one IP set. Evidence is
   in `noise.wildcard_evidence`. Tagged subdomain→IP links don't show real hosts; don't
   pivot on them. A single signal (e.g. only a provider cap on a big domain) is listed as
-  evidence but doesn't set the flag.
+  evidence but doesn't set the flag. The flag has three values: `true`, `false` (checked:
+  `noise.wildcard_basis` lists the providers whose subdomain / passive-DNS data was
+  examined) and `null` (unknown: no such provider ran, e.g. a ViewDNS-only lookup).
+  Never report `null` as "no wildcard"; run a lookup that includes DNSDB, SecurityTrails,
+  URLScan or DNSDumpster first.
 - `shared_infrastructure` (IPs): CDN/front-door address space (Cloudflare, Akamai,
   Fastly, CloudFront, Imperva, ...) or 200+ co-hosted domains. Co-hosted domains are then
   tagged and are not evidence of a relationship. Cloud/VPS providers (AWS EC2, Google

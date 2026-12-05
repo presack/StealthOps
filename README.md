@@ -394,6 +394,13 @@ bash ./scripts/build-linux.sh    # Linux binary → dist/linux/stealthops (run i
 
 ---
 
+## Changelog
+
+Full notes are on the [releases page](https://github.com/presack/StealthOps/releases).
+
+- **v1.1.28**: AbuseIPDB comment grouping fixes (timestamps, schemeless reporter-tool URLs, UFW host names); privacy services named in `rdap_domain` (Porkbun, Domains By Proxy, Tucows, NameSilo, Dynadot, ...) with `contact_forms` and `redacted_for_privacy`; wildcard flag is `null` when no subdomain/passive-DNS provider ran; urlscan zero-hit tracker guidance and 10,000 count-ceiling warning.
+- **v1.1.27**: OTX overhaul (50-pulse cap, curated vs aggregator pulses, pulse entities, `otx_*` geo); urlscan tracker-ID search via `filename:`.
+
 ## License
 
 MIT

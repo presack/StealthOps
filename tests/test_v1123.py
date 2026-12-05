@@ -310,4 +310,4 @@ class TestRegistration:
         out = svc.rdap_domain("example.test")
         wfp = [e for e in out["entities"] if e["type"] == "email"]
         assert wfp and wfp[0]["privacy_proxy_id"] == "abc0123456789def0123"
-        assert wfp[0]["privacy_service"] == "Withheld for Privacy"
+        assert wfp[0]["privacy_service"] == "Withheld for Privacy (Namecheap)"

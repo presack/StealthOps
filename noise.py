@@ -119,8 +119,11 @@ def _ip_asn(results: dict[str, Any]) -> tuple[int | None, str | None]:
     return asn, owner
 
 
-def _wildcard(target: str, results: dict[str, Any]) -> list[str]:
+def _wildcard(target: str, results: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """(evidence, basis): basis lists the providers whose subdomain / passive-DNS /
+    scan data was actually examined; empty means the question wasn't answerable."""
     evidence: list[str] = []
+    basis: list[str] = []
     apex = target.lower().rstrip(".")
     names: set[str] = set()
     sub_ips: dict[str, set[str]] = {}
@@ -128,6 +131,9 @@ def _wildcard(target: str, results: dict[str, Any]) -> list[str]:
         data = (entry or {}).get("data") or {}
         if not isinstance(data, dict):
             continue
+        if any(isinstance(data.get(k), list) for k in ("subdomains", "subdomain_rrsets", "rrsets", "records",
+                                                        "recent_scans", "scans")):
+            basis.append(provider)
         subs = data.get("subdomains")
         if isinstance(subs, list):
             count = data.get("subdomain_count") if isinstance(data.get("subdomain_count"), int) else len(subs)
@@ -165,7 +171,7 @@ def _wildcard(target: str, results: dict[str, Any]) -> list[str]:
         if shared[1] / len(sub_ips) >= 0.8:
             evidence.append(f"{shared[1]} of {len(sub_ips)} subdomains resolve to the same IP set "
                             f"({', '.join(sorted(shared[0])[:3])})")
-    return evidence
+    return evidence, basis
 
 
 def assess(target: str, target_type: str, results: dict[str, Any]) -> dict[str, Any]:
@@ -173,11 +179,17 @@ def assess(target: str, target_type: str, results: dict[str, Any]) -> dict[str, 
     shared_infrastructure, shared_infrastructure_reason, co_hosted_domains}."""
     out: dict[str, Any] = {}
     if target_type == "domain":
-        evidence = _wildcard(target, results)
+        evidence, basis = _wildcard(target, results)
         # One signal alone (e.g. a provider cap on a big legitimate domain) is a
         # hint; two independent signals, or a wildcard record, is a suspicion.
+        # No subdomain/passive-DNS data at all means "unknown" (None), not "no".
         strong = any("wildcard record" in e for e in evidence)
-        out["wildcard_dns_suspected"] = strong or len(evidence) >= 2
+        if basis:
+            out["wildcard_dns_suspected"] = strong or len(evidence) >= 2
+            out["wildcard_basis"] = basis
+        else:
+            out["wildcard_dns_suspected"] = None
+            out["wildcard_basis"] = "no passive-DNS/subdomain provider in this lookup"
         out["wildcard_evidence"] = evidence
     if target_type == "ip":
         asn, owner = _ip_asn(results)

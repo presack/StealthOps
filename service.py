@@ -570,11 +570,17 @@ class StealthService:
                 extra["query_rewritten_from"] = original
                 warnings.append(f"bare tracker ID rewritten to {q!r} (urlscan matches tracker IDs only through the "
                                 f"script URL that loads them){'' if verified else '; this pattern is unverified'}")
+                if not error and not payload.get("total"):
+                    warnings.append("no scans loaded this tag by its own script URL. Sites often load GA4 through a "
+                                    "GTM container, so the G- ID never appears in a URL: search the page's GTM- ID "
+                                    "instead, or " + _TRACKER_ALT_PIVOTS)
             elif TRACKER_SHAPED.match(original) and not error and not payload.get("total"):
                 warnings.append("tracker-shaped query returned nothing: urlscan doesn't index bare tracker IDs, and "
-                                "page text (text.content) needs a paid plan. Try filename:\"<loader>?id=<ID>\", e.g. "
-                                "filename:\"js?id=G-...\" (GA4/Ads) or filename:\"gtm.js?id=GTM-...\". Universal "
-                                "Analytics (UA-) and Meta pixel IDs don't appear in a loader filename.")
+                                "page text (text.content) needs a paid plan. G-/AW-/GTM- IDs are found through "
+                                "filename:\"js?id=<ID>\" / filename:\"gtm.js?id=<ID>\"; Universal Analytics (UA-) "
+                                "and Meta pixel IDs don't appear in a loader URL. Instead " + _TRACKER_ALT_PIVOTS)
+            if payload.get("total") == 10000:
+                warnings.append("total=10000 is urlscan's count ceiling: read it as 10,000 or more")
             if payload.get("has_more"):
                 warnings.append(f"more results: call again with cursor={payload.get('next_cursor')!r}")
             return self._envelope("urlscan_search", q, target_type="query", results={"urlscan": entry},
@@ -943,7 +949,74 @@ _SOCKET_NOISE_RE = re.compile(
     r"socket not responding|getaddrinfo failed|\[errno -?\d+\]|connection (?:refused|reset)|timed out", re.I)
 _EMAIL_FIND_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _WFP_RE = re.compile(r"^([0-9a-f]{16,})\.protect@withheldforprivacy\.com$", re.I)
+
+# Registrar privacy/proxy services: (service, text pattern over the record,
+# e-mail pattern whose group 1 is a handle, handle scope).  A handle shared by
+# two domains links them only if the service issues it per domain; "unverified"
+# means we haven't confirmed how the service assigns it.
+_PRIVACY_SERVICES: tuple[tuple[str, re.Pattern[str], re.Pattern[str] | None, str | None], ...] = (
+    ("Withheld for Privacy (Namecheap)", re.compile(r"(?i)withheld\s*for\s*privacy"), _WFP_RE, "per-domain"),
+    ("Private by Design (Porkbun)", re.compile(r"(?i)private\s*by\s*design|porkbun\.com/whois/contact"), None, None),
+    ("Domains By Proxy (GoDaddy)", re.compile(r"(?i)domains\s*by\s*proxy"), None, None),
+    ("Contact Privacy Inc. (Tucows)", re.compile(r"(?i)contact\s*privacy\s*inc"),
+     re.compile(r"(?i)contact\s*privacy\s*inc\.?\s*customer\s*(\d{6,})"), "unverified"),
+    ("PrivacyGuardian.org (NameSilo)", re.compile(r"(?i)privacyguardian\.org|privacy\s*guardian"),
+     re.compile(r"(?i)^pw-([0-9a-f]{16,})@privacyguardian\.org$"), "unverified"),
+    ("Domain Protection Services (Name.com)", re.compile(r"(?i)domain\s*protection\s*services"), None, None),
+    ("Super Privacy Service (Dynadot)", re.compile(r"(?i)super\s*privacy\s*service"), None, None),
+    ("Perfect Privacy (Network Solutions/Web.com)", re.compile(r"(?i)perfect\s*privacy,?\s*llc"), None, None),
+    ("PrivacyProtect.org", re.compile(r"(?i)privacy\s*protect(?:\.org|,\s*llc)"), None, None),
+    ("Identity Protection Service", re.compile(r"(?i)identity\s*protection\s*service"), None, None),
+    ("Domain privacy service (generic)", re.compile(r"(?i)whois\s*privacy|privacy\s*service|domain\s*privacy"), None, None),
+)
+_REDACTION_RE = re.compile(r"(?i)redacted\s*for\s*privacy|data\s*redacted|redacted\s*for\s*gdpr|non-public\s*data")
 _RAW_LIMIT = 6000
+_TRACKER_ALT_PIVOTS = ("pivot on hash:<sha256 of the page or of a shared script/asset> (from active_fetch "
+                       "asset_hash), page.title:\"<exact title>\", or domain:<known site> and compare the scans.")
+
+
+def _contact_forms(record: dict[str, Any]) -> list[str]:
+    """Web-form URLs that registrars put in contact e-mail fields (e.g. Porkbun)."""
+    out: list[str] = []
+    contacts = record.get("contacts") if isinstance(record.get("contacts"), dict) else {}
+    for block in contacts.values():
+        if not isinstance(block, dict):
+            continue
+        for key, value in block.items():
+            text = str(value or "").strip()
+            if "email" in str(key).lower() and text.lower().startswith(("http://", "https://")) and text not in out:
+                out.append(text)
+    for value in _as_list(record.get("emails")):
+        text = str(value).strip()
+        if text.lower().startswith(("http://", "https://")) and text not in out:
+            out.append(text)
+    return out
+
+
+def _privacy_proxy(blob: str, emails: list[str], contact_forms: list[str]) -> dict[str, Any] | None:
+    """Identify the privacy/proxy service and any handle it exposes."""
+    text = blob + "\n" + "\n".join(emails) + "\n" + "\n".join(contact_forms)
+    for service, pattern, handle_re, scope in _PRIVACY_SERVICES:
+        if not pattern.search(text):
+            continue
+        handle = email_hit = None
+        if handle_re is not None:
+            for candidate in emails + [text]:
+                m = handle_re.search(candidate)
+                if m:
+                    handle = m.group(1).lower()
+                    email_hit = candidate if "@" in candidate and "\n" not in candidate else None
+                    break
+        if handle and scope == "per-domain":
+            note = "this ID is issued per domain, not per account: only an identical ID links domains"
+        elif handle:
+            note = ("handle as published by the service; whether it is per domain or per account is unverified, "
+                    "so treat a match as a lead")
+        else:
+            note = "this service exposes no per-domain or per-account handle: no clustering handle"
+        return {"service": service, "id": handle, "id_scope": scope if handle else None, "email": email_hit,
+                "contact_form": contact_forms[0] if contact_forms else None, "note": note}
+    return None
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -1015,13 +1088,9 @@ def normalize_registration(record: dict[str, Any]) -> tuple[dict[str, Any], list
         email = match.lower().strip(".")
         if email not in emails:
             emails.append(email)
-    privacy_proxy = None
-    for email in emails:
-        m = _WFP_RE.match(email)
-        if m:
-            privacy_proxy = {"service": "Withheld for Privacy", "id": m.group(1).lower(), "email": email,
-                             "note": "WfP IDs are per domain, not per account: only an identical ID links domains"}
-            break
+    contact_forms = _contact_forms(record)
+    privacy_proxy = _privacy_proxy(blob, emails, contact_forms)
+    redacted = bool(_REDACTION_RE.search(blob))
 
     registrant = {k: first_str(src) for k, src in (
         ("name", "name"), ("organization", "org"), ("country", "country"), ("state", "state"))}
@@ -1038,6 +1107,9 @@ def normalize_registration(record: dict[str, Any]) -> tuple[dict[str, Any], list
         "name_servers": name_servers,
         "emails": emails,
         "privacy_proxy": privacy_proxy,
+        "contact_forms": contact_forms,
+        # Registry/registrar GDPR redaction: fields withheld, not a proxy service.
+        "redacted_for_privacy": redacted,
         "registrant": registrant or None,
         "contacts": record.get("contacts") or None,
         "source": "rdap" if "via RDAP" in str(record.get("whois_warning", "")) else "whois+rdap",
