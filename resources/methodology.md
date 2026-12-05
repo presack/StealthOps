@@ -14,6 +14,14 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
   operator: a hit on a unique phishing URL or a tokenised link tells them someone is
   looking, even though Tor hides who. Ask the user before each active step and prefer
   URLs the operator expects to be visited (landing pages, not per-victim links).
+- **Evidence is kept locally.** Each `active_fetch` saves the body and its metadata (URL,
+  time, Tor exit, headers, flags) to the user's evidence folder; `evidence.record_path` and
+  `evidence.sha256` in the result are what to cite. Saved files are read-only `.bin` files
+  and are never opened or run. `asset_hash` saves only with `save_evidence=true`.
+- **Page flags are leads.** `obfuscated_inline_script` (packers, javascript-obfuscator,
+  eval of decoded data) and `noscript_decoy_suspected` (different content for clients
+  without JavaScript, i.e. scanners) are common on phishing kits but also on legitimate
+  sites (ad tech, minified bundles). Corroborate before calling a page malicious.
 - **Tor-exit bias.** Many kits and CDNs serve a decoy or challenge page to Tor exits.
   `tor_challenge_suspected` flags the obvious cases; a benign page fetched over Tor is
   *not* evidence the site is benign.

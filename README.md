@@ -279,8 +279,8 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 | `list_providers` | Providers, traffic class, key configured yes/no, quota used/remaining | nothing |
 | `ns_lookup` | Current NS/MX/TXT via DNS-over-HTTPS **through Tor**; flags Cloudflare NS pairs and verification tokens | Tor → Cloudflare DNS |
 | `tor_status` | Verifies the Tor circuit, exit IP | Tor |
-| `active_fetch` | *With `--allow-active` only.* One GET through Tor: status, redirects, headers, title, body SHA-256, asset URLs, analytics/ad IDs and contact handles found in the page | **the target, via Tor** |
-| `asset_hash` | *With `--allow-active` only.* SHA-256 of one asset (up to 20 MB) through Tor | **the target, via Tor** |
+| `active_fetch` | *With `--allow-active` only.* One GET through Tor: status, redirects, headers, title, body SHA-256, asset URLs, analytics/ad IDs and contact handles found in the page, and flags for obfuscated inline scripts and `<noscript>` decoys. Saves the body as evidence (below) | **the target, via Tor** |
+| `asset_hash` | *With `--allow-active` only.* SHA-256 of one asset (up to 20 MB) through Tor; `save_evidence: true` keeps the file | **the target, via Tor** |
 
 Also: the `stealthops://methodology` resource (passive-first playbook, pivot techniques, attribution language) and an `investigate_target` prompt.
 
@@ -295,6 +295,7 @@ Registry lookups ask registries, never the target. To route them through Tor too
 - **Active tools are opt-in and Tor-only:** without `--allow-active` they don't exist. With it, every request goes through a Tor circuit verified within the last 60 seconds, with no direct fallback and no parameter to enable one. If Tor is down the tool returns `{"error": "tor_unavailable", "sent": false}` and sends nothing. Requests are GET-only, cookieless, and refuse private, loopback and `.onion` addresses.
 - **Quotas are enforced:** each provider lookup counts against shared daily, monthly and per-minute budgets (defaults: Validin 10/day and 50/month, VirusTotal 500/day and 4/minute, SecurityTrails 50/month). Change them with e.g. `STEALTHOPS_BUDGET_VIRUSTOTAL=day=20000,minute=500` or `=off`. Cached results (6 hours) spend nothing.
 - **Keys stay local:** API keys are never included in tool results, errors or logs.
+- **Evidence files:** each `active_fetch` saves the response body and a JSON record (URL, time, Tor exit IP, headers with cookie values removed, flags) under `%LOCALAPPDATA%\StealthOps\evidence\` (Linux: `~/.config/stealthops/evidence/`; override with `STEALTHOPS_EVIDENCE_DIR`). Bodies are stored once per SHA-256 as read-only `.bin` files and, on Windows, marked as downloaded from the internet, so they never run on a double-click. `index.jsonl` lists every fetch. Pass `save_evidence: false` to skip.
 - **Results go to your AI provider:** anything a tool returns becomes part of the conversation. Keep that in mind for victim data.
 
 ---

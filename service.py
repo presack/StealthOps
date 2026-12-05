@@ -36,7 +36,8 @@ import requests
 import budget
 import cache
 import entities as ent
-from extract import find_contacts, find_trackers
+import evidence
+from extract import find_contacts, find_trackers, page_flags
 from core_ops import COLLECTOR_TRAFFIC_CLASSES, QueryConfig, StealthQueryEngine, normalize_route_mode
 from enrichment.manager import (
     PROVIDER_ALIASES,
@@ -724,7 +725,8 @@ class StealthService:
             return None, "refused: credentials in URL"
         return clean, None
 
-    def active_fetch(self, url: str, max_bytes: int = DEFAULT_FETCH_BYTES, include_body: bool = False) -> dict[str, Any]:
+    def active_fetch(self, url: str, max_bytes: int = DEFAULT_FETCH_BYTES, include_body: bool = False,
+                     save_evidence: bool = True) -> dict[str, Any]:
         def run() -> dict[str, Any]:
             clean, problem = self._validate_fetch_url(url)
             if problem:
@@ -774,6 +776,8 @@ class StealthService:
             if textual:
                 data["trackers"] = find_trackers(text)
                 data["contacts"] = find_contacts(text)
+            if title is not None or "html" in ctype.lower():
+                data.update(page_flags(text))
             if include_body and not got["truncated"] and got["size"] <= BODY_RETURN_LIMIT:
                 data["body"] = text
             elif include_body:
@@ -788,6 +792,12 @@ class StealthService:
             warnings = []
             if data["tor_challenge_suspected"]:
                 warnings.append("response looks like a Tor-exit challenge/WAF page, not the real content")
+            if data.get("obfuscated_inline_script"):
+                warnings.append("obfuscated inline script: " + ", ".join(data["obfuscation_signals"]))
+            if data.get("noscript_decoy_suspected"):
+                warnings.append("page shows different content without JavaScript: " + "; ".join(data["noscript_signals"]))
+            if save_evidence:
+                data["evidence"] = self._save_evidence("active_fetch", clean, got, data, warnings)
             return self._envelope("active_fetch", clean, target_type="url",
                                   results={"fetch": {"ok": True, "class": "active-target", "cached_at": None,
                                                      "data": data, "error": None}},
@@ -796,7 +806,24 @@ class StealthService:
                                          "fallback_used": False})
         return self._safe("active_fetch", url, run)
 
-    def asset_hash(self, url: str, max_bytes: int = ASSET_MAX_BYTES) -> dict[str, Any]:
+    def _save_evidence(self, tool: str, url: str, got: dict[str, Any], data: dict[str, Any],
+                       warnings: list[str]) -> dict[str, Any] | None:
+        """Write body + metadata to the evidence store; a failure is a warning, not an error."""
+        meta_keys = ("requested_url", "final_url", "status_code", "redirects", "headers", "content_type", "title",
+                     "tor_challenge_suspected", "obfuscated_inline_script", "obfuscation_signals",
+                     "noscript_decoy_suspected", "noscript_signals", "trackers", "contacts", "asset_url_count")
+        metadata = {k: data[k] for k in meta_keys if k in data}
+        metadata["route"] = {"via": "tor", "exit_ip": getattr(self.tor, "last_exit_ip", None)}
+        try:
+            saved = evidence.save(tool, url, got["body"], got["sha256"], got["truncated"], metadata)
+            return {"saved": True, "sha256": saved["sha256"], "body_path": saved["body_path"],
+                    "record_path": saved["record_path"],
+                    "note": "stored read-only as .bin (marked as downloaded from the internet); never executed"}
+        except Exception as exc:
+            warnings.append(f"evidence not saved: {str(exc)[:200]}")
+            return {"saved": False}
+
+    def asset_hash(self, url: str, max_bytes: int = ASSET_MAX_BYTES, save_evidence: bool = False) -> dict[str, Any]:
         def run() -> dict[str, Any]:
             clean, problem = self._validate_fetch_url(url)
             if problem:
@@ -810,12 +837,15 @@ class StealthService:
                     "content_type": resp.headers.get("content-type", ""), "sha256": got["sha256"],
                     "size": got["size"], "truncated": got["truncated"],
                     "sha256_scope": "first size bytes (truncated)" if got["truncated"] else "full content"}
+            warnings: list[str] = []
+            if save_evidence:
+                data["evidence"] = self._save_evidence("asset_hash", clean, got, data, warnings)
             return self._envelope("asset_hash", clean, target_type="url",
                                   results={"asset": {"ok": True, "class": "active-target", "cached_at": None,
                                                      "data": data, "error": None}},
                                   entities=[ent._entity("hash", got["sha256"], "asset_hash", f"sha256 of {clean}")]
                                   if not got["truncated"] else [],
-                                  sent=True, route={"mode": "tor-only", "passive_only": False, "tor_verified": True,
+                                  warnings=warnings, sent=True, route={"mode": "tor-only", "passive_only": False, "tor_verified": True,
                                                     "fallback_used": False})
         return self._safe("asset_hash", url, run)
 

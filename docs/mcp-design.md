@@ -1,6 +1,6 @@
 # StealthOps MCP server: design note
 
-Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). v1.1.24 adds `urlscan_search`, tracker/contact extraction and AbuseIPDB report comments. Next: evidence files, wildcard/CDN noise detection, the remaining C2 tools, the case store.
+Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). v1.1.24 adds `urlscan_search`, tracker/contact extraction and AbuseIPDB report comments. v1.1.25: evidence files + page flags. Next, wildcard/CDN noise detection, the remaining C2 tools, the case store.
 
 Implementation notes that differ from the draft:
 - MCP SDK 2.x renamed FastMCP to `MCPServer` (`mcp.server.mcpserver`); the server targets that API.
@@ -169,6 +169,12 @@ From the first live investigation:
 - `urlscan_search(query, limit, cursor)`: urlscan search API only (GET, never submits), cached under `urlscan:search`, counted against the `urlscan` budget, key rotation on 401/403/429. urlscan's `has_more` is unreliable, so a full page with a larger `total` also yields `next_cursor` (the last row's `sort`, passed back as `search_after`).
 - `extract.py` (zero imports): `find_trackers` / `find_contacts` / `find_indicators`. `active_fetch` returns `trackers` and `contacts`; entities types `tracker` and `contact` (with `kind`). Planned reuse: `urlscan_result` DOM.
 - AbuseIPDB: the verbose check's `reports` (newest ~100) are digested into `reports`, `report_comments` (distinct, with `times_reported`), `category_counts` (+ `category_counts_basis`), `reporter_countries`; comment IPs/URLs/e-mails become entities ("mentioned in abuse report comment"). Bulk CSV gains `AbuseIPDB Categories` (27 columns).
+
+## v1.1.25 (roadmap E)
+
+- `evidence.py`: root = `STEALTHOPS_EVIDENCE_DIR` or `<keystore dir>/evidence`. `blobs/<sha[:2]>/<sha>.bin` (content-addressed, written once, Zone.Identifier ZoneId=3 on Windows, then read-only), `records/<date>/<time>Z_<host>_<sha12>.json` (requested/final URL, status, redirects, headers with Set-Cookie values omitted, title, flags, trackers, contacts, Tor exit IP), `index.jsonl`. Nothing reads or executes saved files. A save failure is a warning; the fetch result still returns.
+- `active_fetch(save_evidence=True)`; `asset_hash(save_evidence=False)` (assets can be malware).
+- `extract.page_flags`: `obfuscated_inline_script` + `obfuscation_signals` (inline scripts only: long base64, eval/Function/document.write of decoded data, `_0x` identifiers, fromCharCode runs, dense `\x`/`\u` escapes, p,a,c,k,e,d packer); `noscript_decoy_suspected` + `noscript_signals` (meta refresh in `<noscript>`, or 200+ chars of `<noscript>` text with under 100 chars elsewhere). Both also go to `warnings`.
 
 ## Open items
 - **Validin licence:** MCP use by you personally fits the single-user licence. Validin stays `personal_only`, so it is unavailable when SERVER_MODE or TRAINING_MODE is set.

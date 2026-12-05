@@ -141,3 +141,63 @@ def find_indicators(text: Any) -> dict[str, list[str]]:
         if ip not in ips:
             ips.append(ip)
     return {"ips": ips, "urls": urls, "emails": find_emails(body)}
+
+
+# ---------------------------------------------------------------------------
+# Page flags
+# ---------------------------------------------------------------------------
+
+_INLINE_SCRIPT_RE = re.compile(r"(?is)<script\b(?![^>]*\bsrc\s*=)[^>]*>(.*?)</script>")
+_NOSCRIPT_RE = re.compile(r"(?is)<noscript\b[^>]*>(.*?)</noscript>")
+_TAG_RE = re.compile(r"(?s)<[^>]+>")
+_STRIP_BLOCKS_RE = re.compile(r"(?is)<(script|style|noscript|template)\b[^>]*>.*?</\1>")
+_OBFUSCATION_SIGNALS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("long base64 literal", re.compile(r"""['"][A-Za-z0-9+/]{300,}={0,2}['"]""")),
+    ("eval/Function on decoded data", re.compile(r"\b(?:eval|Function)\s*\(\s*(?:atob|unescape|decodeURIComponent|String\.fromCharCode)\b")),
+    ("document.write of decoded data", re.compile(r"document\.write\s*\(\s*(?:atob|unescape|decodeURIComponent)\b")),
+    ("javascript-obfuscator identifiers", re.compile(r"\b_0x[0-9a-f]{4,6}\b")),
+    ("String.fromCharCode with many codes", re.compile(r"String\.fromCharCode\(\s*(?:\d{2,3}\s*,\s*){20,}")),
+    ("dense hex/unicode escapes", re.compile(r"(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}){40,}")),
+    ("packer (p,a,c,k,e,d)", re.compile(r"eval\(function\(p,a,c,k,e,[dr]\)")),
+)
+
+
+def _visible_text(fragment: str) -> str:
+    return " ".join(html.unescape(_TAG_RE.sub(" ", fragment)).split())
+
+
+def page_flags(page: Any) -> dict[str, Any]:
+    """Heuristic flags for an HTML page (leads for review, not verdicts).
+
+    obfuscated_inline_script: inline <script> content matching common
+        obfuscation patterns (packers, javascript-obfuscator, eval of decoded
+        data, large encoded blobs).
+    noscript_decoy_suspected: the page shows clients without JavaScript
+        (scanners, crawlers) something different: a <noscript> redirect, or
+        substantial <noscript> text on a page whose scripted body is nearly
+        empty.
+    """
+    text = str(page or "")[:MAX_SCAN_CHARS]
+    signals: list[str] = []
+    for body in _INLINE_SCRIPT_RE.findall(text):
+        for label, pattern in _OBFUSCATION_SIGNALS:
+            if label not in signals and pattern.search(body):
+                signals.append(label)
+    noscript_signals: list[str] = []
+    blocks = _NOSCRIPT_RE.findall(text)
+    if blocks:
+        joined = " ".join(blocks)
+        if re.search(r"(?i)<meta[^>]+http-equiv\s*=\s*['\"]?refresh", joined):
+            noscript_signals.append("meta refresh inside <noscript>")
+        noscript_text = _visible_text(joined)
+        body_m = re.search(r"(?is)<body\b[^>]*>(.*)</body>", text)
+        scripted_text = _visible_text(_STRIP_BLOCKS_RE.sub(" ", body_m.group(1) if body_m else text))
+        if len(noscript_text) >= 200 and len(scripted_text) < 100:
+            noscript_signals.append(
+                f"<noscript> holds {len(noscript_text)} chars of text; the rest of the page {len(scripted_text)}")
+    return {
+        "obfuscated_inline_script": bool(signals),
+        "obfuscation_signals": signals,
+        "noscript_decoy_suspected": bool(noscript_signals),
+        "noscript_signals": noscript_signals,
+    }

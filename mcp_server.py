@@ -178,20 +178,27 @@ def build_server(service: Any, allow_active: bool = False):
 
     if allow_active:
         @server.tool(annotations=active)
-        async def active_fetch(url: str, max_bytes: int = 524288, include_body: bool = False) -> dict[str, Any]:
+        async def active_fetch(url: str, max_bytes: int = 524288, include_body: bool = False,
+                               save_evidence: bool = True) -> dict[str, Any]:
             """CONTACTS THE TARGET. One HTTP GET to the URL through a verified Tor circuit (no
             fallback, no cookies, no forms). Ask the user first. Returns status, redirects,
-            headers, page title, SHA-256 of the body, and asset URLs referenced by the page.
+            headers, page title, SHA-256 of the body, asset URLs, analytics/ad IDs and contact
+            handles, and flags (obfuscated_inline_script, noscript_decoy_suspected,
+            tor_challenge_suspected). The body and metadata are saved to the local evidence store
+            (read-only, never executed; paths in `evidence`) unless save_evidence=false.
             include_body returns the body only if it is small (64 KB). The operator can still see
             that the URL was visited."""
-            return await call(service.active_fetch, url, max_bytes=max_bytes, include_body=include_body)
+            return await call(service.active_fetch, url, max_bytes=max_bytes, include_body=include_body,
+                              save_evidence=save_evidence)
 
         @server.tool(annotations=active)
-        async def asset_hash(url: str) -> dict[str, Any]:
+        async def asset_hash(url: str, save_evidence: bool = False) -> dict[str, Any]:
             """CONTACTS THE TARGET. Downloads one asset (JS, CSS, image, kit archive) through a
             verified Tor circuit, up to 20 MB, and returns its SHA-256 and size (with a truncation
-            flag). Use the hash to pivot in urlscan or Shodan. Ask the user first."""
-            return await call(service.asset_hash, url)
+            flag). Use the hash to pivot in urlscan_search (hash:<sha256>) or Shodan. Ask the user
+            first. save_evidence=true also stores the file in the local evidence store (read-only,
+            never executed); off by default because assets can be malware."""
+            return await call(service.asset_hash, url, save_evidence=save_evidence)
 
     @server.resource("stealthops://methodology", name="methodology", title="Investigation methodology",
                      mime_type="text/markdown",
