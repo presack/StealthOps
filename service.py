@@ -37,6 +37,7 @@ import budget
 import cache
 import entities as ent
 import evidence
+import noise
 from extract import find_contacts, find_trackers, page_flags
 from core_ops import COLLECTOR_TRAFFIC_CLASSES, QueryConfig, StealthQueryEngine, normalize_route_mode
 from enrichment.manager import (
@@ -451,9 +452,18 @@ class StealthService:
                 if entry.get("ok"):
                     found.extend(ent.extract(name, data, exclude=[clean, _host(clean)]))
             entities = ent.dedupe(found)
+            noise_block = noise.assess(_host(clean) if target_type in ("domain", "url") else clean,
+                                       target_type, results)
+            entities = noise.tag_entities(entities, _host(clean), noise_block)
+            if noise_block.get("wildcard_dns_suspected"):
+                warnings.append("wildcard DNS suspected: subdomain->IP links and random-label names are tagged "
+                                "noise=wildcard_dns_suspected and listed last; evidence in noise.wildcard_evidence")
+            if noise_block.get("shared_infrastructure"):
+                warnings.append(f"shared infrastructure ({noise_block['shared_infrastructure_reason']}): co-hosted "
+                                "domains are not evidence of a relationship; tagged noise=shared_infrastructure")
 
             common = dict(target_type=target_type, entities=entities, warnings=warnings, quota=quota,
-                          skipped=skipped, cap=limit, offset=offset, defang=defang)
+                          skipped=skipped, cap=limit, offset=offset, defang=defang, noise=noise_block)
             if offset:
                 # Later pages: entities only.  Provider data came with offset=0
                 # (and the providers were served from cache, so this cost nothing).

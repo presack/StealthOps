@@ -94,9 +94,21 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 *same* ID are linked (strong); *different* IDs prove nothing, which is the normal case
 even for one owner. Don't report "different WfP hashes" as evidence of separate actors.
 
-Watch for wildcard / random-answer domains: subdomains that all resolve to rotating
-IPs pollute passive-DNS pivots. Check whether a random label also resolves before
-trusting subdomain IPs.
+**Noise flags.** `lookup` (and `dns_history`) returns a `noise` block and tags affected
+entities with `noise` (they are listed last):
+- `wildcard_dns_suspected` (domains): a `*.` record in passive DNS, or two independent
+  signals among: a subdomain list cut at a provider cap, random/probe-looking labels
+  (`notexists123`, `x7f3kq9z2m1a`), most subdomains resolving to one IP set. Evidence is
+  in `noise.wildcard_evidence`. Tagged subdomain→IP links don't show real hosts; don't
+  pivot on them. A single signal (e.g. only a provider cap on a big domain) is listed as
+  evidence but doesn't set the flag.
+- `shared_infrastructure` (IPs): CDN/front-door address space (Cloudflare, Akamai,
+  Fastly, CloudFront, Imperva, ...) or 200+ co-hosted domains. Co-hosted domains are then
+  tagged and are not evidence of a relationship. Cloud/VPS providers (AWS EC2, Google
+  Cloud, Azure, Hetzner, OVH, DigitalOcean) are deliberately **not** treated as shared:
+  their IPs are usually one customer's.
+- `cdn_ip` on individual IP entities in CDN ranges: the domain is behind a CDN; the IP
+  says nothing about the origin.
 
 ## 3. Attribution language
 
