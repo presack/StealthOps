@@ -144,6 +144,7 @@ class StealthQueryEngine:
         self.config = config or QueryConfig()
         self.config.route_mode = normalize_route_mode(self.config.route_mode, DEFAULT_ROUTE_MODE) or DEFAULT_ROUTE_MODE
         self._network_whois_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._last_rdap_mismatch: str | None = None
         self._doh_sessions: dict[bool, requests.Session] = {}
         self._doh_lock = threading.Lock()
 
@@ -394,6 +395,15 @@ class StealthQueryEngine:
 
     @staticmethod
     def _guess_domain_from_host(host: str) -> str:
+        """Domain to use for registration lookups (Public Suffix List, incl. the
+        registry-run private zones such as com.de / us.com)."""
+        try:
+            import psl
+            found = psl.registration_domain(host)
+            if found:
+                return found
+        except Exception:
+            pass
         labels = [label for label in host.strip(".").split(".") if label]
         if len(labels) < 2:
             return host
@@ -896,10 +906,57 @@ class StealthQueryEngine:
         # retains org name, state, and country.  When RDAP already succeeded, skip
         # retries on port-43 so a blocked firewall rule fails fast.
         whois_domain = self._guess_domain_from_host(domain) if domain and not self._is_ip(domain) else domain
+        self._last_rdap_mismatch = None
         try:
             rdap_first = self._domain_rdap_lookup(whois_domain)
         except RuntimeError as exc:  # Tor required + unavailable
             return {"domain": whois_domain, "whois_error": self._short_error(exc)}
+        result = self._whois_lookup_port43(whois_domain, rdap_first, on_retry)
+        return self._annotate_registration_scope(domain, whois_domain, result)
+
+    def _annotate_registration_scope(self, queried: str, whois_domain: str, result: dict[str, Any]) -> dict[str, Any]:
+        """Warn when the record can't describe the queried name's owner."""
+        if not isinstance(result, dict) or not queried or self._is_ip(queried):
+            return result
+        notes: list[str] = []
+        try:
+            import psl
+            info = psl.analyze(queried)
+            if info.platform_suffix:
+                notes.append(
+                    f"{info.private_registrable} is under {info.platform_suffix}, a shared platform suffix "
+                    f"(Public Suffix List, private section): it has no registration of its own; the record "
+                    f"below is the platform's domain {whois_domain}, not the subdomain owner"
+                )
+        except Exception:
+            pass
+        if self._last_rdap_mismatch:
+            notes.append(
+                f"registry answered for {self._last_rdap_mismatch} instead of {whois_domain}; that answer "
+                f"was discarded (it describes the parent zone, not the queried domain)"
+            )
+        if notes:
+            result["registration_scope_warning"] = "; ".join(notes)
+        return result
+
+    def _whois_lookup_port43(
+        self,
+        whois_domain: str,
+        rdap_first: dict[str, Any] | None,
+        on_retry: Callable[[int, int, str], None] | None,
+    ) -> dict[str, Any]:
+        try:
+            import psl
+            in_registry_zone = bool(psl.analyze(whois_domain).registry_zone)
+        except Exception:
+            in_registry_zone = False
+        if in_registry_zone:
+            # python-whois would ask the TLD's server (whois.denic.de for com.de),
+            # which answers for the parent zone.  The zone registry's RDAP is authoritative.
+            if rdap_first:
+                return rdap_first
+            return {"domain": whois_domain,
+                    "whois_error": "zone registry RDAP returned no data (port-43 skipped: TLD WHOIS answers for the parent zone)"}
 
         if not self._port43_allowed():
             if rdap_first:
@@ -941,6 +998,21 @@ class StealthQueryEngine:
             if rdap_fallback:
                 return rdap_fallback
             return {"domain": whois_domain, "whois_error": self._short_error(last_exc or "whois lookup failed")}
+
+        answered = data.get("domain_name") if hasattr(data, "get") else None
+        answered_names = {str(v).strip().rstrip(".").lower() for v in (answered if isinstance(answered, (list, tuple, set)) else [answered]) if v}
+        def _idna(value: str) -> str:
+            try:
+                return value.encode("idna").decode("ascii").lower()
+            except UnicodeError:
+                return value.lower()
+        answered_names = {_idna(v) for v in answered_names}
+        if answered_names and _idna(whois_domain) not in answered_names:
+            self._last_rdap_mismatch = self._last_rdap_mismatch or sorted(answered_names)[0]
+            if rdap_first:
+                return rdap_first
+            return {"domain": whois_domain,
+                    "whois_error": f"WHOIS server answered for {sorted(answered_names)[0]}, not {whois_domain}"}
 
         normalized = {}
         raw_chunks: list[str] = []
@@ -1027,6 +1099,13 @@ class StealthQueryEngine:
         Querying the registry directly (instead of the rdap.org redirector, which is
         Cloudflare-fronted and often 403s Tor exits) keeps strict mode on Tor.
         """
+        try:
+            import psl
+            zone = psl.analyze(domain).registry_zone
+            if zone:
+                return psl.REGISTRY_ZONES[zone]  # e.g. CentralNic for *.com.de
+        except Exception:
+            pass
         cls = type(self)
         with cls._rdap_bootstrap_lock:
             table = cls._rdap_bootstrap
@@ -1058,11 +1137,19 @@ class StealthQueryEngine:
         used_url = ""
         route_warning: str | None = None
 
+        mismatch: str | None = None
         for url in urls:
             try:
                 response, route_warning = self._registry_get(url, RDAP_DOMAIN_TIMEOUT_SECONDS)
                 response.raise_for_status()
-                payload = response.json()
+                candidate = response.json()
+                answered = str(candidate.get("ldhName") or "").strip().rstrip(".").lower()
+                if answered and answered != domain.lower():
+                    # The registry answered for a different (parent) domain,
+                    # e.g. DENIC returning com.de for <name>.com.de.
+                    mismatch = answered
+                    continue
+                payload = candidate
                 used_url = url
                 break
             except RuntimeError as exc:
@@ -1073,6 +1160,8 @@ class StealthQueryEngine:
                 continue
 
         if not payload:
+            if mismatch:
+                self._last_rdap_mismatch = mismatch
             return None
 
         name_servers: list[str] = []

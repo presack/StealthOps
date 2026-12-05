@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,6 +39,17 @@ from utils import expand_secret, redact, redact_obj, secret_values_from_env
 #                        authoritative nameservers are queried (by the provider)
 #   active-target        sends traffic to the target itself (no provider does)
 TRAFFIC_CLASSES = ("passive-third-party", "resolver", "active-target")
+
+# Max simultaneous lookups per provider across all threads in this process.
+# Censys answers HTTP 429 "too many active requests" to parallel calls; the
+# others have per-second/minute limits that bursts trip.  Unlisted = unlimited.
+PROVIDER_CONCURRENCY: dict[str, int] = {
+    "censys": 1, "shodan": 1, "securitytrails": 1, "validin": 1, "virustotal": 2, "dnsdb": 2,
+}
+_PROVIDER_SEMAPHORES = {name: threading.BoundedSemaphore(n) for name, n in PROVIDER_CONCURRENCY.items()}
+# Retry the same key on a transient 429 before moving on to the next key.
+RATE_LIMIT_RETRY_DELAYS = (1.5, 4.0)
+_TRANSIENT_429_MARKERS = ("http 429", "too many", "rate limit", "concurrent")
 TRAFFIC_CLASS_SHORT = {"passive-third-party": "passive", "resolver": "resolver", "active-target": "active"}
 
 _PROVIDER_ADAPTERS = {
@@ -533,9 +545,23 @@ class EnrichmentManager:
 
     def _run_provider(self, provider: str, target: str, key: str) -> dict[str, Any]:
         adapter = _PROVIDER_ADAPTERS.get(provider)
-        if adapter:
-            return adapter.run(target, key)
-        return {"error": "adapter_not_implemented"}
+        if not adapter:
+            return {"error": "adapter_not_implemented"}
+        semaphore = _PROVIDER_SEMAPHORES.get(provider)
+        for attempt in range(len(RATE_LIMIT_RETRY_DELAYS) + 1):
+            if semaphore:
+                with semaphore:
+                    payload = adapter.run(target, key)
+            else:
+                payload = adapter.run(target, key)
+            error = str(payload.get("error") or "").lower() if isinstance(payload, dict) else ""
+            if not (error and any(m in error for m in _TRANSIENT_429_MARKERS) and "429" in error):
+                return payload
+            if attempt < len(RATE_LIMIT_RETRY_DELAYS):
+                time.sleep(RATE_LIMIT_RETRY_DELAYS[attempt])
+        if isinstance(payload, dict):
+            payload["rate_limited"] = True
+        return payload
 
     @staticmethod
     def _should_retry_with_next_key(error_text: str) -> bool:

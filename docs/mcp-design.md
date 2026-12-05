@@ -1,6 +1,6 @@
 # StealthOps MCP server: design note
 
-Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) and the README section are implemented (2026-12-05). Phase 5 (C2 provider tools) is next, in the order below.
+Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). Next: v1.1.24 `urlscan_search` + tracker/contact extraction; then evidence files, wildcard/CDN noise detection, the remaining C2 tools, the case store.
 
 Implementation notes that differ from the draft:
 - MCP SDK 2.x renamed FastMCP to `MCPServer` (`mcp.server.mcpserver`); the server targets that API.
@@ -151,6 +151,18 @@ Resources: `stealthops://methodology`. Prompt: `investigate_target` (passive enr
 3. **Passive tools never contact the target:** run with requests mocked and confirm the target's hostname or IP never appears in a requested host.
 4. **Server startup:** the server starts over stdio and lists its tools, with the active tools present only when `--allow-active` is set; `stealthops mcp` prints an install hint when the SDK is missing.
 5. **Behaviour unchanged:** before/after runs of `stealthops example.com`, `--enrich vt --json`, and `bulk` match, apart from timestamps.
+
+## Field-test fixes (v1.1.23)
+
+From the first live investigation:
+
+- **Output size:** lists inside provider `data` are capped at 10 (`RESULT_LIST_CAP`); `entities` is complete and paged; pages with `offset > 0` return entities only (providers come from cache). `summary=true`, automatic above 40 KB. SOA/HINFO rows dropped from passive-DNS lists (`collapsed_rrtypes`).
+- **Honesty about gaps:** providers that don't run are listed once in `skipped` (`missing_api_key`, `unsupported_target_type:…`, `not_passive`); `*_error` sub-call failures go to `partial_errors` and `warnings`; `list_providers` has `in_default_lookup` with the reason.
+- **Entities:** merged per (type, value, source) with a `relations` list; `relation` keeps the first for compatibility.
+- **Providers:** GreyNoise community 404 = "not observed" (valid negative); ViewDNS `spamdblookup` takes `ip=` and is IP-only; Spur `organization` renamed `whois_organization` (block WHOIS name, often a customer reassignment).
+- **Rate safety (manager, so CLI/bulk benefit too):** per-provider concurrency caps (`PROVIDER_CONCURRENCY`, Censys/Shodan/SecurityTrails/Validin 1, VT/DNSDB 2) and two retries on HTTP 429; the service also waits up to 20 s for a per-minute budget window instead of failing a burst.
+- **Registrable domains:** bundled Public Suffix List (`psl.py`, `resources/public_suffix_list.dat`, private section included, refreshed at release time, never fetched at runtime). CentralNic zones (`com.de`, `us.com`, ...) go to `rdap.centralnic.com/<zone>/`; port 43 is skipped for them (the TLD server answers for the parent zone). A registry answer for a different name is discarded with `registration_scope_warning`; platform subdomains (`*.github.io`) get the same warning.
+- **`rdap_domain` schema:** ISO dates (placeholders dropped, disagreeing values kept in `*_values`), status tokens, sorted lower-case nameservers, `emails` always a list, `privacy_proxy` (Withheld for Privacy ID, per domain), socket noise moved from `raw_whois` to `warnings`.
 
 ## Open items
 - **Validin licence:** MCP use by you personally fits the single-user licence. Validin stays `personal_only`, so it is unavailable when SERVER_MODE or TRAINING_MODE is set.

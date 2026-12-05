@@ -23,6 +23,18 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 - **Quotas are finite.** Each result carries a `quota` block; `budget_exhausted` means
   stop using that provider until `resets_at`. Validin allows 10 lookups a day: name it
   only when it adds something DNSDB doesn't.
+- **Registry lookups can be routed through Tor.** `rdap_domain` only asks registries,
+  never the target, but registries see the query. Start the server with
+  `stealthops mcp --mode strict` to send RDAP/WHOIS through Tor (no direct fallback).
+- **Reading results.** Lists inside provider `data` are cut to 10 items; `entities` is the
+  complete, merged set (one entry per type/value/source, all `relations` listed), paged
+  with `offset`/`next_offset`. Pages after the first carry entities only. Providers that
+  didn't run are listed once in `skipped` with a reason (`missing_api_key`,
+  `unsupported_target_type:…`). A provider can succeed partly: check `warnings` for
+  `*_error` sub-call failures before treating a missing field as "no data".
+- **Thin history is usually the source, not the tool.** ViewDNS IP history often has
+  one or two rows for young or low-traffic domains. Use `dns_history` (DNSDB, then
+  Validin if it's worth a lookup) before concluding a domain never moved.
 - **Everything you read here goes to the AI provider.** Don't paste victim data into
   tool arguments unless the user has cleared that.
 
@@ -33,7 +45,16 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
    `link`) rather than re-parsing provider data.
 2. Domain: `rdap_domain` for registrar, dates, status and nameservers. Recent creation
    (days to weeks), privacy proxy and a budget registrar together are a pattern, not
-   proof.
+   proof. Read `registration_scope_warning` before trusting the record:
+   - The registrable domain comes from the Public Suffix List **including its private
+     section**. Names under registry-run zones (`com.de`, `us.com`, `uk.com`, `de.com`,
+     `za.com`, `gb.net`, ...) are looked up at their own registry (CentralNic). A
+     record for the bare zone (`com.de` itself) says nothing about the customer.
+   - Subdomains of platform suffixes (`github.io`, `herokuapp.com`, `pages.dev`, ...)
+     have no registration of their own; the record shown is the platform's. Attribute
+     through the platform (abuse report, hosting data), not WHOIS.
+   - When a registry answers for a different name than asked, that answer is dropped and
+     a warning says so.
 3. `dns_history(name)`: what the name resolved to over time, plus subdomains and their
    IPs. Note first/last seen windows: infrastructure is usually reused within a
    bounded period.
@@ -50,7 +71,13 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 | Page title / HTML hash | same `http.title` or body hash on other hosts | medium; generic titles are noise |
 | Asset filenames with `?v=` | kit build versions in asset URLs (`active_fetch` `asset_urls`) | medium |
 | Registrar + creation-date clustering | same registrar, nameservers and created within hours | medium |
+| Privacy-proxy contact ID | `privacy_proxy.id` from `rdap_domain` (e.g. Withheld for Privacy `<hash>.protect@withheldforprivacy.com`) | see below |
 | Reverse IP | other domains on the same IP | **noise on CDN/shared IPs** (thousands of domains on Cloudflare): ignore unless the IP is dedicated |
+
+**Privacy-proxy IDs are per domain.** Withheld for Privacy (Namecheap) issues a new
+`<hash>.protect@` address for every domain, not one per customer. Two domains with the
+*same* ID are linked (strong); *different* IDs prove nothing, which is the normal case
+even for one owner. Don't report "different WfP hashes" as evidence of separate actors.
 
 Watch for wildcard / random-answer domains: subdomains that all resolve to rotating
 IPs pollute passive-DNS pivots. Check whether a random label also resolves before

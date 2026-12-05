@@ -188,22 +188,38 @@ def extract(source: str, payload: Any, exclude: Iterable[str] = ()) -> list[dict
 
 
 def dedupe(items: Iterable[dict[str, Any]], exclude: Iterable[str] = ()) -> list[dict[str, Any]]:
+    """Merge observations per (type, value, source).
+
+    The merged entity keeps the first `relation` and lists all of them in
+    `relations`; the seen window is widened to cover every observation.
+    """
     skip = {str(x).strip().rstrip(".").lower() for x in exclude if x}
     seen: dict[tuple, dict[str, Any]] = {}
     for ent in items:
         value = str(ent.get("value", "")).lower()
         if value in skip:
             continue
-        key = (ent.get("type"), value, ent.get("source"), ent.get("relation"))
+        key = (ent.get("type"), value, ent.get("source"))
         prev = seen.get(key)
         if prev is None:
-            seen[key] = ent
+            merged = dict(ent)
+            merged["relations"] = [ent.get("relation")] if ent.get("relation") else []
+            seen[key] = merged
             continue
-        # Same observation from several rows: widen the seen window.
+        rel = ent.get("relation")
+        if rel and rel not in prev["relations"]:
+            prev["relations"].append(rel)
         for field, pick in (("first_seen", min), ("last_seen", max)):
             values = [v for v in (prev.get(field), ent.get(field)) if v]
             if values:
                 prev[field] = pick(str(v) for v in values)
+        if ent.get("count") and isinstance(ent.get("count"), int):
+            prev["count"] = max(int(prev.get("count") or 0), ent["count"])
+        if not prev.get("link") and ent.get("link"):
+            prev["link"] = ent["link"]
+        for extra in ("privacy_proxy_id", "privacy_service"):
+            if ent.get(extra) and not prev.get(extra):
+                prev[extra] = ent[extra]
     return list(seen.values())
 
 

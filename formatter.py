@@ -230,6 +230,9 @@ def format_cli_report(result: dict, full: bool = False) -> str:
         lines.append("Awaiting data...")
     if whois_sparse:
         lines.append(f"[!] WHOIS: {whois_sparse}")
+    scope_warning = str(whois_data.get("registration_scope_warning", "")).strip()
+    if scope_warning:
+        lines.append(f"[!] Registration scope: {scope_warning}")
 
     lines.append("")
     lines.append("=== DNS SUMMARY ===  [source: dns query A/AAAA]")
@@ -779,7 +782,7 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
         sev = "high" if risk_level == "high" else ("medium" if risk_level == "medium" else "low")
         lines.append(f"- risk_level: {color_severity(risk_level, sev, use_color)}")
         for key in (
-            "target_type", "ip", "organization", "as_number", "as_organization",
+            "target_type", "ip", "whois_organization", "as_number", "as_organization",
             "location_city", "location_state", "location_country", "infrastructure",
             "tunnel_operator", "tunnel_type", "client_count",
         ):

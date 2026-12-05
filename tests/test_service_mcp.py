@@ -197,7 +197,8 @@ class TestPassiveTools:
 
     def test_resolver_class_provider_refused(self, netjail, svc_up, keyed) -> None:  # noqa: ANN001
         out = svc_up.lookup(TARGET_DOMAIN, ["mxtoolbox"])
-        assert out["results"]["mxtoolbox"]["error"].startswith("not_passive")
+        assert "mxtoolbox" not in (out.get("results") or {})
+        assert any(s["provider"] == "mxtoolbox" and s["reason"].startswith("not_passive") for s in out["skipped"])
         assert netjail.calls == []
 
     def test_opt_in_provider_only_when_named(self, netjail, svc_up, keyed, monkeypatch) -> None:  # noqa: ANN001

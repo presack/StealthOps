@@ -268,7 +268,9 @@ def build_app(
 
         whois_record = str(whois_data.get("domain_whois_record", "")).strip()
         whois_error = compact_notice(whois_data.get("whois_error", ""))
-        whois_warning = compact_notice(whois_data.get("whois_warning", ""))
+        whois_warning = compact_notice(
+            whois_data.get("registration_scope_warning") or whois_data.get("whois_warning", "")
+        )
         network_whois_record = str(network_whois_data.get("network_whois_record", "")).strip()
         network_notice = compact_notice(
             network_whois_data.get("network_whois_warning")

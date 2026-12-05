@@ -64,7 +64,9 @@ def run(target: str, key: str) -> dict[str, Any]:
         "source": "spur",
         "target_type": target_type,
         "ip": payload.get("ip") if isinstance(payload, dict) else normalized,
-        "organization": payload.get("organization") if isinstance(payload, dict) else None,
+        # Spur's "organization" is the WHOIS/RDAP name on the IP block, often a
+        # reassignment to a customer or individual, not necessarily the operator.
+        "whois_organization": payload.get("organization") if isinstance(payload, dict) else None,
         "as": asn if isinstance(asn, dict) else None,
         "as_number": asn.get("number") if isinstance(asn, dict) else None,
         "as_organization": asn.get("organization") if isinstance(asn, dict) else None,

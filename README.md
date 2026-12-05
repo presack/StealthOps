@@ -274,7 +274,7 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 |---|---|---|
 | `lookup` | Passive enrichment from every configured provider (Validin only when named) | providers only |
 | `dns_history` | DNSDB / Validin passive DNS with first/last seen, including subdomains | providers only |
-| `rdap_domain` | Registry + registrar RDAP and WHOIS | registries only |
+| `rdap_domain` | Registry + registrar RDAP and WHOIS in one normalized schema (ISO dates, emails, privacy-proxy ID); registrable domain from the bundled Public Suffix List, so `name.com.de` / `name.us.com` go to their own registry | registries only (via Tor with `--mode strict`) |
 | `list_providers` | Providers, traffic class, key configured yes/no, quota used/remaining | nothing |
 | `ns_lookup` | Current NS/MX/TXT via DNS-over-HTTPS **through Tor**; flags Cloudflare NS pairs and verification tokens | Tor → Cloudflare DNS |
 | `tor_status` | Verifies the Tor circuit, exit IP | Tor |
@@ -283,7 +283,9 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 
 Also: the `stealthops://methodology` resource (passive-first playbook, pivot techniques, attribution language) and an `investigate_target` prompt.
 
-Every tool returns the same JSON shape (`schema_version: 1`), with an `entities` list in which each observation carries its `source`, `relation`, `first_seen`/`last_seen` and `link`. Long lists are paged (`truncated`, `next_offset`); `defang: true` defangs indicators.
+Every tool returns the same JSON shape (`schema_version: 1`), with an `entities` list in which each observation carries its `source`, `relations`, `first_seen`/`last_seen` and `link`. Lists inside provider data are cut to 10 items; `entities` is complete and paged (`next_offset`; later pages return entities only). `summary: true` returns provider data as counts (automatic for very large results). Providers that didn't run are listed in `skipped` with the reason (e.g. `missing_api_key`), and partial provider failures appear in `warnings`. `defang: true` defangs indicators.
+
+Registry lookups ask registries, never the target. To route them through Tor too, start the server with `stealthops mcp --mode strict`.
 
 **Privacy model**
 

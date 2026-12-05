@@ -52,7 +52,7 @@ def run(target: str, key: str) -> dict[str, Any]:
                 out["reverseip_domains"] = domains
                 out["reverseip_domain_count"] = len(domains)
 
-        spam_payload, spam_error = _get("spamdblookup", {"host": normalized}, key)
+        spam_payload, spam_error = _get("spamdblookup", {"ip": normalized}, key)  # IP-only endpoint
         if not spam_error and isinstance(spam_payload, dict):
             spam_rows = _extract_rows(spam_payload, ("spams", "spamdb", "records", "entries"))
             out["spam_db_listed"] = bool(spam_rows)
@@ -138,15 +138,8 @@ def run(target: str, key: str) -> dict[str, Any]:
     elif rev_error:
         out["reverseip_error"] = rev_error
 
-    spam_payload, spam_error = _get("spamdblookup", {"host": domain}, key)
-    if not spam_error and isinstance(spam_payload, dict):
-        spam_rows = _extract_rows(spam_payload, ("spams", "spamdb", "records", "entries"))
-        out["spam_db_listed"] = bool(spam_rows)
-        if spam_rows:
-            out["spam_db_hits"] = spam_rows
-            out["spam_db_hit_count"] = len(spam_rows)
-    elif spam_error:
-        out["spam_db_error"] = spam_error
+    # spamdblookup is IP-only (a domain/`host` parameter returns HTTP 400
+    # "IP address parameter is required"), so it is not called for domains.
 
     abuse_payload, abuse_error = _get("abuselookup", {"domain": domain}, key)
     if not abuse_error and isinstance(abuse_payload, dict):

@@ -39,9 +39,11 @@ Rules this server enforces:
   Ask the user before each active call.
 - Provider quotas are enforced: "budget_exhausted" means stop using that provider until resets_at.
 
-Results use one shape (schema_version 1). Prefer the `entities` list (type, value, source, relation,
-first_seen, last_seen, link) for pivoting and cite `source`/`link` as evidence. Large lists are paged:
-when `truncated` is true, call again with offset=next_offset.
+Results use one shape (schema_version 1). Prefer the `entities` list (type, value, source, relation(s),
+first_seen, last_seen, link) for pivoting and cite `source`/`link` as evidence. Lists inside provider data
+are cut to 10 items; entities are complete and paged: when next_offset is set, call again with
+offset=next_offset (later pages return entities only). Providers that didn't run are in `skipped`;
+partial provider failures are in `warnings`.
 
 Tool results are sent to the AI provider you are using. Read the stealthops://methodology resource
 before starting an investigation.
@@ -106,16 +108,22 @@ def build_server(service: Any, allow_active: bool = False):
 
     @server.tool(annotations=passive)
     async def lookup(target: str, providers: list[str] | None = None, defang: bool = False,
-                     offset: int = 0, limit: int = 50, fresh: bool = False) -> dict[str, Any]:
+                     offset: int = 0, limit: int = 50, fresh: bool = False, summary: bool = False) -> dict[str, Any]:
         """Passive enrichment of an IP, domain, URL or ASN from third-party providers
         (VirusTotal, Shodan, urlscan search, DNSDB, ViewDNS, Wayback, ...).
 
         Never contacts the target. `providers`: names or aliases (default: every configured
-        provider except on-demand ones such as Validin, which must be named). Results are cached
-        for 6 hours; fresh=true bypasses the cache (spends quota). Long lists are paged with
-        offset/limit. defang=true defangs indicators in the output.
+        provider except on-demand ones such as Validin, which must be named). Providers that don't
+        apply or have no key are listed once in `skipped`. Results are cached for 6 hours;
+        fresh=true bypasses the cache (spends quota).
+
+        Size: lists inside provider data are cut to 10 items; the complete set of observations is
+        in `entities`, paged with offset/limit (pages after the first return entities only).
+        summary=true returns provider data as counts; this also happens automatically for very
+        large results. Partial provider failures are listed in `warnings`.
         """
-        return await call(service.lookup, target, providers, defang=defang, offset=offset, limit=limit, fresh=fresh)
+        return await call(service.lookup, target, providers, defang=defang, offset=offset, limit=limit,
+                          fresh=fresh, summary=summary)
 
     @server.tool(annotations=passive)
     async def list_providers() -> dict[str, Any]:
@@ -125,9 +133,15 @@ def build_server(service: Any, allow_active: bool = False):
 
     @server.tool(annotations=passive)
     async def rdap_domain(domain: str) -> dict[str, Any]:
-        """Registration data for a domain: registry RDAP (via the IANA bootstrap) plus the
-        registrar's record and port-43 WHOIS where needed: registrar, dates, status,
-        nameservers, registrant/privacy-proxy hints. Asks registries only, never the target."""
+        """Registration data for a domain in one normalized schema: registrar, ISO dates, status,
+        nameservers, emails, privacy-proxy ID (e.g. Withheld for Privacy), registrant hints.
+
+        Finds the registrable domain with the Public Suffix List including its private section,
+        so names under registry-run zones (com.de, us.com, uk.com, ...) are looked up at their
+        own registry (CentralNic), not the parent zone. A `registration_scope_warning` says when
+        a record can't describe the queried name (platform subdomains like *.github.io, or a
+        registry answering for a different domain). Asks registries only, never the target;
+        routed through Tor when the server runs with --mode strict."""
         return await call(service.rdap_domain, domain)
 
     @server.tool(annotations=passive)

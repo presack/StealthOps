@@ -89,6 +89,26 @@ def run(target: str, key: str) -> dict[str, Any]:
         headers={"accept": "application/json", "key": key},
         timeout=ENRICHMENT_TIMEOUT_SECONDS,
     )
+    if response.status_code == 404:
+        # Community API: 404 = "IP not observed scanning the internet or contained
+        # in RIOT data set" — a valid negative result, not a failure.
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        return {
+            "source": "greynoise",
+            "target_type": target_type,
+            "ip": data.get("ip") or normalized,
+            "noise": False,
+            "riot": False,
+            "observed": False,
+            "classification": None,
+            "message": data.get("message") or "IP not observed by GreyNoise",
+            "risk_level": "low",
+        }
     if response.status_code >= 400:
         return {"source": "greynoise", "target_type": target_type, "error": short_http_error(response)}
     data = response.json()

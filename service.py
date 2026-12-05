@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import json
 import logging
 import re
 import threading
@@ -51,8 +52,11 @@ log = logging.getLogger("stealthops.service")
 
 SCHEMA_VERSION = 1
 TOR_MAX_AGE = 60.0                 # seconds a circuit check may be reused before an active op
-DEFAULT_LIST_CAP = 50
+DEFAULT_LIST_CAP = 50              # entities per page
 MAX_LIST_CAP = 500
+RESULT_LIST_CAP = 10               # items per list inside provider `data` (full set is in paged entities)
+MAX_RESULT_BYTES = 40_000          # beyond this, provider data is summarized automatically
+LOW_VALUE_RRTYPES = {"SOA", "HINFO"}  # SOA serial churn, RFC 8482 HINFO answers
 DEFAULT_FETCH_BYTES = 512 * 1024
 MAX_FETCH_BYTES = 5 * 1024 * 1024
 ASSET_MAX_BYTES = 20 * 1024 * 1024
@@ -87,17 +91,68 @@ def _iso(ts: float | int | None) -> str | None:
     return datetime.fromtimestamp(float(ts), timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _cap_lists(obj: Any, cap: int, offset: int, path: str, truncated: dict[str, int]) -> Any:
-    """Return obj with every list longer than *cap* paged to [offset, offset+cap)."""
+def _cap_lists(obj: Any, cap: int, path: str, truncated: dict[str, int]) -> Any:
+    """Return obj with every list longer than *cap* cut to its first *cap* items."""
     if isinstance(obj, dict):
-        return {k: _cap_lists(v, cap, offset, f"{path}.{k}" if path else str(k), truncated) for k, v in obj.items()}
+        return {k: _cap_lists(v, cap, f"{path}.{k}" if path else str(k), truncated) for k, v in obj.items()}
     if isinstance(obj, list):
-        items = [_cap_lists(v, cap, 0, f"{path}[]", truncated) for v in obj]
+        items = [_cap_lists(v, cap, f"{path}[]", truncated) for v in obj]
         if len(items) > cap:
             truncated[path] = len(items)
-            return items[offset:offset + cap]
+            return items[:cap]
         return items
     return obj
+
+
+def _summarize_payload(payload: Any) -> Any:
+    """Compact form of a provider payload: scalars kept, lists replaced by counts."""
+    if not isinstance(payload, dict):
+        return payload
+    out: dict[str, Any] = {}
+    for key, value in payload.items():
+        if isinstance(value, list):
+            out[f"{key}_count"] = len(value)
+        elif isinstance(value, dict):
+            out[f"{key}_keys"] = len(value)
+        elif isinstance(value, str) and len(value) > 300:
+            out[key] = value[:300] + "..."
+        else:
+            out[key] = value
+    return out
+
+
+def _partial_errors(payload: Any) -> dict[str, str]:
+    """Sub-call failures a provider reported inside an otherwise successful payload."""
+    if not isinstance(payload, dict):
+        return {}
+    found = {}
+    for key, value in payload.items():
+        if key == "error" or not value:
+            continue
+        if key.endswith("_error") or key in ("fallback_error",):
+            found[key] = str(value)[:200]
+    return found
+
+
+def _collapse_low_value_rrsets(payload: Any) -> tuple[Any, dict[str, int]]:
+    """Drop SOA/HINFO rows from passive-DNS rrset lists; return counts dropped."""
+    if not isinstance(payload, dict):
+        return payload, {}
+    dropped: dict[str, int] = {}
+    out = dict(payload)
+    for key in ("rrsets", "subdomain_rrsets", "rdata_records", "history"):
+        rows = out.get(key)
+        if not isinstance(rows, list):
+            continue
+        kept = []
+        for row in rows:
+            rtype = str((row or {}).get("rrtype") or (row or {}).get("type") or "").upper() if isinstance(row, dict) else ""
+            if rtype in LOW_VALUE_RRTYPES:
+                dropped[rtype] = dropped.get(rtype, 0) + 1
+            else:
+                kept.append(row)
+        out[key] = kept
+    return out, dropped
 
 
 class StealthService:
@@ -159,16 +214,18 @@ class StealthService:
         offset: int = 0,
         defang: bool = False,
         error: str | None = None,
+        result_cap: int = RESULT_LIST_CAP,
         **extra: Any,
     ) -> dict[str, Any]:
         cap = max(1, min(int(cap or DEFAULT_LIST_CAP), MAX_LIST_CAP))
         offset = max(0, int(offset or 0))
         truncated: dict[str, int] = {}
-        results = _cap_lists(results or {}, cap, offset, "results", truncated)
+        results = _cap_lists(results or {}, result_cap, "results", truncated)
         all_entities = entities or []
+        page = all_entities[offset:offset + cap]
+        more_entities = offset + cap < len(all_entities)
         if len(all_entities) > cap:
             truncated["entities"] = len(all_entities)
-        page = all_entities[offset:offset + cap]
         out: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "tool": tool,
@@ -182,7 +239,7 @@ class StealthService:
             "warnings": warnings or [],
             "truncated": bool(truncated),
             "truncated_fields": truncated,
-            "next_offset": offset + cap if truncated else None,
+            "next_offset": offset + cap if more_entities else None,
             "quota": quota or {},
             "generated_at": _utcnow(),
         }
@@ -245,6 +302,14 @@ class StealthService:
                     "key_configured": bool(item.get("has_key")) if spec.env_vars else None,
                     "available": bool(item.get("has_key")) and provider_available_in_mode(name),
                     "on_demand_only": spec.opt_in,
+                    "in_default_lookup": (
+                        "yes" if (bool(item.get("has_key")) and provider_available_in_mode(name)
+                                  and not spec.opt_in and spec.traffic_class == "passive-third-party")
+                        else "no: disabled in hosted mode" if not provider_available_in_mode(name)
+                        else "no: on-demand only (name it in providers=[...])" if spec.opt_in
+                        else "no: resolver class (queries the target's nameservers)" if spec.traffic_class != "passive-third-party"
+                        else "no: API key not configured (set-key in the console)"
+                    ),
                     "budget": budget.snapshot(name),
                 }
             core = {name: cls for name, cls in COLLECTOR_TRAFFIC_CLASSES.items()}
@@ -253,46 +318,67 @@ class StealthService:
         return self._safe("list_providers", None, run)
 
     def _resolve_providers(self, requested: list[str] | str | None, target_type: str, warnings: list[str],
-                           allowed: tuple[str, ...] | None = None) -> list[str]:
-        if requested is None or requested == [] or str(requested).strip().lower() in ("", "all", "all-enabled"):
-            names = self.manager.resolve_requested("all-enabled")
+                           allowed: tuple[str, ...] | None = None) -> tuple[list[str], list[dict[str, str]]]:
+        """(providers to run, skipped [{provider, reason}]) for this target."""
+        default = requested is None or requested == [] or str(requested).strip().lower() in ("", "all", "all-enabled")
+        if default:
+            # Every provider that would be in "all" if it had a key: list the
+            # unconfigured ones as skipped so their absence is explained.
+            candidates = [n for n in sorted(PROVIDER_SPECS) if not PROVIDER_SPECS[n].opt_in]
         else:
             raw = requested if isinstance(requested, str) else ",".join(str(p) for p in requested)
             tokens = [t.strip().lower() for t in raw.replace(";", ",").split(",") if t.strip()]
             for token in tokens:
                 if PROVIDER_ALIASES.get(token, token) not in PROVIDER_SPECS and token not in ("all", "all-enabled"):
                     warnings.append(f"unknown provider '{token}' ignored")
-            names = []
+            candidates = []
             for name in parse_enrichment_selection(raw):
                 if name == "all-enabled":
-                    names.extend(self.manager.resolve_requested("all-enabled"))
+                    candidates.extend(n for n in sorted(PROVIDER_SPECS) if not PROVIDER_SPECS[n].opt_in)
                 else:
-                    names.append(name)
-        out: list[str] = []
-        for name in names:
-            if name in out:
-                continue
+                    candidates.append(name)
+        run: list[str] = []
+        skipped: list[dict[str, str]] = []
+        for name in dict.fromkeys(candidates):
             if allowed and name not in allowed:
-                warnings.append(f"{name}: not a history provider (use lookup)")
+                skipped.append({"provider": name, "reason": "not_a_history_provider"})
                 continue
-            out.append(name)
-        return out
+            reason = self._skip_reason(name, target_type)
+            if reason:
+                skipped.append({"provider": name, "reason": reason})
+            else:
+                run.append(name)
+        return run, skipped
+
+    def _skip_reason(self, provider: str, target_type: str) -> str | None:
+        """Why a provider won't run for this target (None = it will run)."""
+        spec = PROVIDER_SPECS[provider]
+        if not provider_available_in_mode(provider):
+            return "disabled_in_hosted_mode"
+        if target_type not in spec.target_types:
+            return f"unsupported_target_type:{target_type}"
+        if spec.traffic_class != "passive-third-party":
+            return "not_passive: queries target-controlled nameservers"
+        if spec.env_vars and not self.manager._provider_accessible(provider):
+            return "missing_api_key"
+        return None
+
+    def _wait_for_minute_budget(self, provider: str, max_wait: float = 20.0) -> None:
+        """Per-minute limits reset quickly: wait briefly instead of failing a burst."""
+        deadline = time.monotonic() + max_wait
+        while time.monotonic() < deadline:
+            verdict = budget.check(provider)
+            if verdict.allowed or verdict.window != "minute":
+                return
+            time.sleep(2.0)
 
     def _run_provider(self, target: str, target_type: str, provider: str, fresh: bool) -> tuple[dict[str, Any], dict | None]:
         """One provider, passive-only, with cache + budget.  Returns (result entry, quota)."""
         spec = PROVIDER_SPECS[provider]
         entry: dict[str, Any] = {"ok": False, "class": spec.traffic_class, "cached_at": None, "data": None, "error": None}
-        if not provider_available_in_mode(provider):
-            entry["error"] = "disabled_in_hosted_mode"
-            return entry, None
-        if target_type not in spec.target_types:
-            entry["error"] = f"unsupported_target_type:{target_type}"
-            return entry, None
-        if spec.traffic_class != "passive-third-party":
-            entry["error"] = "not_passive: provider queries target-controlled nameservers"
-            return entry, None
-        if spec.env_vars and not self.manager._provider_accessible(provider):
-            entry["error"] = "missing_api_key"
+        reason = self._skip_reason(provider, target_type)
+        if reason:
+            entry["error"] = reason
             return entry, None
 
         write_scope = f"{provider}:passive" if provider in _PASSIVE_VARIANT_SCOPES else provider
@@ -306,6 +392,7 @@ class StealthService:
                     return entry, budget.snapshot(provider)
 
         if self.enforce_budgets:
+            self._wait_for_minute_budget(provider)
             verdict = budget.check(provider)
             if not verdict.allowed:
                 entry["error"] = "budget_exhausted"
@@ -321,7 +408,7 @@ class StealthService:
         return entry, budget.snapshot(provider)
 
     def lookup(self, target: str, providers: list[str] | str | None = None, defang: bool = False,
-               offset: int = 0, limit: int = DEFAULT_LIST_CAP, fresh: bool = False,
+               offset: int = 0, limit: int = DEFAULT_LIST_CAP, fresh: bool = False, summary: bool = False,
                _tool: str = "lookup", _allowed: tuple[str, ...] | None = None) -> dict[str, Any]:
         def run() -> dict[str, Any]:
             self._refresh_keys()
@@ -330,9 +417,9 @@ class StealthService:
                 return self._envelope(_tool, target, error="empty_target")
             target_type, _ = classify_target(clean)
             warnings: list[str] = []
-            names = self._resolve_providers(providers, target_type, warnings, _allowed)
+            names, skipped = self._resolve_providers(providers, target_type, warnings, _allowed)
             if not names:
-                return self._envelope(_tool, clean, target_type=target_type, warnings=warnings,
+                return self._envelope(_tool, clean, target_type=target_type, warnings=warnings, skipped=skipped,
                                       error="no_providers: none selected, configured or applicable")
             results: dict[str, Any] = {}
             quota: dict[str, Any] = {}
@@ -349,11 +436,39 @@ class StealthService:
                         quota[name] = q
             found: list[dict[str, Any]] = []
             for name, entry in results.items():
+                data, dropped = _collapse_low_value_rrsets(entry.get("data"))
+                if dropped:
+                    entry["data"] = data
+                    entry["collapsed_rrtypes"] = dropped
+                partial = _partial_errors(data)
+                if partial:
+                    entry["partial_errors"] = partial
+                    warnings.extend(f"{name}: {k}: {v}" for k, v in partial.items())
+                if entry.get("error"):
+                    warnings.append(f"{name}: {entry['error']}")
                 if entry.get("ok"):
-                    found.extend(ent.extract(name, entry.get("data"), exclude=[clean, _host(clean)]))
-            return self._envelope(_tool, clean, target_type=target_type, results=results,
-                                  entities=ent.dedupe(found), warnings=warnings, quota=quota,
-                                  cap=limit, offset=offset, defang=defang)
+                    found.extend(ent.extract(name, data, exclude=[clean, _host(clean)]))
+            entities = ent.dedupe(found)
+
+            common = dict(target_type=target_type, entities=entities, warnings=warnings, quota=quota,
+                          skipped=skipped, cap=limit, offset=offset, defang=defang)
+            if offset:
+                # Later pages: entities only.  Provider data came with offset=0
+                # (and the providers were served from cache, so this cost nothing).
+                return self._envelope(_tool, clean, results={}, results_omitted="offset > 0: provider data is "
+                                      "returned only on the first page", **common)
+            if summary:
+                compact = {n: dict(e, data=_summarize_payload(e.get("data"))) for n, e in results.items()}
+                return self._envelope(_tool, clean, results=compact, summary=True, **common)
+            out = self._envelope(_tool, clean, results=results, **common)
+            if len(json.dumps(out, default=str)) > MAX_RESULT_BYTES:
+                compact = {n: dict(e, data=_summarize_payload(e.get("data"))) for n, e in results.items()}
+                common["warnings"] = warnings + [
+                    f"result exceeded {MAX_RESULT_BYTES // 1000} KB: provider data summarized (lists shown as "
+                    "counts). Entities are complete and paged; call again with providers=[name] for one "
+                    "provider's detail."]
+                out = self._envelope(_tool, clean, results=compact, summary=True, **common)
+            return out
         return self._safe(_tool, target, run)
 
     def dns_history(self, name: str, providers: list[str] | str | None = None, rrtype: str | None = None,
@@ -365,7 +480,8 @@ class StealthService:
         if rrtype and isinstance(result.get("entities"), list):
             want = str(rrtype).upper()
             result["entities"] = [e for e in result["entities"]
-                                  if want in str(e.get("relation", "")).upper() or e.get("relation") == "subdomain"]
+                                  if any(want in str(r).upper() for r in e.get("relations", [e.get("relation", "")]))
+                                  or e.get("relation") == "subdomain"]
             result["rrtype_filter"] = want
         return result
 
@@ -386,22 +502,28 @@ class StealthService:
                 record = engine.whois_lookup(clean)
                 if not record.get("whois_error"):
                     cache.put(clean, "mcp:rdap", record)
+            registration, warnings = normalize_registration(record)
             found = []
-            for ns in record.get("name_servers") or []:
-                if ent.classify(str(ns)) == "domain":
-                    found.append(ent._entity("domain", str(ns).lower(), "rdap", "nameserver"))
-            for key in ("registrar_url", "registrant_email", "abuse_email", "emails"):
-                values = record.get(key)
-                for value in (values if isinstance(values, list) else [values]):
-                    etype = ent.classify(str(value or ""))
-                    if etype in ("email", "url", "domain"):
-                        found.append(ent._entity(etype, str(value), "rdap", key))
-            warnings = [str(record[k]) for k in record if k.endswith("_warning") and record.get(k)]
+            for ns in registration["name_servers"]:
+                found.append(ent._entity("domain", ns, "rdap", "nameserver"))
+            proxy = registration.get("privacy_proxy") or {}
+            for email in registration["emails"]:
+                item = ent._entity("email", email, "rdap", "registration contact email")
+                if proxy and email == proxy.get("email"):
+                    item["relation"] = "privacy-proxy contact email"
+                    item["privacy_service"] = proxy.get("service")
+                    item["privacy_proxy_id"] = proxy.get("id")
+                found.append(item)
+            if registration.get("registrar_url") and ent.classify(registration["registrar_url"]) == "url":
+                found.append(ent._entity("url", registration["registrar_url"], "rdap", "registrar URL"))
             entry = {"ok": not record.get("whois_error"), "class": COLLECTOR_TRAFFIC_CLASSES["whois"],
-                     "cached_at": cached_at, "data": record, "error": record.get("whois_error")}
+                     "cached_at": cached_at, "data": registration, "error": record.get("whois_error")}
+            route = self._route(passive=True, category="registry")
+            if not route["tor_routed"]:
+                route["note"] = "registries only (never the target); start the server with --mode strict to route RDAP through Tor"
             return self._envelope("rdap_domain", clean, target_type="domain", results={"rdap": entry},
-                                  entities=ent.dedupe(found), warnings=warnings,
-                                  route=self._route(passive=True, category="registry"), cap=MAX_LIST_CAP)
+                                  entities=ent.dedupe(found), warnings=warnings, route=route,
+                                  cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP)
         return self._safe("rdap_domain", domain, run)
 
     def _route(self, passive: bool, category: str | None = None, mode: str | None = None) -> dict[str, Any]:
@@ -636,3 +758,115 @@ def _host(value: str) -> str:
     if "://" in text:
         return (urlparse(text).hostname or "").lower()
     return text.split("/", 1)[0].lower().rstrip(".")
+
+
+# ---------------------------------------------------------------------------
+# Registration (RDAP / WHOIS) normalization
+# ---------------------------------------------------------------------------
+
+_DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?")
+_SOCKET_NOISE_RE = re.compile(
+    r"socket not responding|getaddrinfo failed|\[errno -?\d+\]|connection (?:refused|reset)|timed out", re.I)
+_EMAIL_FIND_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_WFP_RE = re.compile(r"^([0-9a-f]{16,})\.protect@withheldforprivacy\.com$", re.I)
+_RAW_LIMIT = 6000
+
+
+def _as_list(value: Any) -> list[Any]:
+    if value is None or value == "" or str(value) == "None":
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return [v for v in value if v is not None and str(v) not in ("", "None")]
+    return [value]
+
+
+def _iso_dates(value: Any) -> list[str]:
+    """Every parseable date in value as ISO-8601 (placeholders like 0001-01-01 dropped)."""
+    out: list[str] = []
+    for item in _as_list(value):
+        m = _DATE_RE.search(str(item))
+        if not m or int(m.group(1)) < 1971:
+            continue
+        y, mo, d, hh, mm, ss = m.groups()
+        iso = f"{y}-{mo}-{d}T{hh}:{mm}:{ss or '00'}Z" if hh else f"{y}-{mo}-{d}"
+        if iso not in out:
+            out.append(iso)
+    return sorted(out)
+
+
+def _clean_text(text: Any) -> tuple[str, list[str]]:
+    """Strip socket/resolver error lines from raw WHOIS text; return (text, removed lines)."""
+    kept, removed = [], []
+    for line in str(text or "").splitlines():
+        (removed if _SOCKET_NOISE_RE.search(line) else kept).append(line)
+    return "\n".join(kept).strip(), [r.strip() for r in removed if r.strip()]
+
+
+def normalize_registration(record: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """One stable schema for registration data from RDAP or port-43 WHOIS."""
+    record = record or {}
+    warnings: list[str] = []
+    for key, value in record.items():
+        if key.endswith("_warning") and value:
+            warnings.append(str(value))
+    raw, noise = _clean_text(record.get("raw_whois"))
+    if noise:
+        warnings.append("WHOIS transport errors: " + "; ".join(dict.fromkeys(noise))[:300])
+
+    def first_str(key: str) -> str | None:
+        values = _as_list(record.get(key))
+        return str(values[0]).strip() if values else None
+
+    dates: dict[str, Any] = {}
+    for key, pick in (("creation_date", min), ("updated_date", max), ("expiration_date", max)):
+        values = _iso_dates(record.get(key))
+        dates[key] = pick(values) if values else None
+        if len(values) > 1:
+            dates[f"{key}_values"] = values  # registry and registrar disagree; all kept
+
+    status = []
+    for item in _as_list(record.get("status")):
+        # "clientTransferProhibited https://icann.org/epp#..." (WHOIS) or
+        # "server delete prohibited" (RDAP): drop the help URL, keep the phrase.
+        token = re.sub(r"\s*\(?https?://\S+\)?", "", str(item)).strip()
+        if token and token.lower() != "none" and token not in status:
+            status.append(token)
+
+    name_servers = sorted({str(ns).strip().rstrip(".").lower() for ns in _as_list(record.get("name_servers")) if str(ns).strip()})
+
+    # Emails from every field (contacts included) and the raw text.
+    blob = json.dumps({k: v for k, v in record.items() if k not in ("raw_whois", "domain_whois_record")}, default=str) + "\n" + raw
+    emails: list[str] = []
+    for match in _EMAIL_FIND_RE.findall(blob):
+        email = match.lower().strip(".")
+        if email not in emails:
+            emails.append(email)
+    privacy_proxy = None
+    for email in emails:
+        m = _WFP_RE.match(email)
+        if m:
+            privacy_proxy = {"service": "Withheld for Privacy", "id": m.group(1).lower(), "email": email,
+                             "note": "WfP IDs are per domain, not per account: only an identical ID links domains"}
+            break
+
+    registrant = {k: first_str(src) for k, src in (
+        ("name", "name"), ("organization", "org"), ("country", "country"), ("state", "state"))}
+    registrant = {k: v for k, v in registrant.items() if v}
+
+    out: dict[str, Any] = {
+        "domain": record.get("domain"),
+        "domain_name": (first_str("domain_name") or record.get("domain") or "").lower() or None,
+        "registrar": first_str("registrar"),
+        "registrar_url": first_str("registrar_url"),
+        "whois_server": first_str("whois_server"),
+        **dates,
+        "status": status,
+        "name_servers": name_servers,
+        "emails": emails,
+        "privacy_proxy": privacy_proxy,
+        "registrant": registrant or None,
+        "contacts": record.get("contacts") or None,
+        "source": "rdap" if "via RDAP" in str(record.get("whois_warning", "")) else "whois+rdap",
+        "raw_whois": raw[:_RAW_LIMIT] + ("\n[truncated]" if len(raw) > _RAW_LIMIT else "") if raw else None,
+    }
+    return out, warnings
