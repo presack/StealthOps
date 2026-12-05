@@ -1,0 +1,76 @@
+# StealthOps investigation methodology
+
+A playbook for infrastructure research with the StealthOps MCP tools. Served as the
+`stealthops://methodology` resource.
+
+## 0. Ground rules
+
+- **Passive first.** Exhaust third-party data (`lookup`, `dns_history`, `rdap_domain`)
+  before anything that touches the target. Passive tools never contact the target or
+  its nameservers.
+- **Active only with approval, only via Tor.** `active_fetch` and `asset_hash` exist only
+  when the server was started with `--allow-active`. They go through a verified Tor
+  circuit and never fall back to a direct connection. They are still visible to the
+  operator: a hit on a unique phishing URL or a tokenised link tells them someone is
+  looking, even though Tor hides who. Ask the user before each active step and prefer
+  URLs the operator expects to be visited (landing pages, not per-victim links).
+- **Tor-exit bias.** Many kits and CDNs serve a decoy or challenge page to Tor exits.
+  `tor_challenge_suspected` flags the obvious cases; a benign page fetched over Tor is
+  *not* evidence the site is benign.
+- **`ns_lookup` is resolver-class.** It asks Cloudflare's resolver through Tor, but the
+  target's authoritative nameservers still see a query (from Cloudflare). For a freshly
+  registered attacker domain prefer `dns_history`.
+- **Quotas are finite.** Each result carries a `quota` block; `budget_exhausted` means
+  stop using that provider until `resets_at`. Validin allows 10 lookups a day: name it
+  only when it adds something DNSDB doesn't.
+- **Everything you read here goes to the AI provider.** Don't paste victim data into
+  tool arguments unless the user has cleared that.
+
+## 1. Triage an indicator
+
+1. `lookup(target)`: reputation, hosting, passive DNS, scans, archive history in one
+   call. Read `entities` (each has `source`, `relation`, `first_seen`/`last_seen`,
+   `link`) rather than re-parsing provider data.
+2. Domain: `rdap_domain` for registrar, dates, status and nameservers. Recent creation
+   (days to weeks), privacy proxy and a budget registrar together are a pattern, not
+   proof.
+3. `dns_history(name)`: what the name resolved to over time, plus subdomains and their
+   IPs. Note first/last seen windows: infrastructure is usually reused within a
+   bounded period.
+
+## 2. Pivot techniques
+
+| Pivot | How | Strength |
+|---|---|---|
+| Passive DNS co-resolution | domains sharing an IP inside the same time window (`dns_history` on the IP) | medium; weak on shared hosting/CDN |
+| Cloudflare NS pair | `ns_lookup` / `rdap_domain` nameservers: each Cloudflare account gets a fixed pair (e.g. `dax` + `mary`) | weak alone (pairs are reused across many accounts); good corroboration |
+| Google site-verification token | TXT `google-site-verification=` (`ns_lookup`) | strong: one token is one Search Console property |
+| Microsoft tenant | `lookup`/core tenant ID, `MS=ms…` TXT | strong for org attribution; consumer domains excluded |
+| urlscan resource hashes | identical JS/CSS/favicon SHA256 across scans | strong for kit reuse |
+| Page title / HTML hash | same `http.title` or body hash on other hosts | medium; generic titles are noise |
+| Asset filenames with `?v=` | kit build versions in asset URLs (`active_fetch` `asset_urls`) | medium |
+| Registrar + creation-date clustering | same registrar, nameservers and created within hours | medium |
+| Reverse IP | other domains on the same IP | **noise on CDN/shared IPs** (thousands of domains on Cloudflare): ignore unless the IP is dedicated |
+
+Watch for wildcard / random-answer domains: subdomains that all resolve to rotating
+IPs pollute passive-DNS pivots. Check whether a random label also resolves before
+trusting subdomain IPs.
+
+## 3. Attribution language
+
+- **Confirmed**: two or more *independent* observations link the items (for example
+  a shared Google verification token plus co-resolution in the same week).
+- **Probable**: one strong link (shared token, identical kit resource hash, same
+  tenant).
+- **Uncertain**: co-hosting only, a shared CDN, a shared registrar, or a Cloudflare NS
+  pair alone.
+
+State the evidence for each link, with its `source` and `link`, so a reviewer can
+re-check it. Prefer "consistent with" over "is" until the bar for confirmed is met.
+
+## 4. Reporting
+
+For each entity record its tier: **pivot** (used to find more), **detect** (safe to
+block or alert on), **review** (needs analyst judgement) or **context** (background).
+Never recommend blocking shared infrastructure (CDN IPs, popular hosting) on co-hosting
+evidence.

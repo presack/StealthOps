@@ -515,6 +515,13 @@ class EnrichmentManager:
         return payload
 
     def _record_usage(self, provider: str, error: bool) -> None:
+        # Shared, persistent ledger (all processes/modes); limits are only
+        # enforced by callers that ask (the MCP service layer).
+        try:
+            import budget
+            budget.record(provider)
+        except Exception:
+            pass
         with self._usage_lock:
             if provider not in self._usage:
                 return

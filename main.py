@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import os
 
 from _version import __version__
@@ -206,6 +207,13 @@ def run_web(args: argparse.Namespace, host_override: str | None = None, port_ove
 
 
 def main() -> int:
+    # `stealthops mcp ...` is a separate entry point (stdio MCP server): dispatch
+    # before the normal parser and before any startup output or update check,
+    # since stdout belongs to the MCP protocol.
+    if len(sys.argv) > 1 and sys.argv[1] == "mcp":
+        from mcp_server import main as mcp_main
+        return mcp_main(sys.argv[2:])
+
     parser, args = parse_args()
 
     # Startup housekeeping for personal mode (skip on server/training deployments)

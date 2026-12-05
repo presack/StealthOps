@@ -49,6 +49,7 @@ class TorEngine:
         # Serializes ensure_tor() so a background warm-up and an on-demand start
         # never launch two Tor processes.
         self._ensure_lock = threading.Lock()
+        self.last_exit_ip: Optional[str] = None
         self._warm_thread: Optional[threading.Thread] = None
 
         self.tor_update_mode = tor_update_mode
@@ -302,11 +303,13 @@ class TorEngine:
         with self._verify_lock:
             self._verify_state = None
 
-    def verify_circuit(self, timeout: int = 12, cached: bool = False) -> bool:
+    def verify_circuit(self, timeout: int = 12, cached: bool = False, max_age: float | None = None) -> bool:
         """Check that the SOCKS proxy is a working Tor circuit.
 
         cached=True reuses a recent result (see VERIFY_TTL_OK / VERIFY_TTL_FAIL);
         the default always performs a fresh check (status commands, startup).
+        max_age (seconds) caps how old a reused *successful* check may be —
+        the MCP path uses a short cap before every active operation.
         """
         if cached:
             # A background warm-up is bringing Tor up: wait for it rather than
@@ -318,7 +321,8 @@ class TorEngine:
                 state = self._verify_state
             if state is not None:
                 age = time.monotonic() - state[0]
-                if age <= (self.VERIFY_TTL_OK if state[1] else self.VERIFY_TTL_FAIL):
+                ttl_ok = self.VERIFY_TTL_OK if max_age is None else min(self.VERIFY_TTL_OK, max_age)
+                if age <= (ttl_ok if state[1] else self.VERIFY_TTL_FAIL):
                     return state[1]
         result = self._verify_circuit_uncached(timeout)
         with self._verify_lock:
@@ -340,6 +344,7 @@ class TorEngine:
             resp.raise_for_status()
             payload = resp.json()
             is_tor = bool(payload.get("IsTor"))
+            self.last_exit_ip = str(payload.get("IP") or "") or None
             if not is_tor:
                 self.last_error = "proxy reachable but did not verify as tor"
             else:
@@ -365,6 +370,12 @@ class TorEngine:
     def is_warming(self) -> bool:
         warm = self._warm_thread
         return warm is not None and warm.is_alive()
+
+    def verification_age(self) -> float | None:
+        """Seconds since the last circuit check (None if never checked)."""
+        with self._verify_lock:
+            state = self._verify_state
+        return None if state is None else time.monotonic() - state[0]
 
     def is_verified(self) -> bool:
         """Last circuit check succeeded and is still fresh (no network call)."""

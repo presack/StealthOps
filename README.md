@@ -245,6 +245,57 @@ Tor discovery order: `TOR_PATH` env var → managed runtime → bundled → syst
 
 ---
 
+## Using StealthOps with AI assistants (MCP)
+
+`stealthops mcp` runs StealthOps as a local [MCP](https://modelcontextprotocol.io) server, so Claude Code, Claude Desktop or any other MCP client can use it for infrastructure research. The privacy rules are enforced by the server, not left to the assistant.
+
+**Setup** (the release binaries include everything; from source, `pip install -r requirements.txt` first):
+
+```
+claude mcp add stealthops -- stealthops mcp                   # passive tools only
+claude mcp add stealthops -- stealthops mcp --allow-active    # also tools that contact the target (Tor-only)
+```
+
+Project `.mcp.json` (Claude Code) or `claude_desktop_config.json` (Claude Desktop):
+
+```json
+{
+  "mcpServers": {
+    "stealthops": { "command": "stealthops", "args": ["mcp"] }
+  }
+}
+```
+
+On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"command": "C:\Users\you\AppData\Local\Programs\StealthOps\stealthops.exe"`. Keys come from the same key store as the console (`set-key`).
+
+**Tools**
+
+| Tool | What it does | Contacts |
+|---|---|---|
+| `lookup` | Passive enrichment from every configured provider (Validin only when named) | providers only |
+| `dns_history` | DNSDB / Validin passive DNS with first/last seen, including subdomains | providers only |
+| `rdap_domain` | Registry + registrar RDAP and WHOIS | registries only |
+| `list_providers` | Providers, traffic class, key configured yes/no, quota used/remaining | nothing |
+| `ns_lookup` | Current NS/MX/TXT via DNS-over-HTTPS **through Tor**; flags Cloudflare NS pairs and verification tokens | Tor → Cloudflare DNS |
+| `tor_status` | Verifies the Tor circuit, exit IP | Tor |
+| `active_fetch` | *With `--allow-active` only.* One GET through Tor: status, redirects, headers, title, body SHA-256, asset URLs | **the target, via Tor** |
+| `asset_hash` | *With `--allow-active` only.* SHA-256 of one asset (up to 20 MB) through Tor | **the target, via Tor** |
+
+Also: the `stealthops://methodology` resource (passive-first playbook, pivot techniques, attribution language) and an `investigate_target` prompt.
+
+Every tool returns the same JSON shape (`schema_version: 1`), with an `entities` list in which each observation carries its `source`, `relation`, `first_seen`/`last_seen` and `link`. Long lists are paged (`truncated`, `next_offset`); `defang: true` defangs indicators.
+
+**Privacy model**
+
+- **Local only:** stdio transport, no network listener, no telemetry. Outbound traffic goes only to the providers, registries and Tor that a tool uses.
+- **Passive by default:** passive tools never contact the target or its nameservers (no live DNS, PTR or header fetch; MXToolbox and urlscan scan submission are excluded).
+- **Active tools are opt-in and Tor-only:** without `--allow-active` they don't exist. With it, every request goes through a Tor circuit verified within the last 60 seconds, with no direct fallback and no parameter to enable one. If Tor is down the tool returns `{"error": "tor_unavailable", "sent": false}` and sends nothing. Requests are GET-only, cookieless, and refuse private, loopback and `.onion` addresses.
+- **Quotas are enforced:** each provider lookup counts against shared daily, monthly and per-minute budgets (defaults: Validin 10/day and 50/month, VirusTotal 500/day and 4/minute, SecurityTrails 50/month). Change them with e.g. `STEALTHOPS_BUDGET_VIRUSTOTAL=day=20000,minute=500` or `=off`. Cached results (6 hours) spend nothing.
+- **Keys stay local:** API keys are never included in tool results, errors or logs.
+- **Results go to your AI provider:** anything a tool returns becomes part of the conversation. Keep that in mind for victim data.
+
+---
+
 ## Advanced
 
 ### Deployment modes

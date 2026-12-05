@@ -58,6 +58,7 @@ def make_response(url: str, status: int = 404, body: Any = None, content_type: s
         resp._content = resp._content.encode()
     resp.headers["content-type"] = content_type
     resp.encoding = "utf-8"
+    resp._content_consumed = True  # lets iter_content() stream the canned body
     return resp
 
 
@@ -83,7 +84,22 @@ def netjail(monkeypatch: pytest.MonkeyPatch) -> NetJail:
         jail.calls.append(Call("getaddrinfo", "", "", str(host)))
         raise socket.gaierror("network disabled in tests")
 
+    real_bind = socket.socket.bind
+    real_connect = socket.socket.connect
+    bound: set[tuple] = set()
+
+    def fake_bind(self, address):  # noqa: ANN001
+        real_bind(self, address)
+        try:
+            bound.add(tuple(self.getsockname()[:2]))
+        except OSError:
+            pass
+
     def fake_connect(self, address):  # noqa: ANN001
+        # Only in-process socket pairs (e.g. the Windows asyncio self-pipe) may
+        # connect: the destination must be a socket this process just bound.
+        if isinstance(address, tuple) and tuple(address[:2]) in bound:
+            return real_connect(self, address)
         host = address[0] if isinstance(address, tuple) else str(address)
         jail.calls.append(Call("socket", "connect", "", str(host)))
         raise OSError("network disabled in tests")
@@ -96,6 +112,7 @@ def netjail(monkeypatch: pytest.MonkeyPatch) -> NetJail:
 
     monkeypatch.setattr(requests.sessions.Session, "request", fake_request)
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket.socket, "bind", fake_bind)
     monkeypatch.setattr(socket.socket, "connect", fake_connect)
     monkeypatch.setattr(socket.socket, "sendto", fake_sendto)
     return jail
@@ -111,9 +128,21 @@ class FakeTor:
     def __init__(self, up: bool) -> None:
         self.up = up
         self.last_error = None if up else "tor down (test)"
+        self.last_exit_ip = "185.220.101.1" if up else None
+        self.verify_calls = 0
 
-    def verify_circuit(self, timeout: int = 12, cached: bool = False) -> bool:
+    def verify_circuit(self, timeout: int = 12, cached: bool = False, max_age: float | None = None) -> bool:
+        self.verify_calls += 1
         return self.up
+
+    def ensure_tor(self) -> bool:
+        return self.up
+
+    def verification_age(self) -> float | None:
+        return 1.0
+
+    def warm_up_async(self) -> bool:
+        return False
 
     def invalidate_verification(self) -> None:
         pass

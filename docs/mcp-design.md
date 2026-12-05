@@ -1,6 +1,13 @@
 # StealthOps MCP server: design note
 
-Status: **Phase 1 done** (2026-12-05, uncommitted at time of writing). Phases 2-5 not started.
+Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) and the README section are implemented (2026-12-05). Phase 5 (C2 provider tools) is next, in the order below.
+
+Implementation notes that differ from the draft:
+- MCP SDK 2.x renamed FastMCP to `MCPServer` (`mcp.server.mcpserver`); the server targets that API.
+- The SDK diverts stray stdout writes to stderr itself, so no extra redirection was needed (a stdio subprocess test covers it).
+- `ns_lookup` and `tor_status` are available without `--allow-active` (Tor-only, no target contact by us); only `active_fetch` / `asset_hash` are gated.
+- Tor is not warmed up at server start unless `--allow-active` is set (no unrequested traffic); otherwise it starts on the first Tor tool call.
+- urlscan has no default budget (its limits weren't confirmed); it is counted, and limits can be set with STEALTHOPS_BUDGET_URLSCAN.
 Source: research-instance prompt, adjusted after a review against v1.1.21.
 
 ## Goals

@@ -40,6 +40,13 @@ echo "==> Running PyInstaller"
   --collect-submodules uvicorn \
   --collect-submodules fastapi \
   --collect-submodules starlette \
+  --collect-submodules mcp.server \
+  --collect-submodules mcp.shared \
+  --collect-submodules mcp.types \
+  --collect-submodules mcp.os \
+  --collect-submodules mcp_types \
+  --hidden-import mcp_server \
+  --add-data "$PROJECT_ROOT/resources:resources" \
   --hidden-import _version \
   "$PROJECT_ROOT/main.py"
 

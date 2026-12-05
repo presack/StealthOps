@@ -10,3 +10,4 @@ colorama
 fpdf2
 bcrypt
 cryptography
+mcp>=2.3,<3

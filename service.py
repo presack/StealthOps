@@ -1,0 +1,638 @@
+"""StealthOps service layer: structured, print-free results for automation.
+
+The MCP server *must* use this module; the CLI/web may.  Every public method
+returns a plain dict in the documented result shape (docs/mcp-design.md,
+schema_version 1) and never raises, never prints and never returns an API key.
+
+Safety rules enforced here (not left to the caller):
+- Every engine is built with block_non_tor=True: a Tor-routed step never
+  falls back to direct.
+- Passive tools run with passive_only=True: no live DNS, PTR or header fetch,
+  no "resolver"-class providers, no urlscan submissions.
+- Active tools (`active_fetch`, `asset_hash`) and `ns_lookup` require a Tor
+  circuit verified within TOR_MAX_AGE seconds; otherwise they return
+  {"error": "tor_unavailable", "sent": false} without sending anything.
+- Provider budgets are enforced before each real (non-cached) lookup.
+- Results pass through key redaction as a final step.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import logging
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from http.cookiejar import DefaultCookiePolicy
+from typing import Any, Callable
+from urllib.parse import urljoin, urlparse
+
+import requests
+
+import budget
+import cache
+import entities as ent
+from core_ops import COLLECTOR_TRAFFIC_CLASSES, QueryConfig, StealthQueryEngine, normalize_route_mode
+from enrichment.manager import (
+    PROVIDER_ALIASES,
+    PROVIDER_SPECS,
+    EnrichmentManager,
+    parse_enrichment_selection,
+    provider_available_in_mode,
+)
+from enrichment.providers._shared import classify_target
+from tor_engine import TorEngine
+from utils import redact, redact_obj, refang
+
+log = logging.getLogger("stealthops.service")
+
+SCHEMA_VERSION = 1
+TOR_MAX_AGE = 60.0                 # seconds a circuit check may be reused before an active op
+DEFAULT_LIST_CAP = 50
+MAX_LIST_CAP = 500
+DEFAULT_FETCH_BYTES = 512 * 1024
+MAX_FETCH_BYTES = 5 * 1024 * 1024
+ASSET_MAX_BYTES = 20 * 1024 * 1024
+BODY_RETURN_LIMIT = 64 * 1024
+FETCH_TIMEOUT = (15, 45)
+MAX_REDIRECTS = 5
+HISTORY_PROVIDERS = ("dnsdb", "validin")
+# A browser-like UA: the requests default is itself a fingerprint.
+FETCH_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.5",
+}
+# Providers whose passive-only payload differs from a full run: cache those
+# separately so a reduced payload never replaces a full one in the web/console.
+_PASSIVE_VARIANT_SCOPES = {"viewdns"}
+
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+_ASSET_RE = re.compile(
+    r"""<(script|link|img|iframe|source|embed|form)\b[^>]*?\b(src|href|action|data-src)\s*=\s*["']([^"'>]+)["']""",
+    re.I,
+)
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _iso(ts: float | int | None) -> str | None:
+    if not ts:
+        return None
+    return datetime.fromtimestamp(float(ts), timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _cap_lists(obj: Any, cap: int, offset: int, path: str, truncated: dict[str, int]) -> Any:
+    """Return obj with every list longer than *cap* paged to [offset, offset+cap)."""
+    if isinstance(obj, dict):
+        return {k: _cap_lists(v, cap, offset, f"{path}.{k}" if path else str(k), truncated) for k, v in obj.items()}
+    if isinstance(obj, list):
+        items = [_cap_lists(v, cap, 0, f"{path}[]", truncated) for v in obj]
+        if len(items) > cap:
+            truncated[path] = len(items)
+            return items[offset:offset + cap]
+        return items
+    return obj
+
+
+class StealthService:
+    def __init__(
+        self,
+        tor_engine: TorEngine | Any | None = None,
+        route_mode: str = "stealth",
+        manager: EnrichmentManager | None = None,
+        enforce_budgets: bool = True,
+        load_keystore: bool = True,
+    ) -> None:
+        if load_keystore:
+            try:
+                import keystore
+                keystore.load_into_environ()
+            except Exception:  # pragma: no cover - keystore optional in tests
+                pass
+        self.tor = tor_engine or TorEngine(status_callback=lambda msg: log.info("tor: %s", msg))
+        self.route_mode = normalize_route_mode(route_mode, "stealth") or "stealth"
+        self.manager = manager or EnrichmentManager()
+        self.enforce_budgets = enforce_budgets
+        self._keys_lock = threading.Lock()
+
+    # ------------------------------------------------------------------ infra
+
+    def _engine(self, passive: bool, mode: str | None = None) -> StealthQueryEngine:
+        return StealthQueryEngine(
+            self.tor,
+            QueryConfig(route_mode=mode or self.route_mode, block_non_tor=True, passive_only=passive),
+        )
+
+    def _refresh_keys(self) -> None:
+        with self._keys_lock:
+            try:
+                import keystore
+                keystore.sync_into_environ()
+            except Exception:
+                pass
+            self.manager.reload_keys()
+
+    def _secrets(self) -> set[str]:
+        return self.manager.secret_values()
+
+    def _finish(self, result: dict[str, Any]) -> dict[str, Any]:
+        return redact_obj(result, self._secrets())
+
+    def _envelope(
+        self,
+        tool: str,
+        target: str | None,
+        *,
+        target_type: str | None = None,
+        results: dict[str, Any] | None = None,
+        entities: list[dict[str, Any]] | None = None,
+        warnings: list[str] | None = None,
+        quota: dict[str, Any] | None = None,
+        route: dict[str, Any] | None = None,
+        cap: int = DEFAULT_LIST_CAP,
+        offset: int = 0,
+        defang: bool = False,
+        error: str | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        cap = max(1, min(int(cap or DEFAULT_LIST_CAP), MAX_LIST_CAP))
+        offset = max(0, int(offset or 0))
+        truncated: dict[str, int] = {}
+        results = _cap_lists(results or {}, cap, offset, "results", truncated)
+        all_entities = entities or []
+        if len(all_entities) > cap:
+            truncated["entities"] = len(all_entities)
+        page = all_entities[offset:offset + cap]
+        out: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "tool": tool,
+            "target": target,
+            "target_type": target_type,
+            "defanged": bool(defang),
+            "route": route or {"mode": self.route_mode, "passive_only": True, "tor_verified": None, "fallback_used": False},
+            "results": results,
+            "entities": page,
+            "entity_count": len(all_entities),
+            "warnings": warnings or [],
+            "truncated": bool(truncated),
+            "truncated_fields": truncated,
+            "next_offset": offset + cap if truncated else None,
+            "quota": quota or {},
+            "generated_at": _utcnow(),
+        }
+        if error:
+            out["error"] = error
+        out.update(extra)
+        if defang:
+            out["results"] = ent.defang_obj(out["results"])
+            out["entities"] = [dict(e, value=ent.defang(e["value"])) for e in out["entities"]]
+            if out.get("target"):
+                out["target"] = ent.defang(out["target"])
+        return self._finish(out)
+
+    def _safe(self, tool: str, target: str | None, fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        try:
+            return fn()
+        except Exception as exc:  # never raise to the MCP layer
+            log.warning("%s failed: %s", tool, redact(str(exc), self._secrets()))
+            return self._envelope(tool, target, error=f"internal_error: {redact(str(exc), self._secrets())[:300]}")
+
+    def _tor_ready(self) -> bool:
+        """Verified circuit no older than TOR_MAX_AGE; starts local Tor if needed."""
+        try:
+            if self.tor.verify_circuit(cached=True, max_age=TOR_MAX_AGE):
+                return True
+            if hasattr(self.tor, "ensure_tor") and self.tor.ensure_tor():
+                return bool(self.tor.verify_circuit(cached=True, max_age=TOR_MAX_AGE))
+        except Exception as exc:
+            log.warning("tor check failed: %s", exc)
+        return False
+
+    def _tor_unavailable(self, tool: str, target: str | None) -> dict[str, Any]:
+        reason = getattr(self.tor, "last_error", None) or "Tor circuit could not be verified"
+        return self._envelope(
+            tool, target, error="tor_unavailable", sent=False,
+            detail=f"{reason}. Nothing was sent. This tool never falls back to a direct connection.",
+            route={"mode": "tor-only", "passive_only": False, "tor_verified": False, "fallback_used": False},
+        )
+
+    # ------------------------------------------------------------- providers
+
+    def list_providers(self) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            self._refresh_keys()
+            status = self.manager.provider_status()
+            aliases: dict[str, list[str]] = {}
+            for alias, prov in PROVIDER_ALIASES.items():
+                if alias != prov:
+                    aliases.setdefault(prov, []).append(alias)
+            providers = {}
+            for name, spec in PROVIDER_SPECS.items():
+                item = status.get(name, {})
+                providers[name] = {
+                    "display_name": spec.display_name,
+                    "aliases": sorted(aliases.get(name, [])),
+                    "target_types": list(spec.target_types),
+                    "traffic_class": spec.traffic_class,
+                    "runs_in_passive_lookup": spec.traffic_class == "passive-third-party",
+                    "key_required": bool(spec.env_vars),
+                    "key_configured": bool(item.get("has_key")) if spec.env_vars else None,
+                    "available": bool(item.get("has_key")) and provider_available_in_mode(name),
+                    "on_demand_only": spec.opt_in,
+                    "budget": budget.snapshot(name),
+                }
+            core = {name: cls for name, cls in COLLECTOR_TRAFFIC_CLASSES.items()}
+            return self._envelope("list_providers", None, results={"providers": providers, "core_collectors": core},
+                                  cap=MAX_LIST_CAP)
+        return self._safe("list_providers", None, run)
+
+    def _resolve_providers(self, requested: list[str] | str | None, target_type: str, warnings: list[str],
+                           allowed: tuple[str, ...] | None = None) -> list[str]:
+        if requested is None or requested == [] or str(requested).strip().lower() in ("", "all", "all-enabled"):
+            names = self.manager.resolve_requested("all-enabled")
+        else:
+            raw = requested if isinstance(requested, str) else ",".join(str(p) for p in requested)
+            tokens = [t.strip().lower() for t in raw.replace(";", ",").split(",") if t.strip()]
+            for token in tokens:
+                if PROVIDER_ALIASES.get(token, token) not in PROVIDER_SPECS and token not in ("all", "all-enabled"):
+                    warnings.append(f"unknown provider '{token}' ignored")
+            names = []
+            for name in parse_enrichment_selection(raw):
+                if name == "all-enabled":
+                    names.extend(self.manager.resolve_requested("all-enabled"))
+                else:
+                    names.append(name)
+        out: list[str] = []
+        for name in names:
+            if name in out:
+                continue
+            if allowed and name not in allowed:
+                warnings.append(f"{name}: not a history provider (use lookup)")
+                continue
+            out.append(name)
+        return out
+
+    def _run_provider(self, target: str, target_type: str, provider: str, fresh: bool) -> tuple[dict[str, Any], dict | None]:
+        """One provider, passive-only, with cache + budget.  Returns (result entry, quota)."""
+        spec = PROVIDER_SPECS[provider]
+        entry: dict[str, Any] = {"ok": False, "class": spec.traffic_class, "cached_at": None, "data": None, "error": None}
+        if not provider_available_in_mode(provider):
+            entry["error"] = "disabled_in_hosted_mode"
+            return entry, None
+        if target_type not in spec.target_types:
+            entry["error"] = f"unsupported_target_type:{target_type}"
+            return entry, None
+        if spec.traffic_class != "passive-third-party":
+            entry["error"] = "not_passive: provider queries target-controlled nameservers"
+            return entry, None
+        if spec.env_vars and not self.manager._provider_accessible(provider):
+            entry["error"] = "missing_api_key"
+            return entry, None
+
+        write_scope = f"{provider}:passive" if provider in _PASSIVE_VARIANT_SCOPES else provider
+        if not fresh:
+            for scope in dict.fromkeys((provider, write_scope)):
+                hit = cache.get(target, scope)
+                if hit:
+                    payload, fetched_at = hit
+                    entry.update(ok=not payload.get("error"), data=payload, cached_at=_iso(fetched_at),
+                                 error=payload.get("error"))
+                    return entry, budget.snapshot(provider)
+
+        if self.enforce_budgets:
+            verdict = budget.check(provider)
+            if not verdict.allowed:
+                entry["error"] = "budget_exhausted"
+                entry["budget"] = {"window": verdict.window, "limit": verdict.limit,
+                                   "used": verdict.used, "resets_at": verdict.resets_at}
+                return entry, budget.snapshot(provider)
+
+        payload = self.manager.run_one(target, provider, passive_only=True)  # redacted, counted
+        error = payload.get("error") if isinstance(payload, dict) else "invalid_payload"
+        if isinstance(payload, dict) and not error:
+            cache.put(target, write_scope, payload)
+        entry.update(ok=not error, data=payload, error=error or None)
+        return entry, budget.snapshot(provider)
+
+    def lookup(self, target: str, providers: list[str] | str | None = None, defang: bool = False,
+               offset: int = 0, limit: int = DEFAULT_LIST_CAP, fresh: bool = False,
+               _tool: str = "lookup", _allowed: tuple[str, ...] | None = None) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            self._refresh_keys()
+            clean = refang(str(target or "").strip())
+            if not clean:
+                return self._envelope(_tool, target, error="empty_target")
+            target_type, _ = classify_target(clean)
+            warnings: list[str] = []
+            names = self._resolve_providers(providers, target_type, warnings, _allowed)
+            if not names:
+                return self._envelope(_tool, clean, target_type=target_type, warnings=warnings,
+                                      error="no_providers: none selected, configured or applicable")
+            results: dict[str, Any] = {}
+            quota: dict[str, Any] = {}
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futures = {name: pool.submit(self._run_provider, clean, target_type, name, fresh) for name in names}
+                for name, fut in futures.items():
+                    try:
+                        entry, q = fut.result()
+                    except Exception as exc:
+                        entry, q = {"ok": False, "class": PROVIDER_SPECS[name].traffic_class, "cached_at": None,
+                                    "data": None, "error": str(exc)[:300]}, None
+                    results[name] = entry
+                    if q:
+                        quota[name] = q
+            found: list[dict[str, Any]] = []
+            for name, entry in results.items():
+                if entry.get("ok"):
+                    found.extend(ent.extract(name, entry.get("data"), exclude=[clean, _host(clean)]))
+            return self._envelope(_tool, clean, target_type=target_type, results=results,
+                                  entities=ent.dedupe(found), warnings=warnings, quota=quota,
+                                  cap=limit, offset=offset, defang=defang)
+        return self._safe(_tool, target, run)
+
+    def dns_history(self, name: str, providers: list[str] | str | None = None, rrtype: str | None = None,
+                    limit: int = DEFAULT_LIST_CAP, offset: int = 0, defang: bool = False,
+                    fresh: bool = False) -> dict[str, Any]:
+        selection = providers or ["dnsdb"]
+        result = self.lookup(name, selection, defang=defang, offset=offset, limit=limit, fresh=fresh,
+                             _tool="dns_history", _allowed=HISTORY_PROVIDERS)
+        if rrtype and isinstance(result.get("entities"), list):
+            want = str(rrtype).upper()
+            result["entities"] = [e for e in result["entities"]
+                                  if want in str(e.get("relation", "")).upper() or e.get("relation") == "subdomain"]
+            result["rrtype_filter"] = want
+        return result
+
+    # ------------------------------------------------------------ registries
+
+    def rdap_domain(self, domain: str) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            clean = _host(refang(str(domain or "").strip()))
+            if not clean or classify_target(clean)[0] != "domain":
+                return self._envelope("rdap_domain", domain, error="not_a_domain")
+            engine = self._engine(passive=True)
+            hit = cache.get(clean, "mcp:rdap")
+            cached_at = None
+            if hit:
+                record, fetched = hit
+                cached_at = _iso(fetched)
+            else:
+                record = engine.whois_lookup(clean)
+                if not record.get("whois_error"):
+                    cache.put(clean, "mcp:rdap", record)
+            found = []
+            for ns in record.get("name_servers") or []:
+                if ent.classify(str(ns)) == "domain":
+                    found.append(ent._entity("domain", str(ns).lower(), "rdap", "nameserver"))
+            for key in ("registrar_url", "registrant_email", "abuse_email", "emails"):
+                values = record.get(key)
+                for value in (values if isinstance(values, list) else [values]):
+                    etype = ent.classify(str(value or ""))
+                    if etype in ("email", "url", "domain"):
+                        found.append(ent._entity(etype, str(value), "rdap", key))
+            warnings = [str(record[k]) for k in record if k.endswith("_warning") and record.get(k)]
+            entry = {"ok": not record.get("whois_error"), "class": COLLECTOR_TRAFFIC_CLASSES["whois"],
+                     "cached_at": cached_at, "data": record, "error": record.get("whois_error")}
+            return self._envelope("rdap_domain", clean, target_type="domain", results={"rdap": entry},
+                                  entities=ent.dedupe(found), warnings=warnings,
+                                  route=self._route(passive=True, category="registry"), cap=MAX_LIST_CAP)
+        return self._safe("rdap_domain", domain, run)
+
+    def _route(self, passive: bool, category: str | None = None, mode: str | None = None) -> dict[str, Any]:
+        mode = mode or self.route_mode
+        engine = self._engine(passive, mode)
+        return {"mode": mode, "passive_only": passive,
+                "tor_routed": engine.uses_tor(category) if category else None,
+                "tor_verified": None, "fallback_used": False}
+
+    # ------------------------------------------------------- Tor-only tools
+
+    def tor_status(self) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            ok = bool(self.tor.verify_circuit(cached=False))
+            if not ok and hasattr(self.tor, "ensure_tor"):
+                ok = bool(self.tor.ensure_tor()) and bool(self.tor.verify_circuit(cached=False))
+            age = self.tor.verification_age() if hasattr(self.tor, "verification_age") else None
+            data = {
+                "tor_verified": ok,
+                "exit_ip": getattr(self.tor, "last_exit_ip", None) if ok else None,
+                "checked_seconds_ago": round(age, 1) if age is not None else None,
+                "active_tools_reuse_checks_for_seconds": TOR_MAX_AGE,
+                "error": None if ok else getattr(self.tor, "last_error", None) or "unverified",
+            }
+            return self._envelope("tor_status", None, results={"tor": {"ok": ok, "class": None, "cached_at": None,
+                                                                       "data": data, "error": data["error"]}},
+                                  route={"mode": "tor-only", "passive_only": False, "tor_verified": ok,
+                                         "fallback_used": False})
+        return self._safe("tor_status", None, run)
+
+    def ns_lookup(self, domain: str, types: list[str] | str | None = None) -> dict[str, Any]:
+        """Current DNS via DoH *through Tor* (resolver class), never direct."""
+        def run() -> dict[str, Any]:
+            clean = _host(refang(str(domain or "").strip()))
+            if not clean or classify_target(clean)[0] != "domain":
+                return self._envelope("ns_lookup", domain, error="not_a_domain")
+            wanted = types if isinstance(types, list) else (str(types).split(",") if types else ["NS", "MX", "TXT"])
+            wanted = [t.strip().upper() for t in wanted if t.strip().upper() in
+                      ("A", "AAAA", "NS", "MX", "TXT", "CNAME", "SOA", "CAA")] or ["NS", "MX", "TXT"]
+            if not self._tor_ready():
+                return self._tor_unavailable("ns_lookup", clean)
+            engine = self._engine(passive=False, mode="strict")  # dns category -> Tor, block on
+            records: dict[str, Any] = {}
+            errors: dict[str, str] = {}
+            for rtype in wanted:
+                try:
+                    values, warning = engine._dns(clean, rtype)
+                    records[rtype] = values
+                    if warning:  # with block on this can't be a fallback, but surface anything
+                        errors[f"{rtype}_warning"] = warning
+                except Exception as exc:
+                    errors[rtype] = str(exc)[:200]
+            ns = [str(v).rstrip(".").lower() for v in records.get("NS", [])]
+            cf_pair = sorted(n for n in ns if n.endswith(".ns.cloudflare.com"))
+            pivots: dict[str, Any] = {}
+            if cf_pair:
+                pivots["cloudflare_ns_pair"] = cf_pair
+                pivots["note"] = ("Cloudflare assigns each account a nameserver pair; other domains on the "
+                                  "same pair are candidate same-account infrastructure (weak alone).")
+            txt = " ".join(str(t) for t in records.get("TXT", []))
+            tokens = re.findall(r"google-site-verification=([A-Za-z0-9_-]+)", txt)
+            if tokens:
+                pivots["google_site_verification"] = sorted(set(tokens))
+            ms = re.findall(r"\bMS=(ms\d+)", txt)
+            if ms:
+                pivots["ms_verification"] = sorted(set(ms))
+            found = [ent._entity("domain", n, "doh", "nameserver") for n in ns]
+            for mx in records.get("MX", []):
+                host = str(mx).split()[-1].rstrip(".") if str(mx).strip() else ""
+                if ent.classify(host) == "domain":
+                    found.append(ent._entity("domain", host.lower(), "doh", "mail server"))
+            for rtype in ("A", "AAAA"):
+                for ip in records.get(rtype, []):
+                    if ent.classify(str(ip)) == "ip":
+                        found.append(ent._entity("ip", str(ip), "doh", f"resolves to ({rtype})"))
+            entry = {"ok": not errors or bool(records), "class": "resolver", "cached_at": None,
+                     "data": {"records": records, "pivots": pivots, "errors": errors}, "error": None}
+            return self._envelope("ns_lookup", clean, target_type="domain", results={"dns": entry},
+                                  entities=ent.dedupe(found),
+                                  route={"mode": "tor-only", "passive_only": False, "tor_verified": True,
+                                         "fallback_used": False, "via": "Cloudflare DoH over Tor"},
+                                  cap=MAX_LIST_CAP)
+        return self._safe("ns_lookup", domain, run)
+
+    def _tor_fetch(self, url: str, max_bytes: int) -> dict[str, Any]:
+        """One GET through a verified Tor circuit.  Caller has already verified Tor."""
+        proxy = self.tor.proxy_url
+        if not str(proxy).startswith("socks5h://"):
+            raise RuntimeError("refusing: Tor proxy must be socks5h (remote DNS)")
+        session = requests.Session()
+        session.trust_env = False                      # env proxies / NO_PROXY can't apply
+        session.proxies = {"http": proxy, "https": proxy}
+        session.max_redirects = MAX_REDIRECTS
+        session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))  # never store/send cookies
+        try:
+            resp = session.get(url, headers=FETCH_HEADERS, timeout=FETCH_TIMEOUT, stream=True,
+                               allow_redirects=True, proxies={"http": proxy, "https": proxy})
+            digest = hashlib.sha256()
+            body = bytearray()
+            size = 0
+            truncated = False
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                room = max_bytes - size
+                if len(chunk) > room:
+                    chunk = chunk[:room]
+                    truncated = True
+                digest.update(chunk)
+                body.extend(chunk)
+                size += len(chunk)
+                if truncated:
+                    break
+            declared = resp.headers.get("content-length")
+            if declared and declared.isdigit() and int(declared) > size:
+                truncated = True
+            return {"response": resp, "body": bytes(body), "sha256": digest.hexdigest(),
+                    "size": size, "truncated": truncated}
+        finally:
+            session.close()
+
+    def _validate_fetch_url(self, url: str) -> tuple[str | None, str | None]:
+        clean = refang(str(url or "").strip())
+        if clean and "://" not in clean:
+            clean = f"https://{clean}"
+        parsed = urlparse(clean)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return None, "invalid_url: http(s) URLs only"
+        try:
+            ip = ipaddress.ip_address(parsed.hostname)
+            if not ip.is_global:
+                return None, "refused: non-public address"
+        except ValueError:
+            if parsed.hostname.lower() in ("localhost",) or parsed.hostname.lower().endswith((".local", ".internal", ".onion")):
+                return None, "refused: local/onion host"
+        if parsed.username or parsed.password:
+            return None, "refused: credentials in URL"
+        return clean, None
+
+    def active_fetch(self, url: str, max_bytes: int = DEFAULT_FETCH_BYTES, include_body: bool = False) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            clean, problem = self._validate_fetch_url(url)
+            if problem:
+                return self._envelope("active_fetch", url, error=problem, sent=False)
+            cap = max(1024, min(int(max_bytes or DEFAULT_FETCH_BYTES), MAX_FETCH_BYTES))
+            if not self._tor_ready():
+                return self._tor_unavailable("active_fetch", clean)
+            started = time.monotonic()
+            got = self._tor_fetch(clean, cap)
+            resp: requests.Response = got["response"]
+            text = got["body"].decode(resp.encoding or "utf-8", errors="replace")
+            ctype = resp.headers.get("content-type", "")
+            title = None
+            assets: list[str] = []
+            if "html" in ctype.lower() or text.lstrip()[:15].lower().startswith(("<!doctype", "<html")):
+                m = _TITLE_RE.search(text)
+                title = re.sub(r"\s+", " ", m.group(1)).strip()[:300] if m else None
+                for _tag, _attr, ref in _ASSET_RE.findall(text):
+                    ref = ref.strip()
+                    if ref.startswith(("data:", "javascript:", "mailto:", "#")):
+                        continue
+                    absolute = urljoin(resp.url, ref)
+                    if absolute not in assets:
+                        assets.append(absolute)
+            headers = {}
+            for k, v in resp.headers.items():
+                headers[k] = "[cookie value omitted]" if k.lower() == "set-cookie" else v
+            data = {
+                "requested_url": clean,
+                "final_url": resp.url,
+                "status_code": resp.status_code,
+                "redirects": [{"url": r.url, "status_code": r.status_code, "location": r.headers.get("location")}
+                              for r in resp.history],
+                "headers": headers,
+                "content_type": ctype,
+                "title": title,
+                "body_sha256": got["sha256"],
+                "body_bytes_read": got["size"],
+                "truncated": got["truncated"],
+                "sha256_scope": "first body_bytes_read bytes" if got["truncated"] else "full body",
+                "asset_urls": assets[:200],
+                "asset_url_count": len(assets),
+                "tor_challenge_suspected": StealthQueryEngine._looks_like_tor_challenge(resp),
+                "elapsed_seconds": round(time.monotonic() - started, 2),
+            }
+            if include_body and not got["truncated"] and got["size"] <= BODY_RETURN_LIMIT:
+                data["body"] = text
+            elif include_body:
+                data["body_omitted"] = f"body larger than {BODY_RETURN_LIMIT} bytes or truncated"
+            found = [ent._entity("url", a, "active_fetch", "asset referenced by page") for a in assets
+                     if ent.classify(a) == "url"]
+            host = urlparse(resp.url).hostname or ""
+            if host and host != urlparse(clean).hostname and ent.classify(host) in ("domain", "ip"):
+                found.append(ent._entity(ent.classify(host), host, "active_fetch", "redirect destination"))
+            warnings = []
+            if data["tor_challenge_suspected"]:
+                warnings.append("response looks like a Tor-exit challenge/WAF page, not the real content")
+            return self._envelope("active_fetch", clean, target_type="url",
+                                  results={"fetch": {"ok": True, "class": "active-target", "cached_at": None,
+                                                     "data": data, "error": None}},
+                                  entities=ent.dedupe(found), warnings=warnings, sent=True, cap=MAX_LIST_CAP,
+                                  route={"mode": "tor-only", "passive_only": False, "tor_verified": True,
+                                         "fallback_used": False})
+        return self._safe("active_fetch", url, run)
+
+    def asset_hash(self, url: str, max_bytes: int = ASSET_MAX_BYTES) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            clean, problem = self._validate_fetch_url(url)
+            if problem:
+                return self._envelope("asset_hash", url, error=problem, sent=False)
+            cap = max(1024, min(int(max_bytes or ASSET_MAX_BYTES), ASSET_MAX_BYTES))
+            if not self._tor_ready():
+                return self._tor_unavailable("asset_hash", clean)
+            got = self._tor_fetch(clean, cap)
+            resp = got["response"]
+            data = {"requested_url": clean, "final_url": resp.url, "status_code": resp.status_code,
+                    "content_type": resp.headers.get("content-type", ""), "sha256": got["sha256"],
+                    "size": got["size"], "truncated": got["truncated"],
+                    "sha256_scope": "first size bytes (truncated)" if got["truncated"] else "full content"}
+            return self._envelope("asset_hash", clean, target_type="url",
+                                  results={"asset": {"ok": True, "class": "active-target", "cached_at": None,
+                                                     "data": data, "error": None}},
+                                  entities=[ent._entity("hash", got["sha256"], "asset_hash", f"sha256 of {clean}")]
+                                  if not got["truncated"] else [],
+                                  sent=True, route={"mode": "tor-only", "passive_only": False, "tor_verified": True,
+                                                    "fallback_used": False})
+        return self._safe("asset_hash", url, run)
+
+
+def _host(value: str) -> str:
+    text = str(value or "").strip()
+    if "://" in text:
+        return (urlparse(text).hostname or "").lower()
+    return text.split("/", 1)[0].lower().rstrip(".")

@@ -1,0 +1,232 @@
+"""Normalize provider payloads into a flat list of observed entities.
+
+Each entity is one observation with its provenance, the unit the future case
+store ingests:
+
+    {"type": "ip" | "domain" | "url" | "asn" | "email" | "hash",
+     "value": "...", "source": "<provider>", "relation": "<how it relates>",
+     "first_seen": "...", "last_seen": "...", "link": "..."}
+
+Extraction is deliberately conservative: known payload fields per provider
+plus a few generic record shapes.  Unknown fields are left in `data`; nothing
+is guessed from free text except indicator-shaped strings in list fields that
+are known to hold indicators.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from typing import Any, Iterable
+
+_DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$", re.I)
+_LEADING_TOKEN_RE = re.compile(r"^\s*([^\s,;()]+)")
+_DATE_RANGE_RE = re.compile(r"\((\d{4}-\d{2}-\d{2})(?:\.\.(\d{4}-\d{2}-\d{2}))?")
+_HASH_RE = re.compile(r"^(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64})$", re.I)
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$", re.I)
+
+# Provider list fields that hold indicators (value strings, possibly with a
+# trailing "(first..last, hits=n)" annotation) -> relation label.
+_LIST_FIELDS: dict[str, str] = {
+    "reverseip_domains": "co-hosted (reverse IP)",
+    "reverse_ns_domains": "shares nameserver",
+    "reverse_mx_domains": "shares mail server",
+    "reverse_whois_domains": "same registrant (reverse WHOIS)",
+    "subdomains": "subdomain",
+    "notable_subdomains": "subdomain (archived)",
+    "hostnames": "hostname",
+    "reverse_dns_hostnames": "reverse DNS",
+    "resolved_ips": "resolves to",
+    "a_records": "resolves to (A)",
+    "current_a_records": "resolves to (A)",
+    "ip_history": "historical A record",
+    "abuse_contacts": "abuse contact",
+    "a_hosts": "DNS host",
+    "ns_hosts": "nameserver",
+    "mx_hosts": "mail server",
+}
+
+
+def classify(value: str) -> str | None:
+    text = str(value or "").strip().rstrip(".")
+    if not text:
+        return None
+    if text.lower().startswith(("http://", "https://")):
+        return "url"
+    if re.fullmatch(r"(?i)AS\d{1,10}", text):
+        return "asn"
+    try:
+        ipaddress.ip_address(text)
+        return "ip"
+    except ValueError:
+        pass
+    if _EMAIL_RE.match(text):
+        return "email"
+    if _HASH_RE.match(text):
+        return "hash"
+    if _DOMAIN_RE.match(text):
+        return "domain"
+    return None
+
+
+def _entity(etype: str, value: str, source: str, relation: str, **extra: Any) -> dict[str, Any]:
+    out = {"type": etype, "value": value.rstrip(".") if etype == "domain" else value,
+           "source": source, "relation": relation}
+    for key in ("first_seen", "last_seen", "link", "count"):
+        if extra.get(key) not in (None, ""):
+            out[key] = extra[key]
+    return out
+
+
+def _from_string_item(item: str, source: str, relation: str) -> dict[str, Any] | None:
+    match = _LEADING_TOKEN_RE.match(str(item))
+    if not match:
+        return None
+    token = match.group(1).rstrip(".")
+    etype = classify(token)
+    if not etype:
+        return None
+    first = last = None
+    dates = _DATE_RANGE_RE.search(str(item))
+    if dates:
+        first = dates.group(1)
+        last = dates.group(2) or dates.group(1)
+    return _entity(etype, token, source, relation, first_seen=first, last_seen=last)
+
+
+def _rrset_entities(rows: Iterable[Any], source: str) -> list[dict[str, Any]]:
+    """DNSDB-style rows: {rrname, rrtype, rdata[], first_seen, last_seen, count}."""
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rrname = str(row.get("rrname") or "").strip().rstrip(".")
+        rrtype = str(row.get("rrtype") or "").upper()
+        seen = {"first_seen": row.get("first_seen"), "last_seen": row.get("last_seen"), "count": row.get("count")}
+        if rrname and classify(rrname) == "domain":
+            out.append(_entity("domain", rrname, source, f"passive DNS name ({rrtype or '?'})", **seen))
+        rdata = row.get("rdata")
+        values = rdata if isinstance(rdata, list) else [rdata]
+        for value in values:
+            token = str(value or "").strip().rstrip(".")
+            etype = classify(token)
+            if etype in ("ip", "domain"):
+                out.append(_entity(etype, token, source, f"{rrname} {rrtype}".strip(), **seen))
+    return out
+
+
+def _typed_value_rows(rows: Iterable[Any], source: str) -> list[dict[str, Any]]:
+    """Validin-style rows: {type, value, first_seen, last_seen}."""
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        value = str(row.get("value") or "").strip().rstrip(".")
+        etype = classify(value)
+        if etype:
+            out.append(_entity(etype, value, source, f"DNS history ({row.get('type') or '?'})",
+                               first_seen=row.get("first_seen"), last_seen=row.get("last_seen")))
+    return out
+
+
+def _scan_rows(rows: Iterable[Any], source: str) -> list[dict[str, Any]]:
+    """urlscan recent_scans: {time, ip, domain, url, uuid, result_url}."""
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        link = row.get("result_url")
+        when = row.get("time")
+        for key, relation in (("domain", "scanned page domain"), ("ip", "scanned page IP"), ("url", "scanned URL")):
+            value = str(row.get(key) or "").strip()
+            etype = classify(value)
+            if etype:
+                out.append(_entity(etype, value, source, relation, first_seen=when, last_seen=when, link=link))
+    return out
+
+
+def extract(source: str, payload: Any, exclude: Iterable[str] = ()) -> list[dict[str, Any]]:
+    """Entities observed in one provider payload (deduplicated, target excluded)."""
+    if not isinstance(payload, dict) or payload.get("error"):
+        return []
+    found: list[dict[str, Any]] = []
+    for key in ("rrsets", "subdomain_rrsets", "rdata_records"):
+        rows = payload.get(key)
+        if isinstance(rows, list):
+            found.extend(_rrset_entities(rows, source))
+    for key in ("history", "resolved_domains", "nameserver_for"):
+        rows = payload.get(key)
+        if isinstance(rows, list):
+            found.extend(_typed_value_rows(rows, source))
+    if isinstance(payload.get("recent_scans"), list):
+        found.extend(_scan_rows(payload["recent_scans"], source))
+    for key, relation in _LIST_FIELDS.items():
+        rows = payload.get(key)
+        if not isinstance(rows, list):
+            continue
+        for item in rows:
+            if isinstance(item, str):
+                ent = _from_string_item(item, source, relation)
+                if ent:
+                    found.append(ent)
+            elif isinstance(item, dict):
+                for field in ("ip", "ip_str", "domain", "hostname", "host", "value", "name"):
+                    value = str(item.get(field) or "").strip()
+                    etype = classify(value)
+                    if etype:
+                        found.append(_entity(etype, value, source, relation,
+                                             first_seen=item.get("first_seen"), last_seen=item.get("last_seen")))
+                        break
+    for key, relation in (("asn", "announced by"), ("registrant_email", "registrant email"), ("abuse_email", "abuse contact")):
+        value = str(payload.get(key) or "").strip()
+        if key == "asn" and value.isdigit():
+            value = f"AS{value}"
+        etype = classify(value)
+        if etype:
+            found.append(_entity(etype, value, source, relation))
+    return dedupe(found, exclude)
+
+
+def dedupe(items: Iterable[dict[str, Any]], exclude: Iterable[str] = ()) -> list[dict[str, Any]]:
+    skip = {str(x).strip().rstrip(".").lower() for x in exclude if x}
+    seen: dict[tuple, dict[str, Any]] = {}
+    for ent in items:
+        value = str(ent.get("value", "")).lower()
+        if value in skip:
+            continue
+        key = (ent.get("type"), value, ent.get("source"), ent.get("relation"))
+        prev = seen.get(key)
+        if prev is None:
+            seen[key] = ent
+            continue
+        # Same observation from several rows: widen the seen window.
+        for field, pick in (("first_seen", min), ("last_seen", max)):
+            values = [v for v in (prev.get(field), ent.get(field)) if v]
+            if values:
+                prev[field] = pick(str(v) for v in values)
+    return list(seen.values())
+
+
+# ---------------------------------------------------------------------------
+# Defanging
+# ---------------------------------------------------------------------------
+
+def defang(value: str) -> str:
+    """hxxp(s):// scheme, [.] for dots, [:] for IPv6 colons — reversed by utils.refang."""
+    text = str(value)
+    if text.lower().startswith("http"):
+        text = "hxxp" + text[4:]
+    if classify(text) == "ip" and "." not in text:
+        return text.replace(":", "[:]")
+    return text.replace(".", "[.]")
+
+
+def defang_obj(obj: Any) -> Any:
+    """Defang every string that is exactly an indicator (IP, domain, URL, email)."""
+    if isinstance(obj, str):
+        return defang(obj) if classify(obj) in ("ip", "domain", "url", "email") else obj
+    if isinstance(obj, dict):
+        return {k: defang_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [defang_obj(v) for v in obj]
+    return obj

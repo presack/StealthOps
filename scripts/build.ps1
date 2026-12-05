@@ -44,7 +44,14 @@ $pyiArgs = @(
     "--collect-submodules", "uvicorn",
     "--collect-submodules", "fastapi",
     "--collect-submodules", "starlette",
-    "--hidden-import", "_version"
+    "--collect-submodules", "mcp.server",
+    "--collect-submodules", "mcp.shared",
+    "--collect-submodules", "mcp.types",
+    "--collect-submodules", "mcp.os",
+    "--collect-submodules", "mcp_types",
+    "--hidden-import", "_version",
+    "--hidden-import", "mcp_server",
+    "--add-data", "$(Join-Path $ProjectRoot 'resources');resources"
 )
 if (Test-Path $TorVendor) {
     Write-Host "Bundling Tor runtime from $TorVendor"

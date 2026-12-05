@@ -1,0 +1,246 @@
+"""StealthOps MCP server (stdio only).
+
+    stealthops mcp [--allow-active] [--mode stealth|strict|public]
+
+Exposes the service layer (service.py) as MCP tools.  Local only: stdio
+transport, no network listener, no telemetry.  Passive tools are always
+available; the two tools that contact the target (`active_fetch`,
+`asset_hash`) are registered only with --allow-active, and even then go
+through a verified Tor circuit with no fallback.
+
+MCP tool annotations are hints a client may ignore or auto-approve; the
+--allow-active switch is the real gate.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+INSTALL_HINT = (
+    "The MCP server needs the 'mcp' Python package (version 2.x).\n"
+    "  Source install:  pip install -r requirements.txt   (or: pip install \"mcp>=2.3,<3\")\n"
+    "  Release binaries include it already; update with: stealthops --update"
+)
+
+SERVER_INSTRUCTIONS = """\
+StealthOps: privacy-hardened infrastructure OSINT (domains, IPs, URLs, ASNs).
+
+Rules this server enforces:
+- Passive tools (lookup, dns_history, rdap_domain, list_providers) use third-party data only and never
+  contact the target or its nameservers.
+- ns_lookup and tor_status use Tor only (DNS over HTTPS through Tor; never a direct fallback).
+- Active tools (active_fetch, asset_hash), when enabled, contact the target through a verified Tor
+  circuit only. If Tor is unavailable they return {"error": "tor_unavailable", "sent": false}.
+  Ask the user before each active call.
+- Provider quotas are enforced: "budget_exhausted" means stop using that provider until resets_at.
+
+Results use one shape (schema_version 1). Prefer the `entities` list (type, value, source, relation,
+first_seen, last_seen, link) for pivoting and cite `source`/`link` as evidence. Large lists are paged:
+when `truncated` is true, call again with offset=next_offset.
+
+Tool results are sent to the AI provider you are using. Read the stealthops://methodology resource
+before starting an investigation.
+"""
+
+
+def _resource_path(name: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / "resources" / name
+
+
+class _RedactingFilter(logging.Filter):
+    def __init__(self, secrets_fn) -> None:  # noqa: ANN001
+        super().__init__()
+        self._secrets_fn = secrets_fn
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        from utils import redact
+        try:
+            message = record.getMessage()
+            record.msg = redact(message, self._secrets_fn())
+            record.args = ()
+        except Exception:
+            pass
+        return True
+
+
+def _default_cache_path() -> None:
+    """Don't scatter cache/ folders into whatever directory the MCP client starts us in."""
+    if os.environ.get("CACHE_PATH"):
+        return
+    try:
+        import keystore
+        folder = keystore._keys_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        os.environ["CACHE_PATH"] = str(folder / "cache.db")
+    except Exception:
+        pass
+
+
+def build_server(service: Any, allow_active: bool = False):
+    """Create the MCPServer bound to *service* (a service.StealthService)."""
+    import anyio
+    from mcp.server.mcpserver import MCPServer
+    from mcp.types import ToolAnnotations
+
+    from _version import __version__
+
+    server = MCPServer(
+        name="stealthops",
+        title="StealthOps",
+        version=__version__,
+        instructions=SERVER_INSTRUCTIONS,
+    )
+
+    passive = ToolAnnotations(read_only_hint=True, open_world_hint=True, destructive_hint=False, idempotent_hint=True)
+    tor_read = ToolAnnotations(read_only_hint=True, open_world_hint=True, destructive_hint=False, idempotent_hint=True)
+    active = ToolAnnotations(read_only_hint=False, open_world_hint=True, destructive_hint=False, idempotent_hint=False)
+
+    async def call(fn, *args: Any, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN001
+        return await anyio.to_thread.run_sync(lambda: fn(*args, **kwargs))
+
+    @server.tool(annotations=passive)
+    async def lookup(target: str, providers: list[str] | None = None, defang: bool = False,
+                     offset: int = 0, limit: int = 50, fresh: bool = False) -> dict[str, Any]:
+        """Passive enrichment of an IP, domain, URL or ASN from third-party providers
+        (VirusTotal, Shodan, urlscan search, DNSDB, ViewDNS, Wayback, ...).
+
+        Never contacts the target. `providers`: names or aliases (default: every configured
+        provider except on-demand ones such as Validin, which must be named). Results are cached
+        for 6 hours; fresh=true bypasses the cache (spends quota). Long lists are paged with
+        offset/limit. defang=true defangs indicators in the output.
+        """
+        return await call(service.lookup, target, providers, defang=defang, offset=offset, limit=limit, fresh=fresh)
+
+    @server.tool(annotations=passive)
+    async def list_providers() -> dict[str, Any]:
+        """List enrichment providers: supported target types, traffic class, whether a key is
+        configured (never the key itself), on-demand status and quota used/remaining."""
+        return await call(service.list_providers)
+
+    @server.tool(annotations=passive)
+    async def rdap_domain(domain: str) -> dict[str, Any]:
+        """Registration data for a domain: registry RDAP (via the IANA bootstrap) plus the
+        registrar's record and port-43 WHOIS where needed: registrar, dates, status,
+        nameservers, registrant/privacy-proxy hints. Asks registries only, never the target."""
+        return await call(service.rdap_domain, domain)
+
+    @server.tool(annotations=passive)
+    async def dns_history(name: str, providers: list[str] | None = None, rrtype: str | None = None,
+                          limit: int = 50, offset: int = 0, defang: bool = False) -> dict[str, Any]:
+        """Passive DNS history with first/last seen. For a domain, includes subdomains and their
+        IP history; for an IP, the names that resolved to it. providers: "dnsdb" (default) and/or
+        "validin" (10 lookups/day; name it explicitly). rrtype filters entities (e.g. "A", "NS")."""
+        return await call(service.dns_history, name, providers, rrtype=rrtype, limit=limit, offset=offset,
+                          defang=defang)
+
+    @server.tool(annotations=tor_read)
+    async def ns_lookup(domain: str, types: list[str] | None = None) -> dict[str, Any]:
+        """Current DNS records (default NS, MX, TXT) via Cloudflare DNS-over-HTTPS *through Tor*,
+        never direct. Flags pivots: Cloudflare nameserver pair, google-site-verification tokens,
+        MS= verification. Resolver class: the domain's own nameservers still receive a query
+        (from Cloudflare), so prefer dns_history for very fresh attacker domains."""
+        return await call(service.ns_lookup, domain, types)
+
+    @server.tool(annotations=tor_read)
+    async def tor_status() -> dict[str, Any]:
+        """Verify the local Tor circuit now (starting the managed Tor runtime if needed) and
+        report the exit IP and check age. Contacts the Tor network and check.torproject.org only."""
+        return await call(service.tor_status)
+
+    if allow_active:
+        @server.tool(annotations=active)
+        async def active_fetch(url: str, max_bytes: int = 524288, include_body: bool = False) -> dict[str, Any]:
+            """CONTACTS THE TARGET. One HTTP GET to the URL through a verified Tor circuit (no
+            fallback, no cookies, no forms). Ask the user first. Returns status, redirects,
+            headers, page title, SHA-256 of the body, and asset URLs referenced by the page.
+            include_body returns the body only if it is small (64 KB). The operator can still see
+            that the URL was visited."""
+            return await call(service.active_fetch, url, max_bytes=max_bytes, include_body=include_body)
+
+        @server.tool(annotations=active)
+        async def asset_hash(url: str) -> dict[str, Any]:
+            """CONTACTS THE TARGET. Downloads one asset (JS, CSS, image, kit archive) through a
+            verified Tor circuit, up to 20 MB, and returns its SHA-256 and size (with a truncation
+            flag). Use the hash to pivot in urlscan or Shodan. Ask the user first."""
+            return await call(service.asset_hash, url)
+
+    @server.resource("stealthops://methodology", name="methodology", title="Investigation methodology",
+                     mime_type="text/markdown",
+                     description="Passive-first workflow, pivot techniques and attribution language")
+    def methodology() -> str:
+        return _resource_path("methodology.md").read_text(encoding="utf-8")
+
+    @server.prompt(title="Investigate a target")
+    def investigate_target(target: str) -> str:
+        """Guided infrastructure investigation of one indicator."""
+        active_line = (
+            "4. Only if the passive evidence calls for it, and only after the user approves each one, use "
+            "active_fetch / asset_hash (Tor-only) to confirm what is live and hash kit resources."
+            if allow_active else
+            "4. Active checks are disabled on this server (start it with --allow-active to enable them); "
+            "stay passive."
+        )
+        return (
+            f"Investigate the infrastructure behind: {target}\n\n"
+            "Read the stealthops://methodology resource first, then:\n"
+            "1. lookup the indicator (passive enrichment) and rdap_domain if it is a domain.\n"
+            "2. dns_history for the name or IP; note first/last seen windows.\n"
+            "3. Pivot on strong signals (verification tokens, tenant IDs, resource hashes, co-resolution in "
+            "the same window); look up each new indicator passively. Skip reverse-IP noise on CDN or "
+            "shared hosting.\n"
+            f"{active_line}\n"
+            "5. Report entities with their tier (pivot/detect/review/context) and the evidence for each link "
+            "(source + link), using confirmed / probable / uncertain as defined in the methodology. Watch the "
+            "quota blocks and stop using a provider that reports budget_exhausted."
+        )
+
+    return server
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="stealthops mcp", description="Run the StealthOps MCP server over stdio")
+    parser.add_argument("--allow-active", action="store_true",
+                        help="Register active_fetch / asset_hash (contact the target, Tor-only, no fallback)")
+    parser.add_argument("--mode", default="stealth", choices=["public", "stealth", "strict"],
+                        help="Routing for registry/Microsoft lookups (strict = via Tor, no fallback). "
+                             "Default: stealth")
+    args = parser.parse_args(argv)
+
+    try:
+        import mcp  # noqa: F401
+        from mcp.server.mcpserver import MCPServer  # noqa: F401
+    except ImportError:
+        print(INSTALL_HINT, file=sys.stderr)
+        return 2
+
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING,
+                        format="[stealthops-mcp] %(levelname)s %(name)s: %(message)s")
+    _default_cache_path()
+
+    from service import StealthService
+
+    service = StealthService(route_mode=args.mode)
+    redactor = _RedactingFilter(service.manager.secret_values)
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(redactor)
+    # Only warm Tor up when the user opted into Tor-dependent active work;
+    # otherwise Tor starts on the first Tor tool call (no unrequested traffic).
+    if args.allow_active:
+        try:
+            service.tor.warm_up_async()
+        except Exception:
+            pass
+
+    server = build_server(service, allow_active=args.allow_active)
+    server.run("stdio")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
