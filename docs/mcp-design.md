@@ -1,6 +1,6 @@
 # StealthOps MCP server: design note
 
-Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). v1.1.24 adds `urlscan_search`, tracker/contact extraction and AbuseIPDB report comments. v1.1.25: evidence files + page flags. v1.1.26: noise detection (F) + research-instance retest fixes. Next, wildcard/CDN noise detection, the remaining C2 tools, the case store.
+Status: Phase 1 released in v1.1.22. Phases 2-3 (service layer, budgets, MCP C1) plus the first field-test fixes ship in v1.1.23 (2026-12-05). v1.1.24 adds `urlscan_search`, tracker/contact extraction and AbuseIPDB report comments. v1.1.25: evidence files + page flags. v1.1.26: noise detection (F) + research-instance retest fixes. v1.1.27: OTX overhaul + urlscan tracker-ID search. Next, wildcard/CDN noise detection, the remaining C2 tools, the case store.
 
 Implementation notes that differ from the draft:
 - MCP SDK 2.x renamed FastMCP to `MCPServer` (`mcp.server.mcpserver`); the server targets that API.
@@ -188,6 +188,11 @@ From the first live investigation:
 - **Partial providers:** a provider error with list data is `ok: true, partial: true` with `partial_errors.error`; `entities.extract` no longer drops payloads that carry `error`. ViewDNS domain WHOIS failure is `partial_whois_error`, and `error` only when no sub-call returned data.
 - **Benign scanners:** GreyNoise `classification: benign` → risk low; `noise.known_benign_scanner` (+ reason) and a warning.
 - **AbuseIPDB:** comments grouped by `comment_pattern()` (IPs/times/numbers/reporter-tool URLs replaced), sorted by `times_reported`; reporter-tool URLs from comments tagged `noise=reporter_tool`.
+
+## v1.1.27
+
+- **OTX** (`otx.py` rewritten): `/general` caps pulses at 50 (`count` = 50 even with `limit`), so `pulse_count_capped` + `pulse_count_display: "50+"`, plus one `/search/pulses` call for `pulse_search_hits` (full-text, approximate). Pulses deduped by name (`copies`), ranked curated → non-aggregator → subscribers; each carries id, link, author, dates, TLP, adversary, malware families, ATT&CK IDs, tags, counts, `curated`, `aggregator`. `pulse_authors` / `distinct_authors` expose author concentration. `related_adversaries` / `related_malware_families`, `validation`, `false_positive_reports`. Risk: reputation < 0 → high; any curated pulse → medium; else low + `risk_note`. Geo renamed `otx_*`; `noise.geo_disagreement` when OTX's ASN differs from other providers. Timeout (6, 20) with one retry. Entities type `pulse` (aggregators tagged `noise=aggregator_pulse`).
+- **urlscan tracker IDs** (verified live): bare IDs, quoted IDs, `page.url:` and `hash:` find nothing; `text.content` / `request.url` are paid-plan fields (403); `filename:"js?id=G-…"` / `filename:"gtm.js?id=GTM-…"` work. `extract.urlscan_tracker_query()` maps IDs to queries; trackers carry `urlscan_query`; `urlscan_search` rewrites bare G-/AW-/GTM- IDs (`query_rewritten_from`) and warns on zero-hit tracker-shaped queries.
 
 ## Open items
 - **Validin licence:** MCP use by you personally fits the single-user licence. Validin stays `personal_only`, so it is unavailable when SERVER_MODE or TRAINING_MODE is set.

@@ -198,9 +198,10 @@ def flatten_result(target: str, result: dict) -> dict[str, str]:
     # AlienVault OTX (IP + domain — threat feed pulse count)
     otx = providers.get("otx") or {}
     if otx and not otx.get("error") and not otx.get("unsupported_target_type"):
-        count = otx.get("pulse_count")
+        count = otx.get("pulse_count_display") or otx.get("pulse_count")
         if count is not None:
-            row["OTX Pulses"] = str(count)
+            curated = otx.get("curated_pulse_count")
+            row["OTX Pulses"] = f"{count} ({curated} curated)" if curated is not None else str(count)
 
     # BGPView (ASN only — prefix count signals network size)
     bgpview = providers.get("bgpview") or {}

@@ -274,7 +274,7 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 |---|---|---|
 | `lookup` | Passive enrichment from every configured provider (Validin only when named) | providers only |
 | `dns_history` | DNSDB / Validin passive DNS with first/last seen, including subdomains | providers only |
-| `urlscan_search` | Search urlscan.io's index of existing scans (`domain:`, `page.ip:`, `hash:`, `page.title:` ...), paged with a cursor; never submits a scan | urlscan.io only |
+| `urlscan_search` | Search urlscan.io's index of existing scans (`domain:`, `page.ip:`, `hash:`, `page.title:` ...), paged with a cursor; bare GA4/GTM/Google Ads IDs are rewritten to the `filename:` query that finds sites loading them; never submits a scan | urlscan.io only |
 | `rdap_domain` | Registry + registrar RDAP and WHOIS in one normalized schema (ISO dates, emails, privacy-proxy ID); registrable domain from the bundled Public Suffix List, so `name.com.de` / `name.us.com` go to their own registry | registries only (via Tor with `--mode strict`) |
 | `list_providers` | Providers, traffic class, key configured yes/no, quota used/remaining | nothing |
 | `ns_lookup` | Current NS/MX/TXT via DNS-over-HTTPS **through Tor**; flags Cloudflare NS pairs and verification tokens | Tor → Cloudflare DNS |

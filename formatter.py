@@ -836,6 +836,54 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             if not full and len(comments) > len(shown):
                 lines.append(f"  ... (+{len(comments) - len(shown)} more; use 'full')")
 
+    def otx_render(provider: str, payload: dict, lines: list[str], use_color: bool) -> None:
+        lines.append(provider_header(provider, use_color))
+        append_summary(payload, lines)
+        if payload.get("error"):
+            lines.append(f"- error: {payload.get('error')}")
+            return
+        risk_level = str(payload.get("risk_level", "low"))
+        sev = "high" if risk_level == "high" else ("medium" if risk_level == "medium" else "low")
+        lines.append(f"- risk_level: {color_severity(risk_level, sev, use_color)}")
+        if payload.get("risk_note"):
+            lines.append(f"- note: {payload['risk_note']}")
+        count = payload.get("pulse_count_display") or payload.get("pulse_count")
+        cap = " (API returns at most 50)" if payload.get("pulse_count_capped") else ""
+        lines.append(f"- pulses: {count}{cap}; distinct {payload.get('distinct_pulses', 0)}, "
+                     f"curated {payload.get('curated_pulse_count', 0)}, aggregators {payload.get('aggregator_pulse_count', 0)}")
+        if payload.get("pulse_authors"):
+            lines.append(f"- pulse authors ({payload.get('distinct_authors')}): "
+                         + ", ".join(f"{a} x{n}" for a, n in payload["pulse_authors"].items()))
+        if payload.get("pulse_search_hits") is not None:
+            lines.append(f"- pulse search hits (approximate): {payload['pulse_search_hits']}")
+        for key in ("reputation", "otx_country_name", "otx_asn", "otx_city"):
+            if payload.get(key) not in (None, "", []):
+                lines.append(f"- {key}: {payload[key]}")
+        for key in ("related_adversaries", "related_malware_families", "validation"):
+            values = payload.get(key) or []
+            if values:
+                shown = values if full else values[:6]
+                more = f" (+{len(values) - len(shown)} more)" if len(values) > len(shown) else ""
+                lines.append(f"- {key}: {', '.join(str(v) for v in shown)}{more}")
+        if payload.get("false_positive_reports"):
+            lines.append(f"- false_positive_reports: {payload['false_positive_reports']}")
+        pulses = payload.get("pulses") or []
+        if pulses:
+            shown = pulses if full else pulses[:5]
+            lines.append(f"- top pulses (curated first):")
+            for p in shown:
+                bits = [str(p.get("created") or "")[:10], p.get("author") or "?"]
+                if p.get("malware_families"):
+                    bits.append("malware: " + ", ".join(p["malware_families"][:3]))
+                if p.get("adversary"):
+                    bits.append(f"adversary: {p['adversary']}")
+                if p.get("aggregator"):
+                    bits.append("aggregator")
+                copies = f" x{p['copies']}" if (p.get("copies") or 1) > 1 else ""
+                lines.append(f"  {p.get('name')}{copies} [{'; '.join(bits)}] {p.get('link') or ''}")
+            if not full and len(pulses) > len(shown):
+                lines.append(f"  ... (+{len(pulses) - len(shown)} more; use 'full')")
+
     def greynoise_render(provider: str, payload: dict, lines: list[str], use_color: bool) -> None:
         lines.append(provider_header(provider, use_color))
         append_summary(payload, lines)
@@ -1259,6 +1307,7 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             "mxtoolbox": mxtoolbox_render,
             "spur": spur_render,
             "abuseipdb": abuseipdb_render,
+            "otx": otx_render,
             "greynoise": greynoise_render,
             "dnsdumpster": dnsdumpster_render,
             "dnsdb": dnsdb_render,

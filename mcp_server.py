@@ -159,8 +159,11 @@ def build_server(service: Any, allow_active: bool = False):
                              fresh: bool = False) -> dict[str, Any]:
         """Search urlscan.io's index of EXISTING scans (never submits a scan, never contacts the
         target). Query syntax examples: domain:example.com, page.ip:1.2.3.4, hash:<sha256 of a
-        resource>, page.title:"Sign in", page.asn:AS13335, date:>now-30d. limit up to 100; when
-        `next_cursor` is set, call again with cursor=next_cursor for the next page."""
+        resource>, page.title:"Sign in", page.asn:AS13335, date:>now-30d. Tracker IDs: a bare ID
+        matches nothing, so G-/AW-/GTM- IDs are rewritten to filename:"js?id=G-..." /
+        filename:"gtm.js?id=GTM-..." (scans whose pages loaded that tag); active_fetch trackers
+        carry a ready `urlscan_query`. limit up to 100; when `next_cursor` is set, call again with
+        cursor=next_cursor for the next page."""
         return await call(service.urlscan_search, query, limit=limit, cursor=cursor, defang=defang, fresh=fresh)
 
     @server.tool(annotations=tor_read)

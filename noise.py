@@ -194,6 +194,12 @@ def assess(target: str, target_type: str, results: dict[str, Any]) -> dict[str, 
         out["shared_infrastructure"] = bool(reason)
         out["shared_infrastructure_reason"] = reason
         out["co_hosted_domains"] = co_hosted or None
+        otx = (results.get("otx") or {}).get("data") or {}
+        otx_asn = re.match(r"(?i)\s*AS(\d+)", str(otx.get("otx_asn") or "")) if isinstance(otx, dict) else None
+        if otx_asn and asn is not None and int(otx_asn.group(1)) != asn:
+            out["geo_disagreement"] = (f"OTX says {otx.get('otx_asn')}, other providers say AS{asn}"
+                                       + (f" {re.sub(r'(?i)^AS\d+\s*', '', owner)}" if owner else "")
+                                       + ": OTX's geolocation is its own view")
         gn = (results.get("greynoise") or {}).get("data") or {}
         if isinstance(gn, dict) and str(gn.get("classification") or "").lower() == "benign":
             out["known_benign_scanner"] = True

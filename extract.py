@@ -80,7 +80,11 @@ def find_trackers(text: Any) -> list[dict[str, str]]:
             if not value or (kind, value) in seen:
                 continue
             seen.add((kind, value))
-            out.append({"kind": kind, "label": label, "value": value})
+            item = {"kind": kind, "label": label, "value": value}
+            query, _verified = urlscan_tracker_query(value)
+            if query:
+                item["urlscan_query"] = query  # pivot: other sites loading the same ID
+            out.append(item)
     return out
 
 
@@ -201,3 +205,30 @@ def page_flags(page: Any) -> dict[str, Any]:
         "noscript_decoy_suspected": bool(noscript_signals),
         "noscript_signals": noscript_signals,
     }
+
+
+# ---------------------------------------------------------------------------
+# urlscan pivots for tracker IDs
+# ---------------------------------------------------------------------------
+# urlscan's search doesn't match a bare tracker ID (and text.content /
+# request.url are paid-plan fields), but `filename:` covers the query string of
+# the script request that carries the ID.  Verified live 2026-12-05 for GA4
+# (gtag/js?id=G-...) and GTM (gtm.js?id=GTM-...); Google Ads IDs load through
+# the same gtag/js URL.  AdSense is the documented loader pattern, unverified.
+_URLSCAN_TRACKER_QUERIES: tuple[tuple[re.Pattern[str], str, bool], ...] = (
+    (re.compile(r"^(G-[A-Z0-9]{6,12})$"), 'filename:"js?id={}"', True),
+    (re.compile(r"^(AW-\d{6,12})$"), 'filename:"js?id={}"', True),
+    (re.compile(r"^(GTM-[A-Z0-9]{4,9})$"), 'filename:"gtm.js?id={}"', True),
+    (re.compile(r"^(ca-pub-\d{10,20})$"), 'filename:"adsbygoogle.js?client={}"', False),
+)
+TRACKER_SHAPED = re.compile(r"^(?:G-[A-Z0-9]{6,12}|AW-\d{6,12}|GTM-[A-Z0-9]{4,9}|UA-\d{4,10}-\d{1,4}|ca-pub-\d{10,20}|\d{12,17})$")
+
+
+def urlscan_tracker_query(value: str) -> tuple[str | None, bool]:
+    """(urlscan query that finds scans loading this tracker ID, verified?) or (None, False)."""
+    text = str(value or "").strip()
+    for pattern, template, verified in _URLSCAN_TRACKER_QUERIES:
+        m = pattern.match(text)
+        if m:
+            return template.format(m.group(1)), verified
+    return None, False

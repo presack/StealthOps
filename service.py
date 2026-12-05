@@ -38,7 +38,7 @@ import cache
 import entities as ent
 import evidence
 import noise
-from extract import find_contacts, find_trackers, page_flags
+from extract import TRACKER_SHAPED, find_contacts, find_trackers, page_flags, urlscan_tracker_query
 from core_ops import COLLECTOR_TRAFFIC_CLASSES, QueryConfig, StealthQueryEngine, normalize_route_mode
 from enrichment.manager import (
     PROVIDER_ALIASES,
@@ -465,6 +465,8 @@ class StealthService:
             if noise_block.get("wildcard_dns_suspected"):
                 warnings.append("wildcard DNS suspected: subdomain->IP links and random-label names are tagged "
                                 "noise=wildcard_dns_suspected and listed last; evidence in noise.wildcard_evidence")
+            if noise_block.get("geo_disagreement"):
+                warnings.append(f"ASN disagreement: {noise_block['geo_disagreement']}")
             if noise_block.get("known_benign_scanner"):
                 warnings.append(f"known benign scanner ({noise_block['known_benign_scanner_reason']}): abuse "
                                 "reports and scan activity are expected for research scanners; not a threat actor")
@@ -518,6 +520,10 @@ class StealthService:
                 return self._envelope("urlscan_search", query, error="empty_query")
             if len(q) > 1000:
                 return self._envelope("urlscan_search", q[:80], error="query_too_long")
+            original = q
+            rewritten, verified = urlscan_tracker_query(q)
+            if rewritten:
+                q = rewritten  # a bare tracker ID never matches; filename: does
             reason = self._skip_reason("urlscan", "domain")
             if reason:
                 return self._envelope("urlscan_search", q, error=reason)
@@ -559,12 +565,22 @@ class StealthService:
             entry = {"ok": not error, "class": "passive-third-party", "cached_at": cached_at,
                      "data": payload, "error": error}
             warnings = [f"urlscan: {error}"] if error else []
+            extra: dict[str, Any] = {}
+            if rewritten:
+                extra["query_rewritten_from"] = original
+                warnings.append(f"bare tracker ID rewritten to {q!r} (urlscan matches tracker IDs only through the "
+                                f"script URL that loads them){'' if verified else '; this pattern is unverified'}")
+            elif TRACKER_SHAPED.match(original) and not error and not payload.get("total"):
+                warnings.append("tracker-shaped query returned nothing: urlscan doesn't index bare tracker IDs, and "
+                                "page text (text.content) needs a paid plan. Try filename:\"<loader>?id=<ID>\", e.g. "
+                                "filename:\"js?id=G-...\" (GA4/Ads) or filename:\"gtm.js?id=GTM-...\". Universal "
+                                "Analytics (UA-) and Meta pixel IDs don't appear in a loader filename.")
             if payload.get("has_more"):
                 warnings.append(f"more results: call again with cursor={payload.get('next_cursor')!r}")
             return self._envelope("urlscan_search", q, target_type="query", results={"urlscan": entry},
                                   entities=ent.dedupe(found), warnings=warnings, defang=defang,
                                   quota={"urlscan": budget.snapshot("urlscan")}, cap=MAX_LIST_CAP,
-                                  result_cap=size, next_cursor=payload.get("next_cursor"))
+                                  result_cap=size, next_cursor=payload.get("next_cursor"), **extra)
         return self._safe("urlscan_search", query, run)
 
     # ------------------------------------------------------------ registries

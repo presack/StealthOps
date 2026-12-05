@@ -3,7 +3,7 @@
 Each entity is one observation with its provenance, the unit the future case
 store ingests:
 
-    {"type": "ip" | "domain" | "url" | "asn" | "email" | "hash" | "tracker" | "contact",
+    {"type": "ip" | "domain" | "url" | "asn" | "email" | "hash" | "tracker" | "contact" | "pulse",
      "value": "...", "source": "<provider>", "relation": "<how it relates>",
      "first_seen": "...", "last_seen": "...", "link": "..."}
 
@@ -186,6 +186,13 @@ def extract(source: str, payload: Any, exclude: Iterable[str] = ()) -> list[dict
                                              first_seen=item.get("first_seen"), last_seen=item.get("last_seen")))
                         break
     found.extend(identifier_entities(payload.get("trackers"), payload.get("contacts"), source))
+    for pulse in payload.get("pulses") or []:
+        if isinstance(pulse, dict) and pulse.get("id"):
+            item = _entity("pulse", str(pulse["id"]), source, f"OTX pulse: {pulse.get('name') or '?'}",
+                           link=pulse.get("link"), first_seen=pulse.get("created"), last_seen=pulse.get("modified"))
+            if pulse.get("aggregator"):
+                item["noise"] = "aggregator_pulse"
+            found.append(item)
     comments = payload.get("report_comments")
     if isinstance(comments, list):
         text = "\n".join(str(c.get("comment") or "") for c in comments if isinstance(c, dict))
