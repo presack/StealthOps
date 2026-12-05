@@ -283,6 +283,7 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 | `list_providers` | Providers, traffic class, key configured yes/no, quota used/remaining | nothing |
 | `ns_lookup` | Current NS/MX/TXT via DNS-over-HTTPS **through Tor**; flags Cloudflare NS pairs and verification tokens | Tor → Cloudflare DNS |
 | `tor_status` | Verifies the Tor circuit, exit IP | Tor |
+| `evidence_list` / `evidence_get` | List and read records in the local evidence store (URL, time, Tor exit, headers, flags, hashes); text bodies only, capped; binary returns its hash | none (local files) |
 | `vt_relations` | VirusTotal relationships: for a domain/IP, files that contact it, were downloaded from it or contain it; for a file hash, contacted domains/IPs/URLs, download URLs, parent and dropped files (premium key). Paged with a cursor | VirusTotal only |
 | `vt_download` | *With `--allow-downloads` only.* Saves one sample from VirusTotal to the evidence folder (read-only, hash-verified, never returned or run); needs a key with download privileges | VirusTotal only |
 | `active_fetch` | *With `--allow-active` only.* One GET through Tor: status, redirects, headers, title, body SHA-256, asset URLs, analytics/ad IDs and contact handles found in the page, and flags for obfuscated inline scripts and `<noscript>` decoys. Saves the body as evidence (below) | **the target, via Tor** |
@@ -404,6 +405,7 @@ bash ./scripts/build-linux.sh    # Linux binary → dist/linux/stealthops (run i
 
 Full notes are on the [releases page](https://github.com/presack/StealthOps/releases).
 
+- **v1.1.30**: known-noise list (`noise: known_junk_domain`, bundled + your own `known_noise.txt`); `evidence_list` / `evidence_get` MCP tools; `route.registry_via_tor` (accurate for cached results); `urlscan_search(distinct=...)` groups repeat scans.
 - **v1.1.29**: `vt_relations` (VirusTotal file/infrastructure relationships) and opt-in `vt_download` (`--allow-downloads`) into the evidence store; console `vtrel` / `vtdl`.
 - **v1.1.28**: AbuseIPDB comment grouping fixes (timestamps, schemeless reporter-tool URLs, UFW host names); privacy services named in `rdap_domain` (Porkbun, Domains By Proxy, Tucows, NameSilo, Dynadot, ...) with `contact_forms` and `redacted_for_privacy`; wildcard flag is `null` when no subdomain/passive-DNS provider ran; urlscan zero-hit tracker guidance and 10,000 count-ceiling warning.
 - **v1.1.27**: OTX overhaul (50-pulse cap, curated vs aggregator pulses, pulse entities, `otx_*` geo); urlscan tracker-ID search via `filename:`.

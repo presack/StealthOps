@@ -17,9 +17,13 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import os
 import re
+import sys
 from collections import Counter
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 # CDN / reverse-proxy / large shared-platform ASNs.  An IP here is shared by
 # many unrelated customers.
@@ -244,4 +248,96 @@ def tag_entities(entities: list[dict[str, Any]], target: str, block: dict[str, A
             if platform:
                 item["noise"] = "cdn_ip"
                 item["platform"] = platform
+    tag_known_noise(entities, apex)
     return sorted(entities, key=lambda e: 1 if e.get("noise") else 0)
+
+
+# ---------------------------------------------------------------------------
+# Known-noise list (v1.1.30): bundled resources/known_noise.txt plus the
+# user's own known_noise.txt in the key folder.
+# ---------------------------------------------------------------------------
+_KNOWN: dict[str, Any] | None = None
+
+
+def _known_noise_files() -> list[Path]:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    files = [base / "resources" / "known_noise.txt"]
+    override = os.environ.get("STEALTHOPS_KNOWN_NOISE")
+    if override:
+        files.append(Path(override))
+    else:
+        try:
+            import keystore
+            files.append(keystore._keys_dir() / "known_noise.txt")
+        except Exception:
+            pass
+    return files
+
+
+def load_known_noise(refresh: bool = False) -> dict[str, Any]:
+    """{"domains": {suffix: reason}, "labels": [(regex, reason)]}."""
+    global _KNOWN
+    if _KNOWN is not None and not refresh:
+        return _KNOWN
+    domains: dict[str, str] = {}
+    labels: list[tuple[re.Pattern[str], str]] = []
+    for index, path in enumerate(_known_noise_files()):
+        origin = "bundled list" if index == 0 else f"local list {path}"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            body, _, reason = line.partition("#")
+            parts = body.split(None, 1)
+            if len(parts) != 2:
+                continue
+            kind, value = parts[0].lower(), parts[1].strip()
+            reason = reason.strip() or "known noise"
+            if kind == "domain" and value:
+                domains[value.lower().strip(".")] = f"{reason} ({origin})"
+            elif kind == "label" and value:
+                try:
+                    labels.append((re.compile(value, re.I), f"{reason} ({origin})"))
+                except re.error:
+                    continue
+    _KNOWN = {"domains": domains, "labels": labels}
+    return _KNOWN
+
+
+def known_noise_reason(name: str) -> str | None:
+    """Why a host name is known noise, or None."""
+    host = str(name or "").lower().strip().rstrip(".")
+    if not host:
+        return None
+    known = load_known_noise()
+    parts = host.split(".")
+    for i in range(len(parts) - 1):
+        reason = known["domains"].get(".".join(parts[i:]))
+        if reason:
+            return reason
+    if len(parts) > 2:
+        for pattern, reason in known["labels"]:
+            if pattern.match(parts[0]):
+                return reason
+    return None
+
+
+def tag_known_noise(entities: list[dict[str, Any]], target: str = "") -> int:
+    """Tag domain/url entities on known-noise names; returns how many were tagged.
+    The target itself is never tagged (investigating a listed domain is allowed)."""
+    apex = str(target or "").lower().rstrip(".")
+    count = 0
+    for item in entities:
+        if item.get("noise") or item.get("type") not in ("domain", "url"):
+            continue
+        value = str(item.get("value") or "")
+        host = (urlparse(value).hostname or "") if item["type"] == "url" else value
+        if apex and (host.lower() == apex or apex.endswith("." + host.lower())):
+            continue
+        reason = known_noise_reason(host)
+        if reason:
+            item["noise"] = "known_junk_domain"
+            item["noise_reason"] = reason
+            count += 1
+    return count
