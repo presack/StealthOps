@@ -130,14 +130,41 @@ def _current_exe() -> Path:
     return Path(sys.executable if getattr(sys, "frozen", False) else sys.argv[0]).resolve()
 
 
+MAX_BACKUPS = 20
+
+
+def _backup_names(current: Path) -> list[Path]:
+    return [Path(f"{current}.old")] + [Path(f"{current}.old{n}") for n in range(2, MAX_BACKUPS + 1)]
+
+
+def _free_backup_path(current: Path) -> Path:
+    """Where the running binary goes during an update.  A previous backup that is still running
+    (an MCP server or console started before the last update) can't be deleted on Windows, so it
+    is left alone and the next name is used; cleanup_old_binary removes it later."""
+    for path in _backup_names(current):
+        if not path.exists():
+            return path
+        try:
+            path.unlink()
+            return path
+        except OSError:
+            continue
+    raise OSError(f"no free backup name next to {current} (old StealthOps processes still running? "
+                  "close them or reboot, then update again)")
+
+
 def cleanup_old_binary() -> None:
-    """Remove .old backup left by a previous successful update."""
+    """Remove backups left by previous updates; any still in use stays until next time."""
     try:
-        old = Path(str(_current_exe()) + ".old")
-        if old.exists():
-            old.unlink()
+        current = _current_exe()
     except Exception:
-        pass
+        return
+    for old in _backup_names(current):
+        try:
+            if old.exists():
+                old.unlink()
+        except Exception:
+            pass
 
 
 def do_update(use_color: bool = True) -> str | None:
@@ -228,8 +255,7 @@ def do_update(use_color: bool = True) -> str | None:
     old_path = Path(str(current) + ".old")
     try:
         tmp_path.chmod(0o755)
-        if old_path.exists():
-            old_path.unlink()
+        old_path = _free_backup_path(current)
         current.rename(old_path)
         tmp_path.rename(current)
     except Exception as exc:
