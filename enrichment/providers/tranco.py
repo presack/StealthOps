@@ -19,14 +19,23 @@ _lock = threading.Lock()
 _last = [0.0]
 
 
-def rank(domain: str) -> dict[str, Any]:
+def _get(url: str, proxies: dict[str, str] | None) -> requests.Response:
+    kwargs: dict[str, Any] = {"timeout": (5, 15) if not proxies else (10, 25), "headers": {"accept": "application/json"}}
+    if not proxies:
+        return requests.get(url, **kwargs)
+    with requests.Session() as session:  # Tor-routed: the environment can't reroute it
+        session.trust_env = False
+        return session.get(url, proxies=proxies, **kwargs)
+
+
+def rank(domain: str, proxies: dict[str, str] | None = None) -> dict[str, Any]:
     for attempt in (1, 2):
         with _lock:
             wait = _last[0] + MIN_INTERVAL - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
             try:
-                r = requests.get(URL.format(domain), timeout=(5, 15), headers={"accept": "application/json"})
+                r = _get(URL.format(domain), proxies)
             except requests.RequestException as exc:
                 return {"source": "tranco", "domain": domain, "error": f"tranco: {type(exc).__name__}"}
             finally:

@@ -63,6 +63,17 @@ vtrel [target] [rel ...]      VirusTotal relationships: files <-> domains/IPs, h
 vtdl <hash>                   download a sample from VirusTotal to the evidence folder
                               (asks first; needs a key with download privileges)
 
+# Pivots (passive, third-party only; provider budgets apply)
+reverse ns <ns1> [ns2]        domains on a nameserver (two = intersection); also mx, whois
+                              options: since=YYYY-MM-DD, first=YYYY-MM-DD (first delegated after)
+record txt "<value>"          domains publishing an exact TXT value (verification tokens); ns, mx
+ct [domain] [expired]         certificate transparency (crt.sh): names, issuers, co-certificate names
+shodan history <ip>           per-port history with pivot queries (free)
+shodan count|search <query>   Shodan search (count is free; a page can cost a query credit)
+urlscan search <query>        search existing urlscan.io scans (never submits a scan)
+urlscan result <uuid>         a stored scan: page, scripts, trackers, statically decoded payloads
+more                          next page of the last pivot result
+
 # Enrichment
 enrich all                    persistent mode: run all providers on every query
 all                           run all providers now on the last target
@@ -422,6 +433,8 @@ bash ./scripts/build-linux.sh    # Linux binary → dist/linux/stealthops (run i
 
 Full notes are on the [releases page](https://github.com/presack/StealthOps/releases).
 
+- **v1.1.38**: console pivot commands (`reverse`, `record`, `ct`, `shodan history|count|search`, `urlscan search|result`, `more`) on the same service layer as MCP; a CONTEXT section in the report (Tranco popularity, known noise, CDN/shared infrastructure, wildcard DNS, benign scanners); Tranco popularity is now part of every domain lookup (free, routed like the tenant lookups).
+- **v1.1.37**: provider budgets enforced in every mode (console, CLI, web, bulk), shown under `providers`; the CLI reuses the 6-hour result cache (`--no-cache`); `stealthops --bulk FILE`; clean `--json` output.
 - **v1.1.36**: the console opens at once while Tor downloads or starts in the background (the banner shows the progress and a notice says when it's ready); `headers on` reports whether Tor is up, and `headers` fetches the last target's headers on demand; header fetches in stealth/strict never fall back to a direct connection (the request isn't sent if Tor is down). MCP fixes from the research-instance retest: favicon hashes only from real images, shared-host and mass-issued-certificate results tagged as noise, `first_seen_after` and a `complete` flag for busy NS pairs, a query count and cap for `baseline_check`, oversized results shrunk to about 40 KB, a repeating-key XOR decoder, cleaner bulk ASN/country values, Shodan span and generic-title fixes, a known-noise list that reloads when edited, and export defanging in relations and notes.
 - **v1.1.35**: local case store with tiers and `export` (JSON/CSV), `baseline_check`, `ct_search` (crt.sh), Tranco popularity in domain lookups; IP ASN via RIPEstat before port-43 WHOIS (faster, fills gaps); the web home page no longer fetches the Tor download index on every load.
 - **v1.1.34**: `urlscan_result` MCP tool with a safe static decoder (`decode.py`: base64/atob, fromCharCode, escape runs, XOR arrays, single-byte XOR); decoded indicators are marked `extracted_from: decoded_inline_payload`.

@@ -1441,15 +1441,7 @@ class StealthService:
 
     def _popularity(self, host: str) -> dict[str, Any] | None:
         """Tranco rank of the registrable domain (cached a day); None when unavailable."""
-        from enrichment.providers import tranco
-        reg = psl.registration_domain(host) or host
-        hit = cache.get(reg, "tranco", ttl=86400)
-        if hit:
-            return hit[0]
-        out = tranco.rank(reg)
-        if not out.get("error"):
-            cache.put(reg, "tranco", out)
-        return out
+        return self._engine(passive=True).popularity_lookup(host)
 
     # ------------------------------------------------------------ urlscan stored results
 

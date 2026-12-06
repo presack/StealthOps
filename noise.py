@@ -327,6 +327,71 @@ def load_known_noise(refresh: bool = False) -> dict[str, Any]:
     return _KNOWN
 
 
+def _asn_int(value: Any) -> int | None:
+    m = re.search(r"(\d+)", str(value or ""))
+    return int(m.group(1)) if m else None
+
+
+def report_context(result: dict[str, Any]) -> list[str]:
+    """CONTEXT lines for the console/CLI core report: popularity, known noise, CDN /
+    shared infrastructure and (when enrichment ran) the lookup noise checks.  Each line
+    is a caution about how much a result can mean, never a verdict."""
+    lines: list[str] = []
+    address = result.get("address") or {}
+    network = result.get("network_whois") or {}
+    host = str(address.get("query") or (result.get("dns") or {}).get("domain") or network.get("ip") or "")
+    host = host.lower().strip().rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+        target_type = "ip"
+    except ValueError:
+        target_type = "domain"
+    providers = ((result.get("enrichment") or {}).get("providers") or {})
+    results = {name: {"ok": True, "data": payload} for name, payload in providers.items()
+               if isinstance(payload, dict) and not payload.get("error")}
+
+    popularity = result.get("popularity")
+    if target_type == "domain" and isinstance(popularity, dict):
+        if popularity.get("ranked"):
+            best = int(popularity.get("best_rank_30d") or popularity.get("rank") or 10**9)
+            text = (f"Tranco rank {popularity.get('rank'):,} for {popularity.get('domain')} (best {best:,} in 30 days, "
+                    f"listed {popularity.get('days_ranked_30d')} of 30 days)")
+            if best <= 10000:
+                text += ": popular site, rarely the actor's own infrastructure; think compromise or abuse"
+            lines.append(text)
+        elif popularity.get("ranked") is False:
+            lines.append(f"Not in the Tranco top 1M ({popularity.get('domain')}): no popularity signal")
+        elif popularity.get("error"):
+            lines.append(f"Tranco: {popularity['error']}")
+
+    reason = known_noise_reason(host) if target_type == "domain" else None
+    if reason:
+        lines.append(f"Known noise: {reason}")
+
+    if target_type == "ip":
+        block = assess(host, "ip", results)
+        shared = block.get("shared_infrastructure_reason") or cdn_for_ip(
+            host, _asn_int(network.get("asn")), network.get("asn_org") or network.get("organization"))
+        if shared:
+            lines.append(f"Shared infrastructure: {shared}; co-hosted domains are not evidence of a relationship")
+        if block.get("known_benign_scanner"):
+            lines.append(f"Known benign scanner ({block['known_benign_scanner_reason']}): abuse reports and scans "
+                         "are expected")
+        if block.get("geo_disagreement"):
+            lines.append(f"ASN disagreement: {block['geo_disagreement']}")
+    else:
+        cdn = sorted({p for p in (cdn_for_ip(ip) for ip in (result.get("dns") or {}).get("a") or []) if p})
+        if cdn:
+            lines.append(f"Resolves to shared platform space: {', '.join(cdn)}; other sites on these IPs are "
+                         "unrelated")
+        if results:
+            block = assess(host, "domain", results)
+            if block.get("wildcard_dns_suspected"):
+                lines.append("Wildcard DNS suspected: subdomain-to-IP links and random-looking names are unreliable")
+                lines.extend(f"  - {e}" for e in block.get("wildcard_evidence") or [])
+    return lines
+
+
 def known_noise_reason(name: str) -> str | None:
     """Why a host name is known noise, or None."""
     host = str(name or "").lower().strip().rstrip(".")

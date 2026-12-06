@@ -327,6 +327,16 @@ def format_cli_report(result: dict, full: bool = False) -> str:
             lines.append("")
             lines.extend(consensus_lines)
 
+    try:
+        from noise import report_context
+        context = report_context(result)
+    except Exception:  # context is advisory: never break the report
+        context = []
+    if context:
+        lines.append("")
+        lines.append("=== CONTEXT ===  [source: Tranco + noise checks]")
+        lines.extend(f"[!] {c}" if not c.startswith("  ") else c for c in context)
+
     return "\n".join(lines)
 
 
@@ -498,6 +508,104 @@ def build_enrichment_consensus(enrichment_data: dict) -> list[str]:
 # ---------------------------------------------------------------------------
 # Enrichment report
 # ---------------------------------------------------------------------------
+
+_ENVELOPE_STANDARD = {
+    "schema_version", "tool", "target", "target_type", "defanged", "route", "results", "entities",
+    "entity_count", "warnings", "truncated", "truncated_fields", "next_offset", "quota", "generated_at",
+    "error", "case", "skipped", "noise", "popularity", "summary", "detail", "sent",
+}
+
+
+def _short(value: Any, width: int = 90) -> str:
+    text = ", ".join(str(v) for v in value) if isinstance(value, list) else str(value)
+    text = " ".join(text.split())
+    return text if len(text) <= width else text[: width - 3] + "..."
+
+
+def _data_lines(data: Any, full: bool, indent: str = "  ") -> list[str]:
+    """Generic, compact rendering of one source's `data` block."""
+    if not isinstance(data, dict):
+        return [f"{indent}{_short(data)}"] if data not in (None, "", [], {}) else []
+    out: list[str] = []
+    scalars = [f"{k}={_short(v, 40)}" for k, v in data.items()
+               if not isinstance(v, (dict, list)) and v not in (None, "") and not str(k).startswith("_")
+               and k != "source"]
+    if scalars:
+        out.append(indent + "  ".join(scalars))
+    for key, value in data.items():
+        if str(key).startswith("_") or value in (None, [], {}):
+            continue
+        if isinstance(value, list):
+            rows = value if full else value[:10]
+            more = "" if full or len(value) <= 10 else f" (first 10 of {len(value)}; 'full' shows all)"
+            out.append(f"{indent}{key}: {len(value)}{more}")
+            for row in rows:
+                if isinstance(row, dict):
+                    cells = [f"{k}={_short(v, 50)}" for k, v in row.items()
+                             if not isinstance(v, (dict, list)) and v not in (None, "")][:6]
+                    out.append(f"{indent}  - {'  '.join(cells)}")
+                else:
+                    out.append(f"{indent}  - {_short(row)}")
+        elif isinstance(value, dict):
+            inner = [f"{k}={_short(v, 40)}" for k, v in value.items() if not isinstance(v, (dict, list)) and v not in (None, "")]
+            if inner:
+                out.append(f"{indent}{key}: {'  '.join(inner[:8])}")
+    return out
+
+
+def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool = False) -> str:
+    """Console rendering of any service-layer result (reverse/record/ct/shodan/urlscan ...):
+    header, scalar extras, per-source data, entities, warnings and paging hints."""
+    tool = str(result.get("tool") or "result")
+    lines = [f"=== {tool.upper().replace('_', ' ')} ===  [{result.get('target') or '-'}]"]
+    if result.get("error"):
+        lines.append(f"error: {result['error']}")
+        if result.get("detail"):
+            lines.append(f"  {result['detail']}")
+    extras = [f"{k}: {_short(v)}" for k, v in result.items()
+              if k not in _ENVELOPE_STANDARD and not k.startswith("_") and not isinstance(v, dict)
+              and v not in (None, "", [])]
+    lines.extend(extras)
+    for source, entry in (result.get("results") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        state = "error" if entry.get("error") and not entry.get("ok") else "ok"
+        cached = " (cached)" if entry.get("cached_at") else ""
+        lines.append("")
+        lines.append(f"[{source}] {state}{cached}" + (f": {entry['error']}" if entry.get("error") else ""))
+        lines.extend(_data_lines(entry.get("data"), full))
+    entities = result.get("entities") or []
+    if entities:
+        total = result.get("entity_count") or len(entities)
+        shown = entities if full else entities[:50]
+        lines.append("")
+        lines.append(f"=== ENTITIES ===  [{len(shown)} of {total}]")
+        width = min(max(len(str(e.get("value", ""))) for e in shown), 60)
+        for item in shown:
+            seen = ""
+            if item.get("first_seen") or item.get("last_seen"):
+                seen = f"  [{str(item.get('first_seen') or '?')[:10]} .. {str(item.get('last_seen') or '?')[:10]}]"
+            rel = item.get("relation") or ", ".join(item.get("relations") or [])
+            noise = f"  (noise: {item['noise']})" if item.get("noise") else ""
+            lines.append(f"  {str(item.get('type', '')):<8} {_short(item.get('value', ''), 60):<{width}}  "
+                         f"{_short(rel, 70)}{seen}{noise}".rstrip())
+    for warning in result.get("warnings") or []:
+        lines.append(f"[!] {warning}")
+    if result.get("next_offset") is not None:
+        lines.append(f"more entities: type 'more' (offset {result['next_offset']})")
+    elif result.get("next_cursor") or result.get("next_page"):
+        lines.append("more results: type 'more'")
+    quota = result.get("quota") or {}
+    spent = []
+    for name, q in quota.items():
+        if isinstance(q, dict) and isinstance(q.get("remaining"), dict):
+            spent.append(f"{name} " + ", ".join(f"{w} {left} left" for w, left in q["remaining"].items()))
+    if spent:
+        lines.append("budget: " + "; ".join(spent))
+    if isinstance(result.get("case"), dict):
+        lines.append(f"case '{result['case'].get('name')}': {result['case'].get('added')} entities added")
+    return colorize_report("\n".join(lines), use_color)
+
 
 def format_vt_relations(result: dict[str, Any], use_color: bool = False, full: bool = False) -> str:
     """Console rendering of a service.vt_relations / vt_download envelope."""

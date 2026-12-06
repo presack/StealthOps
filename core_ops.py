@@ -802,6 +802,27 @@ class StealthQueryEngine:
             raw["route_warning"] = "non-tor fallback used"
         return raw
 
+    def popularity_lookup(self, host: str) -> dict[str, Any]:
+        """Tranco rank of the registrable domain (free, keyless, cached a day).  Tranco sees
+        which domain we ask about, so it rides the "thirdparty" route (Tor only in strict)."""
+        import cache as _cache
+        import psl
+        from enrichment.providers import tranco
+        reg = psl.registration_domain(host) or host
+        hit = _cache.get(reg, "tranco", ttl=86400)
+        if hit:
+            return hit[0]
+        try:
+            proxies = self._proxies_for("thirdparty")
+        except RuntimeError as exc:
+            return {"source": "tranco", "domain": reg, "error": self._short_error(exc)}
+        out = tranco.rank(reg, proxies=proxies) if proxies else tranco.rank(reg)
+        if proxies and out.get("error") and self._fallback_allowed():
+            out = dict(tranco.rank(reg), route_warning="tor blocked/unavailable for Tranco; direct fallback used")
+        if not out.get("error"):
+            _cache.put(reg, "tranco", out)
+        return out
+
     def tenant_lookup(self, domain: str, dns_data: dict[str, Any] | None = None, mx_data: dict[str, Any] | None = None) -> dict[str, Any]:
         """Standalone cloud tenant lookup (console `m365`). Fetches TXT/MX if not supplied."""
         raw = self.tenant_probe(domain)
@@ -2209,6 +2230,7 @@ class StealthQueryEngine:
             dns_future = pool.submit(self.dns_lookup, dns_target) if live and not self._is_ip(dns_target) else None
             # Cloud tenant (M365 / Google) — domain targets only; free + keyless.
             tenant_future = pool.submit(self.tenant_probe, lookup_target) if not is_ip else None
+            popularity_future = pool.submit(self.popularity_lookup, lookup_target) if not is_ip else None
             mx_future = (
                 pool.submit(self.mx_lookup, whois_target or dns_target)
                 if live and not self._is_ip(whois_target or dns_target)
@@ -2251,6 +2273,8 @@ class StealthQueryEngine:
                 future_map[address_future] = "address"
             if tenant_future:
                 future_map[tenant_future] = "tenant_raw"
+            if popularity_future:
+                future_map[popularity_future] = "popularity"
 
             if not header_future:
                 out["headers"] = {"url": target, "skipped": True}
@@ -2381,6 +2405,8 @@ class StealthQueryEngine:
             final["tenant"] = self._tenant_parent_fallback(lookup_target, tenant)
             if passive and isinstance(final["tenant"], dict):
                 final["tenant"]["dns_skipped"] = True
+        if isinstance(out.get("popularity"), dict):
+            final["popularity"] = out["popularity"]
         if passive:
             final["passive_only"] = True
         emit(final)

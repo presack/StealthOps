@@ -172,6 +172,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
     web_process: subprocess.Popen | None = None
     last_target: str = ""
     session_history: dict[str, dict] = {}  # target -> result data, most recent last
+    last_pivot: dict = {}  # last service-backed command: {"method", "kwargs", "result"} for `more`
 
     # Background HTTP headers: when headers go through Tor, the report prints
     # immediately and headers are fetched on a worker thread.  When they land
@@ -373,6 +374,17 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("    m365 [domain]                  Microsoft 365 tenant + Google Workspace check (free, no key)")
             print("    vtrel [target] [rel ...]       VirusTotal relationships (files <-> domains/IPs; hash pivots)")
             print("    vtdl <hash>                    Download a sample from VirusTotal to the evidence store (asks first)")
+            print("")
+            print(f"  {_h('Pivots')}  (passive, third-party only; budgets apply)")
+            print("    reverse <ns|mx|whois> <v> [v2] domains sharing a nameserver / MX / registrant value;")
+            print("                                     two values = intersection; since= first= YYYY-MM-DD")
+            print("    record <txt|ns|mx> <value>     domains whose record has this exact value (quote TXT)")
+            print("    ct [domain] [expired]          certificate transparency (crt.sh): names + issuers")
+            print("    shodan history [ip]            per-port history (free)")
+            print("    shodan search|count <query>    Shodan search (count is free; a page may cost a credit)")
+            print("    urlscan search <query>         search existing urlscan.io scans (never submits)")
+            print("    urlscan result <uuid>          stored scan: page, scripts, trackers, decoded payloads")
+            print("    more                           next page of the last pivot result")
             print("")
             print(f"  {_h('Keys')}")
             print("    set-key [provider key]         add or update API key (no args = wizard)")
@@ -733,6 +745,42 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                     del session_history[next(iter(session_history))]
             elif rc == 0:
                 last_target = target
+            print("")
+            continue
+
+        pivot = parse_pivot_command(parts, last_target)
+        if pivot is None and cmd == "more":
+            if not last_pivot:
+                print("more: nothing to page (run reverse/record/ct/shodan/urlscan first)")
+                print("")
+                continue
+            pivot = next_page(last_pivot)
+            if pivot is None:
+                print("more: no further results")
+                print("")
+                continue
+        if pivot is not None:
+            if isinstance(pivot, str):
+                print(pivot)
+                print("")
+                continue
+            from formatter import format_envelope
+            from service import StealthService
+            svc = StealthService(tor_engine=tor_engine, route_mode=query_engine.config.route_mode,
+                                 manager=enrichment_manager, load_keystore=False)
+            method, kwargs = pivot
+            try:
+                pivot_result = getattr(svc, method)(**kwargs)
+            except KeyboardInterrupt:
+                _print_interrupted()
+                continue
+            last_pivot.clear()
+            last_pivot.update(method=method, kwargs=kwargs, result=pivot_result)
+            if emit_json:
+                import json as _json
+                print(_json.dumps(pivot_result, indent=2, default=str))
+            else:
+                print(format_envelope(pivot_result, use_color))
             print("")
             continue
 
@@ -1120,6 +1168,110 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
 
         print("unknown command. type 'help'")
         print("")
+
+
+PIVOT_USAGE = {
+    "reverse": "usage: reverse <ns|mx|whois> <value> [value2 ...] [since=YYYY-MM-DD] [first=YYYY-MM-DD]",
+    "record": "usage: record <txt|ns|mx> <value> [since=YYYY-MM-DD]   (quote TXT values with spaces)",
+    "ct": "usage: ct <domain> [expired]",
+    "shodan": "usage: shodan history <ip> | shodan search <query> [page=N] | shodan count <query>",
+    "urlscan": "usage: urlscan search <query> [distinct=domain|apex|ip] | urlscan result <uuid>",
+}
+
+
+def _split_options(tokens: list[str], allowed: set[str]) -> tuple[list[str], dict[str, str]]:
+    words: list[str] = []
+    opts: dict[str, str] = {}
+    for token in tokens:
+        key, sep, value = token.partition("=")
+        if sep and key.lower() in allowed and value:
+            opts[key.lower()] = value
+        else:
+            words.append(token)
+    return words, opts
+
+
+def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, dict] | str | None:
+    """Map a console line to (service method, kwargs) for the pivot commands; a str is a usage
+    or error message; None means "not a pivot command" (e.g. `shodan <ip>` = provider lookup)."""
+    if not parts:
+        return None
+    cmd = parts[0].lower()
+    sub = parts[1].lower() if len(parts) > 1 else ""
+    if cmd in ("shodan", "sh") and sub in ("history", "search", "count"):
+        cmd = "shodan"
+    elif cmd in ("urlscan", "us") and sub in ("search", "result"):
+        cmd = "urlscan"
+    elif cmd not in ("reverse", "record", "ct"):
+        return None
+    if cmd == "reverse":
+        words, opts = _split_options(parts[2:], {"since", "first", "max"})
+        if sub not in ("ns", "mx", "whois") or not words:
+            return PIVOT_USAGE["reverse"]
+        values = [refang(w) for w in words]
+        kwargs: dict = {"kind": sub, "query": values if len(values) > 1 else values[0]}
+        if opts.get("since"):
+            kwargs["seen_after"] = opts["since"]
+        if opts.get("first"):
+            kwargs["first_seen_after"] = opts["first"]
+        if opts.get("max", "").isdigit():
+            kwargs["max_results"] = int(opts["max"])
+        return "reverse_lookup", kwargs
+    if cmd == "record":
+        words, opts = _split_options(parts[2:], {"since"})
+        if sub not in ("txt", "ns", "mx") or not words:
+            return PIVOT_USAGE["record"]
+        value = " ".join(words) if sub == "txt" else refang(words[0])
+        kwargs = {"rtype": sub, "value": value}
+        if opts.get("since"):
+            kwargs["seen_after"] = opts["since"]
+        return "record_search", kwargs
+    if cmd == "ct":
+        words = [w for w in parts[1:] if w.lower() != "expired"]
+        domain = refang(words[0]) if words else last_target
+        if not domain:
+            return PIVOT_USAGE["ct"]
+        return "ct_search", {"domain": domain, "include_expired": any(w.lower() == "expired" for w in parts[1:])}
+    if cmd == "shodan":
+        words, opts = _split_options(parts[2:], {"page"})
+        if sub == "history":
+            ip = refang(words[0]) if words else last_target
+            return ("shodan_history", {"ip": ip}) if ip else PIVOT_USAGE["shodan"]
+        if not words:
+            return PIVOT_USAGE["shodan"]
+        kwargs = {"query": " ".join(words), "count_only": sub == "count"}
+        if opts.get("page", "").isdigit():
+            kwargs["page"] = int(opts["page"])
+        return "shodan_search", kwargs
+    words, opts = _split_options(parts[2:], {"distinct"})
+    if not words:
+        return PIVOT_USAGE["urlscan"]
+    if sub == "result":
+        return "urlscan_result", {"uuid": words[0]}
+    kwargs = {"query": " ".join(words)}
+    if opts.get("distinct"):
+        kwargs["distinct"] = opts["distinct"]
+    return "urlscan_search", kwargs
+
+
+_OFFSET_METHODS = {"reverse_lookup", "record_search", "ct_search", "urlscan_result"}
+
+
+def next_page(last: dict) -> tuple[str, dict] | None:
+    """(method, kwargs) for the next page of the last pivot result, or None."""
+    result = last.get("result") or {}
+    kwargs = dict(last.get("kwargs") or {})
+    method = last.get("method")
+    if result.get("next_offset") is not None and method in _OFFSET_METHODS:
+        kwargs["offset"] = result["next_offset"]
+        return method, kwargs
+    if result.get("next_cursor") and method == "urlscan_search":
+        kwargs["cursor"] = result["next_cursor"]
+        return method, kwargs
+    if result.get("next_page") and method == "shodan_search":
+        kwargs["page"] = result["next_page"]
+        return method, kwargs
+    return None
 
 
 def _maybe_prompt_install_tor(tor_engine: TorEngine) -> bool:
