@@ -11,6 +11,8 @@ import json
 import os
 import socket
 import sys
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import urlencode, urlparse
@@ -63,8 +65,9 @@ def make_response(url: str, status: int = 404, body: Any = None, content_type: s
 
 
 @pytest.fixture
-def netjail(monkeypatch: pytest.MonkeyPatch) -> NetJail:
+def netjail(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201 - generator fixture
     jail = NetJail()
+    threads_before = set(threading.enumerate())
 
     def fake_request(self, method, url, params=None, **kwargs):  # noqa: ANN001
         full = url
@@ -115,7 +118,15 @@ def netjail(monkeypatch: pytest.MonkeyPatch) -> NetJail:
     monkeypatch.setattr(socket.socket, "bind", fake_bind)
     monkeypatch.setattr(socket.socket, "connect", fake_connect)
     monkeypatch.setattr(socket.socket, "sendto", fake_sendto)
-    return jail
+    yield jail
+    # Code under test may leave worker threads running on purpose (network WHOIS races two
+    # RDAP servers and doesn't wait for the slower one).  Let them finish while the jail is
+    # still up: otherwise they hit the real network after teardown, or land in the next
+    # test's recorded calls.
+    deadline = time.monotonic() + 3.0
+    for thread in set(threading.enumerate()) - threads_before:
+        if thread is not threading.current_thread():
+            thread.join(max(0.0, deadline - time.monotonic()))
 
 
 class FakeTor:
