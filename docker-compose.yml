@@ -16,22 +16,8 @@ services:
       - cache_data:/data/cache
     restart: unless-stopped
 
-  ctfd:
-    image: ctfd/ctfd:latest
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8001:8000"
-    environment:
-      - SECRET_KEY=${CTFD_SECRET_KEY}
-      - DATABASE_URL=sqlite:////var/data/CTFd/ctfd.db
-      - UPLOAD_FOLDER=/var/uploads
-      - REVERSE_PROXY=true
-      - APPLICATION_ROOT=/ctf
-    volumes:
-      - ctfd_data:/var/data/CTFd
-      - ctfd_uploads:/var/uploads
+# Extra services for a particular deployment go in docker-compose.override.yml
+# (loaded automatically by `docker compose`, gitignored).
 
 volumes:
   cache_data:
-  ctfd_data:
-  ctfd_uploads:

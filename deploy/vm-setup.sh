@@ -67,6 +67,7 @@ sudo certbot --nginx -d "$FQDN" --non-interactive --agree-tos \
     --email "$EMAIL" --redirect
 
 echo "==> [4b/6] Installing production nginx config"
+sudo mkdir -p /etc/nginx/stealthops.d   # optional extra location blocks (*.conf)
 # Now that the cert exists, replace with our full config.
 sudo sed "s/FQDN/$FQDN/g" "$REPO_ROOT/deploy/nginx.conf" \
     > /tmp/stealthops-nginx.conf

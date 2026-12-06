@@ -35,3 +35,5 @@ keys.env
 *.db-journal
 evidence/
 exports/
+# Deployment-specific compose additions (kept outside the repo)
+docker-compose.override.yml

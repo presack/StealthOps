@@ -1,7 +1,7 @@
 """StealthOps service layer: structured, print-free results for automation.
 
 The MCP server *must* use this module; the CLI/web may.  Every public method
-returns a plain dict in the documented result shape (docs/mcp-design.md,
+returns a plain dict in the documented result shape (README, MCP section;
 schema_version 1) and never raises, never prints and never returns an API key.
 
 Safety rules enforced here (not left to the caller):

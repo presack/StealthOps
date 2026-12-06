@@ -382,6 +382,8 @@ git pull && sudo docker compose build --no-cache && sudo docker compose up -d
 
 `vm-setup.sh` is cloud-agnostic — it only needs a Linux VM with a public IP and ports 80/443 open. `create-vm.sh` is the GCP-specific provisioning step.
 
+To run other services on the same host, put them in a `docker-compose.override.yml` next to `docker-compose.yml` (Docker Compose loads it automatically) and their nginx `location` blocks in `/etc/nginx/stealthops.d/*.conf`.
+
 **Azure Container Apps:**
 
 ```bash
