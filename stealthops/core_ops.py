@@ -128,6 +128,15 @@ def normalize_route_mode(value: Any, default: str | None = None) -> str | None:
     return text if text in ROUTE_MODES else default
 
 
+def default_block_non_tor(route_mode: str, requested: bool | None = None) -> bool:
+    """Block Non-Tor (no direct fallback when Tor is down) for a mode.  Strict means
+    "nothing direct", so it blocks unless the user explicitly turned blocking off
+    (--no-block-non-tor / `block off`); the other modes block only when asked."""
+    if requested is not None:
+        return bool(requested)
+    return normalize_route_mode(route_mode) == "strict"
+
+
 class DnsNameError(Exception):
     """Authoritative NXDOMAIN — not a transport failure, so never retried."""
 

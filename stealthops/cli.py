@@ -8,7 +8,8 @@ import os
 
 from stealthops._version import __version__
 from stealthops.console import _maybe_prompt_install_tor, run_console
-from stealthops.core_ops import DEFAULT_ROUTE_MODE, QueryConfig, StealthQueryEngine, internet_available, normalize_route_mode
+from stealthops.core_ops import (DEFAULT_ROUTE_MODE, QueryConfig, StealthQueryEngine, default_block_non_tor,
+                                  internet_available, normalize_route_mode)
 from stealthops.enrichment import EnrichmentManager, parse_enrichment_selection
 from stealthops.formatter import _c, color_enabled, interactive_stdio
 from stealthops.runner import execute_enrichment_only, execute_query
@@ -66,8 +67,9 @@ def parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
                          help="Routing mode: public (all direct), stealth (default: only target "
                               "contact e.g. --headers via Tor), strict (target, DNS, RDAP and "
                               "lookups via Tor; slower). DNS is always DNS-over-HTTPS.")
-    tor_grp.add_argument("--block-non-tor", action="store_true",
-                         help="Fail Tor-routed steps instead of falling back to direct when Tor is unavailable")
+    tor_grp.add_argument("--block-non-tor", action=argparse.BooleanOptionalAction, default=None,
+                         help="Fail Tor-routed steps instead of falling back to direct when Tor is unavailable "
+                              "(default: on in strict mode, off otherwise; --no-block-non-tor allows the fallback)")
     tor_grp.add_argument("--install-tor", action="store_true",
                          help="Install or update the managed Tor runtime, then continue")
     tor_grp.add_argument("--tor-update", choices=["auto", "off", "force"], default="auto",
@@ -158,6 +160,7 @@ def run_bulk(args: argparse.Namespace) -> int:
         print("error: no indicators found")
         return 1
     route_mode = args.mode or DEFAULT_ROUTE_MODE
+    args.block_non_tor = default_block_non_tor(route_mode, args.block_non_tor)
     tor_engine = create_tor_engine(args, status_callback=lambda msg: print(f"[privacy] tor_runtime={msg}",
                                                                            file=sys.stderr))
     if route_mode == "strict" and not tor_engine.ensure_tor() and args.block_non_tor:
@@ -197,6 +200,7 @@ def run_cli(args: argparse.Namespace) -> int:
     target = refang(target)
 
     route_mode = args.mode or DEFAULT_ROUTE_MODE
+    args.block_non_tor = default_block_non_tor(route_mode, args.block_non_tor)
     tor_engine = create_tor_engine(args, status_callback=lambda msg: print(f"[privacy] tor_runtime={msg}"))
     if args.install_tor:
         print("[privacy] starting managed Tor install/update")
@@ -209,7 +213,7 @@ def run_cli(args: argparse.Namespace) -> int:
         args.headers = False
     needs_tor = route_mode == "strict" or (route_mode == "stealth" and bool(args.headers) and not args.enrich_only)
     tor_ok = tor_engine.ensure_tor() if needs_tor else False
-    if needs_tor and not tor_ok and not args.install_tor and not args.block_non_tor:
+    if needs_tor and not tor_ok and not args.install_tor:
         tor_ok = _maybe_prompt_install_tor(tor_engine)
 
     query_engine = StealthQueryEngine(

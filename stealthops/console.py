@@ -19,6 +19,7 @@ except ImportError:
 from stealthops._version import __version__
 from stealthops.core_ops import (
     DEFAULT_ROUTE_MODE,
+    default_block_non_tor,
     ROUTE_MODE_SUMMARY,
     QueryConfig,
     StealthQueryEngine,
@@ -177,7 +178,8 @@ def run_web_background(
 def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
     route_mode = normalize_route_mode(args.mode, DEFAULT_ROUTE_MODE) or DEFAULT_ROUTE_MODE
     emit_json = bool(args.json)
-    block_non_tor = bool(args.block_non_tor)
+    block_non_tor = default_block_non_tor(route_mode, getattr(args, "block_non_tor", None))
+    block_before_strict = bool(getattr(args, "block_non_tor", None))  # restored when leaving strict
     include_headers = bool(args.headers)
     enrich_selection = str(args.enrich or "off")
     use_color = color_enabled(args.no_color)
@@ -501,8 +503,8 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("                                     stealth - target contact (headers) via Tor; rest direct [default]")
             print("                                     strict  - target, DNS, RDAP and lookups via Tor; slower")
             print("    block <on|off>                 when Tor is down: on = Tor-routed steps fail; off = strict-mode")
-            print("                                     DNS/RDAP/tenant go direct with a warning (banner: If Tor Fails;")
-            print("                                     header fetches never go direct, block or not)")
+            print("                                     DNS/RDAP/tenant go direct with a warning. 'mode strict' turns it")
+            print("                                     on (leaving strict restores it); header fetches never go direct")
             print("    passive <on|off>               third-party sources only: skip live DNS, PTR, headers and")
             print("                                     providers that query the target's nameservers (MXToolbox)")
             print("    tor install|status             Tor runtime management")
@@ -916,8 +918,15 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                     print(f"  {name:<8} {summary}")
                 print("")
                 continue
+            if new_mode == "strict" and route_mode != "strict":
+                # strict = nothing direct: block the fallback (`block off` re-allows it)
+                block_before_strict = query_engine.config.block_non_tor
+                query_engine.config.block_non_tor = True
+            elif new_mode != "strict" and route_mode == "strict":
+                query_engine.config.block_non_tor = block_before_strict
             route_mode = new_mode
             query_engine.config.route_mode = route_mode
+            block_non_tor = query_engine.config.block_non_tor
             tor_ok = _ensure_tor_for_mode()
             print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color))
             print("")

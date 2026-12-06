@@ -78,3 +78,17 @@ def test_redirected_output_is_utf8(monkeypatch) -> None:  # noqa: ANN001
     cli._utf8_when_redirected()
     assert sys.stdout.encoding == "utf-8"
     print("──")  # would raise UnicodeEncodeError under cp1252
+
+
+def test_block_flag_is_tristate() -> None:
+    import sys
+
+    from stealthops import cli
+    for argv, expected in ((["x"], None), (["x", "--block-non-tor"], True), (["x", "--no-block-non-tor"], False)):
+        old = sys.argv
+        sys.argv = ["stealthops", *argv]
+        try:
+            _, args = cli.parse_args()
+        finally:
+            sys.argv = old
+        assert args.block_non_tor is expected

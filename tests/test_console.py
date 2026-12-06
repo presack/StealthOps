@@ -276,3 +276,46 @@ class TestConsoleCache:
         out = self._session(monkeypatch, capsys, ["evil-target.example", "exit"], calls)
         assert calls == [] and "core cached" in out and "type 'reload' to refresh" in out
         assert "budget_exhausted" not in out
+
+
+class TestStrictBlocks:
+    """Strict means nothing direct: it turns Block Non-Tor on; leaving strict restores the setting."""
+
+    def test_default_rule(self) -> None:
+        from stealthops.core_ops import default_block_non_tor
+        assert default_block_non_tor("strict") is True and default_block_non_tor("stealth-all") is True
+        assert default_block_non_tor("stealth") is False and default_block_non_tor("public") is False
+        assert default_block_non_tor("strict", False) is False  # --no-block-non-tor
+        assert default_block_non_tor("stealth", True) is True
+
+    def _blocks(self, monkeypatch, start_mode, lines):  # noqa: ANN001
+        from stealthops.core_ops import StealthQueryEngine
+        seen: list[tuple[str, bool]] = []
+        real_init = StealthQueryEngine.__init__
+
+        def spy_init(self, *a, **k):  # noqa: ANN001, ANN002, ANN003
+            real_init(self, *a, **k)
+            engines.append(self)
+        engines: list = []
+        monkeypatch.setattr(StealthQueryEngine, "__init__", spy_init)
+        feed = iter(lines)
+
+        def fake_input(prompt: str = "") -> str:
+            cfg = engines[0].config
+            seen.append((cfg.route_mode, cfg.block_non_tor))
+            return next(feed)
+        monkeypatch.setattr("builtins.input", fake_input)
+        monkeypatch.setattr(console.os, "system", lambda cmd: 0)
+        args = argparse.Namespace(mode=start_mode, json=False, block_non_tor=None, headers=False, enrich="off",
+                                  no_color=True, install_tor=False)
+        assert console.run_console(args, FakeTor(up=True)) == 0
+        return seen
+
+    def test_mode_switching(self, netjail, isolated_env, monkeypatch) -> None:  # noqa: ANN001
+        seen = self._blocks(monkeypatch, "stealth", ["mode strict", "block off", "mode stealth", "block on",
+                                                     "mode strict", "mode public", "exit"])
+        assert seen == [("stealth", False), ("strict", True), ("strict", False), ("stealth", False),
+                        ("stealth", True), ("strict", True), ("public", True), ]
+
+    def test_console_started_in_strict_blocks(self, netjail, isolated_env, monkeypatch) -> None:  # noqa: ANN001
+        assert self._blocks(monkeypatch, "strict", ["mode stealth", "exit"]) == [("strict", True), ("stealth", False)]
