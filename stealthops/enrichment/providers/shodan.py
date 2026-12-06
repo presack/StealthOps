@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -201,8 +202,28 @@ def api_info(key: str) -> dict[str, Any]:
             "scan_credits": body.get("scan_credits")}
 
 
+HTML_ASSET_CAP = 50          # script/link URLs kept per banner
+HTML_KEEP_BYTES = 64 * 1024  # page HTML kept per banner (served only with include_html)
+_ASSET_RE = re.compile(
+    r"""<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'>]+))""", re.IGNORECASE)
+
+
+def html_assets(html: str | None) -> list[str]:
+    """script src / link href values from a page, in page order, query strings kept (asset names and
+    ?v= stamps identify a kit build and its install time).  Capped at HTML_ASSET_CAP."""
+    out: list[str] = []
+    for m in _ASSET_RE.finditer(str(html or "")):
+        value = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if value and not value.lower().startswith(("data:", "javascript:")) and value not in out:
+            out.append(value[:500])
+            if len(out) >= HTML_ASSET_CAP:
+                break
+    return out
+
+
 def banner(b: dict[str, Any]) -> dict[str, Any]:
-    """The fields worth pivoting on from one Shodan banner."""
+    """The fields worth pivoting on from one Shodan banner.  `html` (capped at HTML_KEEP_BYTES) is
+    kept for the caller to drop or serve; StealthService removes it unless include_html=True."""
     http = b.get("http") if isinstance(b.get("http"), dict) else {}
     ssl = b.get("ssl") if isinstance(b.get("ssl"), dict) else {}
     cert = ssl.get("cert") if isinstance(ssl.get("cert"), dict) else {}
@@ -224,7 +245,24 @@ def banner(b: dict[str, Any]) -> dict[str, Any]:
     }
     # Some banners carry a trailing "\r\n" in version strings: strip so they don't split spans.
     out = {k: (v.strip() if isinstance(v, str) else v) for k, v in out.items()}
+    html = http.get("html") if isinstance(http.get("html"), str) else ""
+    if html:
+        out["html_assets"] = html_assets(html)
+        out["html"] = html[:HTML_KEEP_BYTES]
+        if len(html) > HTML_KEEP_BYTES:
+            out["html_truncated"] = True
     return {k: v for k, v in out.items() if v not in (None, "", [])}
+
+
+def strip_html(payload: dict[str, Any]) -> dict[str, Any]:
+    """Copy of a search/history payload without page HTML (html_assets stay)."""
+    def clean(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {k: clean(v) for k, v in item.items() if k not in ("html", "html_truncated")}
+        if isinstance(item, list):
+            return [clean(v) for v in item]
+        return item
+    return clean(payload)
 
 
 def count(query: str, key: str, facets: str | None = None) -> dict[str, Any]:
@@ -240,7 +278,8 @@ def count(query: str, key: str, facets: str | None = None) -> dict[str, Any]:
 
 def search(query: str, key: str, page: int = 1) -> dict[str, Any]:
     """One page (up to 100 banners).  Spends a query credit for filtered queries or page > 1."""
-    body, error = _call("/shodan/host/search", key, {"query": query, "page": max(1, int(page or 1))})
+    # minify=false: Shodan otherwise drops large banner fields (http.html) from search results; same credit cost.
+    body, error = _call("/shodan/host/search", key, {"query": query, "page": max(1, int(page or 1)), "minify": "false"})
     if error:
         return {"source": "shodan", "query": query, "error": error}
     matches = [banner(m) for m in body.get("matches") or [] if isinstance(m, dict)]
@@ -249,7 +288,7 @@ def search(query: str, key: str, page: int = 1) -> dict[str, Any]:
 
 
 _SPAN_FIELDS = ("title", "status", "server", "product", "version", "html_hash", "title_hash", "headers_hash",
-                "favicon_hash", "jarm", "cert_sha256", "cert_cn")
+                "favicon_hash", "jarm", "cert_sha256", "cert_cn", "html_assets")
 
 
 def history(ip: str, key: str) -> dict[str, Any]:
@@ -264,14 +303,20 @@ def history(ip: str, key: str) -> dict[str, Any]:
                       key=lambda b: str(b.get("timestamp") or "")):
         info = banner(raw)
         port = f"{info.get('port')}/{info.get('transport') or 'tcp'}"
-        sig = tuple(info.get(f) for f in _SPAN_FIELDS)
+        sig = tuple(tuple(v) if isinstance(v, list) else v for v in (info.get(f) for f in _SPAN_FIELDS))
         spans = by_port.setdefault(port, [])
         if spans and spans[-1]["_sig"] == sig:
             spans[-1]["last_seen"] = info.get("timestamp")
             spans[-1]["observations"] += 1
+            if info.get("html"):  # latest page of the span
+                spans[-1]["html"] = info["html"]
+                spans[-1].pop("html_truncated", None)
+                if info.get("html_truncated"):
+                    spans[-1]["html_truncated"] = True
             continue
         span = {"first_seen": info.get("timestamp"), "last_seen": info.get("timestamp"), "observations": 1,
-                **{f: info[f] for f in _SPAN_FIELDS if f in info}, "_sig": sig}
+                **{f: info[f] for f in _SPAN_FIELDS if f in info},
+                **{f: info[f] for f in ("html", "html_truncated") if f in info}, "_sig": sig}
         spans.append(span)
     ports = {p: [{k: v for k, v in s.items() if k != "_sig"} for s in spans] for p, spans in by_port.items()}
     return {"source": "shodan", "ip": ip, "banners": len(body.get("data") or []),

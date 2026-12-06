@@ -13,8 +13,64 @@ _TTL_DEFAULT  = 21600    # 6 h  — personal and server modes
 _SWEEP_AGE    = 172800   # 48 h — sweep threshold
 
 
+LEGACY_RELATIVE_PATH = os.path.join("cache", "stealthops.db")  # default before v1.1.43 (per working directory)
+_legacy_checked: set[str] = set()
+
+
 def _db_path() -> str:
-    return os.environ.get("CACHE_PATH", os.path.join("cache", "stealthops.db"))
+    """CACHE_PATH, else one file for every entry point (CLI, console, web, MCP, library):
+    cache.db in the key folder (%LOCALAPPDATA%\\StealthOps on Windows, ~/.config/stealthops elsewhere,
+    STEALTHOPS_KEYS_DIR if set).  The budget ledger lives in the same file, so quota counters agree."""
+    env = os.environ.get("CACHE_PATH")
+    if env:
+        return env
+    try:
+        from stealthops import keystore
+        path = str(keystore._keys_dir() / "cache.db")
+    except Exception:  # pragma: no cover - keystore always importable in practice
+        return LEGACY_RELATIVE_PATH
+    _adopt_legacy(path)
+    return path
+
+
+def _adopt_legacy(path: str) -> None:
+    """Once per process: if the shared file doesn't exist yet and the working directory has an old
+    cache/stealthops.db, carry its provider budget counters over (cached results are not copied:
+    they are version-keyed and would never be served) and say so on stderr."""
+    legacy = os.path.abspath(LEGACY_RELATIVE_PATH)
+    if path in _legacy_checked:
+        return
+    _legacy_checked.add(path)
+    if os.path.exists(path) or not os.path.exists(legacy) or os.path.abspath(path) == legacy:
+        return
+    moved = 0
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        src = sqlite3.connect(legacy)
+        try:
+            rows = src.execute("SELECT provider, window, bucket, calls FROM provider_usage").fetchall()
+        except sqlite3.Error:
+            rows = []
+        finally:
+            src.close()
+        dst = sqlite3.connect(path)
+        try:
+            dst.execute("CREATE TABLE IF NOT EXISTS provider_usage (provider TEXT NOT NULL, window TEXT NOT NULL,"
+                        " bucket TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0,"
+                        " PRIMARY KEY (provider, window, bucket))")
+            for row in rows:
+                dst.execute("INSERT INTO provider_usage(provider, window, bucket, calls) VALUES (?,?,?,?)"
+                            " ON CONFLICT(provider, window, bucket) DO UPDATE SET calls = calls + excluded.calls", row)
+            dst.commit()
+            moved = len(rows)
+        finally:
+            dst.close()
+    except sqlite3.Error:
+        pass
+    import sys
+    sys.stderr.write(f"[cache] StealthOps now keeps one cache for every entry point: {path}\n"
+                     f"[cache] {legacy} is no longer used ({moved} budget counter rows carried over); "
+                     "delete it when convenient, or set CACHE_PATH to keep a separate cache\n")
 
 
 def _open() -> sqlite3.Connection:

@@ -80,19 +80,6 @@ class _RedactingFilter(logging.Filter):
         return True
 
 
-def _default_cache_path() -> None:
-    """Don't scatter cache/ folders into whatever directory the MCP client starts us in."""
-    if os.environ.get("CACHE_PATH"):
-        return
-    try:
-        from stealthops import keystore
-        folder = keystore._keys_dir()
-        folder.mkdir(parents=True, exist_ok=True)
-        os.environ["CACHE_PATH"] = str(folder / "cache.db")
-    except Exception:
-        pass
-
-
 def build_server(service: Any, allow_active: bool = False, allow_downloads: bool = False):
     """Create the MCPServer bound to *service* (a service.StealthService)."""
     import anyio
@@ -502,7 +489,6 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING,
                         format="[stealthops-mcp] %(levelname)s %(name)s: %(message)s")
-    _default_cache_path()
 
     from stealthops.service import StealthService
 

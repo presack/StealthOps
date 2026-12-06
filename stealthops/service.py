@@ -14,6 +14,18 @@ Safety rules enforced here (not left to the caller):
   {"error": "tor_unavailable", "sent": false} without sending anything.
 - Provider budgets are enforced before each real (non-cached) lookup.
 - Results pass through key redaction as a final step.
+
+Library use (supported, kept stable across refactors):
+
+    from stealthops import StealthService          # or: from stealthops.service import StealthService
+    svc = StealthService(max_result_bytes=None)    # None: whole lists, no 40 KB shrinking (default is
+                                                   # shaped for an LLM context, like the MCP server)
+
+The methods in STABLE_METHODS keep their names, parameters and result shape (schema_version 1;
+new keys may be added, none removed).  Anything starting with "_" is internal.  Keys, cache,
+budget counters and redaction are shared with the CLI, console, web UI and MCP server.
+Results say when StealthOps changed your input: urlscan_search sets query_rewritten_from when a
+bare tracker ID was rewritten to the filename: form urlscan can match.
 """
 
 from __future__ import annotations
@@ -22,7 +34,9 @@ import hashlib
 import ipaddress
 import json
 import logging
+import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -160,6 +174,51 @@ def _cut_strings(obj: Any, limit: int, path: str, truncated: dict[str, int]) -> 
     return obj
 
 
+def _fit_count(rows: list[Any], room: int) -> int:
+    """How many leading rows fit in *room* bytes of JSON (at least 1)."""
+    size, n = 2, 0
+    for row in rows:
+        size += _json_size(row) + 1
+        if size > room and n:
+            break
+        n += 1
+    return max(1, n)
+
+
+SHODAN_API_INFO_TTL = 3600  # plan / query credits per key
+
+STABLE_METHODS = (
+    "lookup", "dns_history", "rdap_domain", "list_providers", "ns_lookup", "tor_status",
+    "urlscan_search", "urlscan_result", "vt_relations", "reverse_lookup", "record_search", "ct_search",
+    "shodan_search", "shodan_history", "fingerprint_search", "bulk_lookup", "bulk_status", "baseline_check",
+    "case_open", "case_close", "case_list", "case_show", "case_tag", "case_add", "export",
+    "evidence_list", "evidence_get", "active_fetch", "asset_hash", "vt_download",
+)
+
+
+def _read_user_env(names: set[str]) -> dict[str, str]:
+    """User-level environment variables as stored now (Windows: HKCU\\Environment), so a long-running
+    process sees keys set after it started.  Empty elsewhere or on any error."""
+    if sys.platform != "win32" or not names:
+        return {}
+    try:
+        import winreg
+        out: dict[str, str] = {}
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            i = 0
+            while True:
+                try:
+                    name, value, _ = winreg.EnumValue(key, i)
+                except OSError:
+                    break
+                i += 1
+                if name.upper() in names and isinstance(value, str) and value.strip():
+                    out[name.upper()] = value.strip()
+        return out
+    except Exception:
+        return {}
+
+
 def _shrink_to_fit(out: dict[str, Any], offset: int, limit_bytes: int = MAX_RESULT_BYTES) -> dict[str, Any]:
     """Keep any tool result near limit_bytes: cap tool-specific lists, then long strings, then the
     entity page (next_offset moves back, nothing is lost: page on).  Each step is reported."""
@@ -267,7 +326,12 @@ class StealthService:
         manager: EnrichmentManager | None = None,
         enforce_budgets: bool = True,
         load_keystore: bool = True,
+        max_result_bytes: int | None = MAX_RESULT_BYTES,
     ) -> None:
+        """max_result_bytes: results are shaped for an LLM context by default (lists inside provider
+        data capped, anything over ~40 KB shrunk with a warning).  Library callers pass None to get
+        every row unshrunk; entity paging (cap/offset) still applies."""
+        self.max_result_bytes = max_result_bytes
         if load_keystore:
             try:
                 from stealthops import keystore
@@ -280,6 +344,10 @@ class StealthService:
         self.enforce_budgets = enforce_budgets
         self.manager.enforce_budgets = enforce_budgets  # checks never record: a second check costs nothing
         self._keys_lock = threading.Lock()
+        self._key_env_names = {v.upper() for spec in PROVIDER_SPECS.values() for v in spec.env_vars}
+        self._user_env_at_start = _read_user_env(self._key_env_names)
+        self._env_from_user_store: set[str] = set()
+        self._last_key = threading.local()
         self._bulk_jobs: dict[str, dict[str, Any]] = {}
         self._active_case: str | None = None
         self._bulk_lock = threading.Lock()
@@ -293,13 +361,81 @@ class StealthService:
         )
 
     def _refresh_keys(self) -> None:
+        """keys.env (re-read every call) wins; on Windows a user-level variable changed since this
+        process started (e.g. a key added in System Properties while the MCP server runs) comes next;
+        otherwise the environment the process was started with."""
         with self._keys_lock:
+            file_vars: dict[str, str] = {}
             try:
                 from stealthops import keystore
                 keystore.sync_into_environ()
+                file_vars = {k.upper(): v for k, v in keystore._read_file().items() if v}
             except Exception:
                 pass
+            for name, value in _read_user_env(self._key_env_names).items():
+                if name in file_vars or value == self._user_env_at_start.get(name):
+                    continue
+                if os.environ.get(name) != value:
+                    os.environ[name] = value
+                self._env_from_user_store.add(name)
             self.manager.reload_keys()
+
+    def _key_source(self, provider: str) -> dict[str, Any]:
+        """How many keys a provider has and where they came from (never the keys)."""
+        spec = PROVIDER_SPECS.get(provider)
+        names = [v.upper() for v in (spec.env_vars if spec else ())]
+        try:
+            from stealthops import keystore
+            file_vars = {k.upper() for k, v in keystore._read_file().items() if v}
+        except Exception:
+            file_vars = set()
+        source = None
+        for name in names:
+            if not os.environ.get(name):
+                continue
+            source = ("keys.env" if name in file_vars
+                      else "user environment (changed since start)" if name in self._env_from_user_store
+                      else "process environment")
+            break
+        return {"keys_configured": len(self.manager._keys.get(provider, [])), "key_source": source}
+
+    def _shodan_accounts(self, fresh: bool = False) -> list[dict[str, Any]]:
+        """Plan and query credits per configured Shodan key, by 0-based index (free /api-info,
+        cached an hour per key under a hash of the key; the key itself is never returned)."""
+        from stealthops.enrichment.providers import shodan
+        out: list[dict[str, Any]] = []
+        for i, key in enumerate(self.manager._keys.get("shodan", [])):
+            ck = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+            hit = None if fresh else cache.get(ck, "shodan:api_info", ttl=SHODAN_API_INFO_TTL)
+            if hit:
+                info = dict(hit[0])
+            else:
+                info = redact_obj(shodan.api_info(key), self._secrets())
+                if not info.get("error"):
+                    cache.put(ck, "shodan:api_info", info)
+            out.append({"index": i, **{k: v for k, v in info.items() if k in ("plan", "query_credits",
+                                                                            "scan_credits", "error")}})
+        return out
+
+    def _shodan_key_order(self) -> list[str]:
+        """Shodan keys, the one with the most query credits first (a paid key before a dev key)."""
+        keys = list(self.manager._keys.get("shodan", []))
+        if len(keys) < 2:
+            return keys
+        credits = {a["index"]: a.get("query_credits") for a in self._shodan_accounts()}
+        order = sorted(range(len(keys)),
+                       key=lambda i: (-(credits[i] if isinstance(credits.get(i), int) else -1), i))
+        return [keys[i] for i in order]
+
+    def _shodan_budget_sync(self) -> list[dict[str, Any]]:
+        """Without STEALTHOPS_BUDGET_SHODAN_SEARCH, the monthly search budget follows the account:
+        credits used this month + credits Shodan says are left (all keys)."""
+        accounts = self._shodan_accounts() if self.manager._keys.get("shodan") else []
+        left = [a["query_credits"] for a in accounts if isinstance(a.get("query_credits"), int)]
+        if left:
+            used = budget.usage("shodan_search").get("month", 0)
+            budget.set_runtime_limits("shodan_search", {"month": used + sum(left)})
+        return accounts
 
     def _secrets(self) -> set[str]:
         return self.manager.secret_values()
@@ -328,7 +464,8 @@ class StealthService:
         cap = max(1, min(int(cap or DEFAULT_LIST_CAP), MAX_LIST_CAP))
         offset = max(0, int(offset or 0))
         truncated: dict[str, int] = {}
-        results = _cap_lists(results or {}, result_cap, "results", truncated)
+        results = (_cap_lists(results or {}, result_cap, "results", truncated)
+                   if self.max_result_bytes is not None else (results or {}))
         all_entities = entities or []
         page = all_entities[offset:offset + cap]
         more_entities = offset + cap < len(all_entities)
@@ -373,8 +510,8 @@ class StealthService:
             out["entities"] = [dict(e, value=ent.defang(e["value"])) for e in out["entities"]]
             if out.get("target"):
                 out["target"] = ent.defang(out["target"])
-        if tool not in SHRINK_EXEMPT_TOOLS:
-            out = _shrink_to_fit(out, offset)
+        if tool not in SHRINK_EXEMPT_TOOLS and self.max_result_bytes is not None:
+            out = _shrink_to_fit(out, offset, self.max_result_bytes)
         return self._finish(out)
 
     def _safe(self, tool: str, target: str | None, fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -436,6 +573,13 @@ class StealthService:
                     ),
                     "budget": budget.snapshot(name),
                 }
+                if spec.env_vars:
+                    providers[name].update(self._key_source(name))
+            if self.manager._keys.get("shodan"):
+                accounts = self._shodan_budget_sync()
+                providers["shodan"]["accounts"] = accounts
+                providers["shodan"]["key_order"] = ("most query credits first" if len(accounts) > 1 else None)
+                providers["shodan"]["search_budget"] = budget.snapshot("shodan_search")
             core = {name: cls for name, cls in COLLECTOR_TRAFFIC_CLASSES.items()}
             return self._envelope("list_providers", None, results={"providers": providers, "core_collectors": core},
                                   cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP)
@@ -748,6 +892,20 @@ class StealthService:
                                 "use limit=100 and page with the cursor to cover more")
             if payload.get("total") == 10000:
                 warnings.append("total=10000 is urlscan's count ceiling: read it as 10,000 or more")
+            scans = payload.get("scans") or []
+            if self.max_result_bytes is not None and scans and not error:
+                # Too many rows to return whole: keep whole rows and continue from the last one kept,
+                # instead of letting the size cap drop rows that no cursor can reach.
+                keep = _fit_count(scans, self.max_result_bytes // 2)
+                if keep < len(scans):
+                    keep = min(keep, RESULT_LIST_CAP)  # the size cap never cuts below this: the cursor holds
+                if keep < len(scans) and scans[keep - 1].get("sort"):
+                    payload = dict(payload, scans=scans[:keep], returned=keep, has_more=True,
+                                   next_cursor=scans[keep - 1]["sort"])
+                    warnings.append(f"page cut to {keep} of {len(scans)} scans to fit the result size: nothing is "
+                                    "lost, continue with the cursor (StealthService(max_result_bytes=None) returns "
+                                    "whole pages)")
+                    entry["data"] = payload
             if payload.get("has_more"):
                 warnings.append(f"more results: call again with cursor={payload.get('next_cursor')!r}")
             return self._envelope("urlscan_search", q, target_type="query", results={"urlscan": entry},
@@ -1525,7 +1683,7 @@ class StealthService:
         return item
 
     def _urlscan_collect(self, uuid_: str, key: str, include_dom: bool, scripts: bool,
-                         max_scripts: int) -> dict[str, Any]:
+                         max_scripts: int, include_body: bool = True) -> dict[str, Any]:
         from stealthops.enrichment.providers import urlscan
         res = urlscan.result(uuid_, key)
         if res.get("error"):
@@ -1534,7 +1692,7 @@ class StealthService:
         partial: dict[str, str] = {}
         reqs = res.get("requests") or []
         main = next((r for r in reqs if r.get("type") == "Document" and r.get("sha256")), None)
-        if main:
+        if main and include_body:
             body, err = urlscan.response_body(main["sha256"], key)
             if body:
                 analysis.append(self._urlscan_analyze("main document", main.get("url"), body, err == "truncated"))
@@ -1579,10 +1737,13 @@ class StealthService:
 
     def urlscan_result(self, uuid: str, dom: bool = True, scripts: bool = True, max_scripts: int = 10,
                        fresh: bool = False, defang: bool = False, offset: int = 0,
-                       limit: int = DEFAULT_LIST_CAP) -> dict[str, Any]:
+                       limit: int = DEFAULT_LIST_CAP, body: bool = True,
+                       requests_limit: int = URLSCAN_RESULT_LIST_CAP) -> dict[str, Any]:
         """Read an existing urlscan.io scan (never the site itself): page, verdicts, redirects, contacted
         hosts, form fields, plus trackers/contacts/indicators and statically decoded inline payloads from
-        the stored main document, rendered DOM and scripts."""
+        the stored main document, rendered DOM and scripts.  body=False skips the main-document
+        download (with dom=False, scripts=False the whole call is one urlscan request); every response
+        SHA-256 is in `hashes`; requests_limit sets how many request rows are returned."""
         def run() -> dict[str, Any]:
             self._refresh_keys()
             m = _UUID_RE.search(str(uuid or "").lower())
@@ -1593,14 +1754,15 @@ class StealthService:
             if reason:
                 return self._envelope("urlscan_result", u, error=reason)
             n_scripts = max(0, min(int(max_scripts or 0), 25))
-            cache_key = f"{u}\x1f{int(bool(dom))}{int(bool(scripts))}{n_scripts}"
+            cache_key = f"{u}\x1f{int(bool(dom))}{int(bool(scripts))}{n_scripts}{int(bool(body))}"
             hit = None if fresh else cache.get(cache_key, "urlscan:result", ttl=URLSCAN_RESULT_TTL)
             cached_at = None
             if hit:
                 payload, fetched = hit
                 cached_at = _iso(fetched)
             else:
-                payload = self._keyed_call("urlscan", lambda key: self._urlscan_collect(u, key, dom, scripts, n_scripts))
+                payload = self._keyed_call("urlscan", lambda key: self._urlscan_collect(u, key, dom, scripts, n_scripts,
+                                                                                     include_body=bool(body)))
                 cache_failed = None
                 if not payload.get("error") and not cache.put(cache_key, "urlscan:result", payload):
                     cache_failed = cache.last_error
@@ -1679,11 +1841,15 @@ class StealthService:
                 warnings.append(f"this is urlscan's copy from {when}: the live site may differ now")
             entities = noise.tag_entities(ent.dedupe(found), str(page.get("domain") or ""), {})
             entities.sort(key=lambda e: (e.get("extracted_from") != "decoded_inline_payload", bool(e.get("noise"))))
+            data = dict(payload)
+            hashes = list(data.pop("hashes", None) or [])  # top level: the request-row cap doesn't apply
             return self._envelope("urlscan_result", u, target_type="urlscan_scan",
                                   results={"urlscan": {"ok": True, "class": "passive-third-party",
-                                                       "cached_at": cached_at, "data": payload, "error": None}},
+                                                       "cached_at": cached_at, "data": data, "error": None}},
                                   entities=entities, warnings=warnings, defang=defang, cap=limit, offset=offset,
-                                  quota={"urlscan": budget.snapshot("urlscan")}, result_cap=URLSCAN_RESULT_LIST_CAP)
+                                  quota={"urlscan": budget.snapshot("urlscan")},
+                                  result_cap=max(1, min(int(requests_limit or URLSCAN_RESULT_LIST_CAP), 2000)),
+                                  hashes=hashes)
         return self._safe("urlscan_result", uuid, run)
 
     # ------------------------------------------------------------ Bulk triage
@@ -1917,6 +2083,13 @@ class StealthService:
         lim = max(1, min(int(limit or 50), 200))
         page = rows[off:off + lim]
         warnings = list(job["warnings"])
+        if self.max_result_bytes is not None and page:
+            keep = _fit_count(page, self.max_result_bytes // 2)
+            if keep < len(page):  # fewer whole rows, with an offset that reaches the rest
+                keep = min(keep, RESULT_LIST_CAP)
+                page, lim = page[:keep], keep
+                warnings.append(f"rows page cut to {keep} to fit the result size: continue with "
+                                f"offset={off + keep}")
         if not done:
             warnings.append(f"job still running ({progress['done']}/{progress['total']}): call bulk_status"
                             f"(job_id=\"{job['id']}\") again; rows so far are included")
@@ -1945,13 +2118,16 @@ class StealthService:
                          "host; prefer title_hash, favicon or a static sub-page")
 
     def _shodan(self, fn: Callable[[str], dict[str, Any]]) -> dict[str, Any]:
-        return self._keyed_call("shodan", fn)
+        # Paid key first; dev-plan keys answer 403 on filtered searches, so 403 moves to the next key too.
+        return self._keyed_call("shodan", fn, keys=self._shodan_key_order(), retry_codes=("401", "403", "429"))
 
     def shodan_search(self, query: str, page: int = 1, count_only: bool = False, facets: str | None = None,
                       fresh: bool = False, defang: bool = False, _tool: str = "shodan_search",
-                      _extra: dict[str, Any] | None = None) -> dict[str, Any]:
+                      _extra: dict[str, Any] | None = None, include_html: bool = False) -> dict[str, Any]:
         """Shodan search.  The total (and facets) come from the free /count endpoint first; a page of
-        results spends one query credit for filtered queries or page > 1 (budget `shodan_search`)."""
+        results spends one query credit for filtered queries or page > 1 (budget `shodan_search`).
+        Each match carries html_assets (script/link URLs with query strings); include_html=True also
+        returns the page HTML (up to 64 KB per match)."""
         def run() -> dict[str, Any]:
             from stealthops.enrichment.providers import shodan
             self._refresh_keys()
@@ -2008,6 +2184,7 @@ class StealthService:
                     extra["credit_cost"] = 0
                 else:
                     if costs_credit and self.enforce_budgets:
+                        self._shodan_budget_sync()
                         verdict = budget.check("shodan_search")
                         if not verdict.allowed:
                             return self._envelope(_tool, q, error="budget_exhausted",
@@ -2019,8 +2196,9 @@ class StealthService:
                     if not payload.get("error"):
                         cache.put(page_key, "shodan:search", payload)
                 error = payload.get("error")
+                shown = payload if include_html else shodan.strip_html(payload)
                 results["shodan"] = {"ok": not error, "class": "passive-third-party", "cached_at": cached_at,
-                                     "data": payload, "error": error}
+                                     "data": shown, "error": error}
                 if error:
                     warnings.append(f"shodan: {error}")
                 for m in payload.get("matches") or []:
@@ -2042,12 +2220,21 @@ class StealthService:
                     warnings.append(f"{total} matches; this is page {pg} (100 per page). The next page costs a "
                                     "query credit: use facets / count_only to narrow first")
             entities = noise.tag_entities(ent.dedupe(found), "", {})
-            info = self._shodan(lambda key: shodan.api_info(key)) if not count_only else {}
+            info: dict[str, Any] = {}
+            if not count_only:
+                accounts = {a["index"]: a for a in self._shodan_budget_sync()}
+                keys = self.manager._keys.get("shodan", [])
+                used_key = getattr(self._last_key, "shodan", None)
+                idx = keys.index(used_key) if used_key in keys else (
+                    self.manager._keys["shodan"].index(self._shodan_key_order()[0]) if keys else None)
+                info = dict(accounts.get(idx) or {}, key_index=idx) if idx is not None else {}
             quota = {"shodan_search": budget.snapshot("shodan_search")}
             if info.get("query_credits") is not None:
-                quota["shodan_account"] = {"plan": info.get("plan"), "query_credits_left": info.get("query_credits")}
+                quota["shodan_account"] = {"plan": info.get("plan"), "query_credits_left": info.get("query_credits"),
+                                           "key_index": info.get("key_index")}
                 limit = (budget.limits_for("shodan_search") or {}).get("month")
-                if limit and int(info.get("query_credits") or 0) > 2 * limit:
+                if (limit and budget.limits_source("shodan_search").startswith("STEALTHOPS_")
+                        and int(info.get("query_credits") or 0) > 2 * limit):
                     warnings.append(f"your Shodan plan ({info.get('plan')}) has {info.get('query_credits')} query "
                                     f"credits, but StealthOps budgets {limit}/month (the dev-plan default): set "
                                     f"STEALTHOPS_BUDGET_SHODAN_SEARCH=month=<n> to use more")
@@ -2056,9 +2243,11 @@ class StealthService:
                                   result_cap=100, **extra)
         return self._safe(_tool, query, run)
 
-    def shodan_history(self, ip: str, fresh: bool = False, defang: bool = False) -> dict[str, Any]:
-        """Per-port banner timeline for an IP (title, hashes, server, cert) from Shodan's history.
-        Spends no query credits; never contacts the IP."""
+    def shodan_history(self, ip: str, fresh: bool = False, defang: bool = False,
+                       include_html: bool = False) -> dict[str, Any]:
+        """Per-port banner timeline for an IP (title, hashes, server, cert, html_assets) from Shodan's
+        history.  include_html=True adds each span's latest page HTML (up to 64 KB).  Spends no query
+        credits; never contacts the IP."""
         def run() -> dict[str, Any]:
             from stealthops.enrichment.providers import shodan
             self._refresh_keys()
@@ -2125,7 +2314,7 @@ class StealthService:
             for name in payload.get("hostnames") or []:
                 if ent.classify(str(name)) == "domain":
                     found.append(ent._entity("domain", str(name), "shodan", "Shodan hostname"))
-            data = dict(payload)
+            data = dict(payload if include_html else shodan.strip_html(payload))
             data["pivot_queries"] = queries
             if any(not s.get("html_hash") for spans in (payload.get("ports") or {}).values() for s in spans
                    if s.get("product")):
@@ -2194,19 +2383,22 @@ class StealthService:
 
     # ------------------------------------------------------------ VirusTotal
 
-    def _keyed_call(self, provider: str, fn: Callable[[str], dict[str, Any]]) -> dict[str, Any]:
-        """One provider API call with budget + key rotation; errors come back as payloads."""
+    def _keyed_call(self, provider: str, fn: Callable[[str], dict[str, Any]], keys: list[str] | None = None,
+                    retry_codes: tuple[str, ...] = ("401", "429")) -> dict[str, Any]:
+        """One provider API call with budget + key rotation (next key on the HTTP codes in
+        retry_codes); errors come back as payloads."""
         if self.enforce_budgets:
             self._wait_for_minute_budget(provider)
             verdict = budget.check(provider)
             if not verdict.allowed:
                 return {"error": "budget_exhausted", "window": verdict.window, "resets_at": verdict.resets_at}
         payload: dict[str, Any] = {"error": "missing_api_key"}
-        for key in self.manager._keys.get(provider, []):
+        for key in (keys if keys is not None else self.manager._keys.get(provider, [])):
             payload = fn(key)
             budget.record(provider)
+            setattr(self._last_key, provider, key)
             err = str(payload.get("error") or "")
-            if not any(code in err for code in ("http 401", "http 429")):
+            if not any(f"http {code}" in err for code in retry_codes):
                 break
         return redact_obj(payload, self._secrets())
 

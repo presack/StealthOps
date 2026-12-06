@@ -239,13 +239,13 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 | Wayback Machine | `wb` / `ar` | Domain | No (free) |
 | Validin | `vl` | IP · Domain | Yes — on-demand only, personal mode only |
 
-Keys are stored in `%LOCALAPPDATA%\StealthOps\keys.env` (Windows) or `~/.config/stealthops/keys.env` (Linux). Environment variables take precedence if set. Keys are redacted from all output, including provider error messages, which can otherwise contain the request URL with the key in it.
+Keys are stored in `%LOCALAPPDATA%\StealthOps\keys.env` (Windows) or `~/.config/stealthops/keys.env` (Linux). Environment variables take precedence at startup; the MCP server and library re-read `keys.env` on every call (it wins over the environment there), and on Windows they also pick up a user-level variable changed while they run. Several keys for one provider go comma-separated (`SHODAN_API_KEY=<key1>,<key2>`): the next key is tried when one is refused or rate-limited, and for Shodan the key with the most query credits goes first. The MCP `list_providers` tool shows how many keys each provider has, where they came from, and each Shodan key's plan and credits by index (never the keys). Keys are redacted from all output, including provider error messages, which can otherwise contain the request URL with the key in it.
 
 `stealthops --providers` shows each provider's **traffic class**: `passive` (only the provider sees the lookup) or `resolver` (the provider resolves the name live, so the target's nameservers are queried).
 
 ### Budgets and caching
 
-Free tiers are small, so every provider call counts against a shared budget (one ledger for the console, CLI, web, bulk and MCP). Defaults: Validin 10/day and 50/month, VirusTotal 500/day and 4/minute, SecurityTrails 50/month, Shodan search credits 100/month, VirusTotal downloads 20/day. A per-minute limit makes StealthOps wait briefly; a daily or monthly one returns `budget_exhausted` with the reset time. `providers` shows usage.
+Free tiers are small, so every provider call counts against a shared budget (one ledger for the console, CLI, web, bulk, MCP and library use). Defaults: Validin 10/day and 50/month, VirusTotal 500/day and 4/minute, SecurityTrails 50/month, VirusTotal downloads 20/day. Shodan search credits follow your account: the monthly limit is what Shodan reports as left (plan check cached for an hour), 100/month when that can't be read; `STEALTHOPS_BUDGET_SHODAN_SEARCH=month=<n>` overrides it. A per-minute limit makes StealthOps wait briefly; a daily or monthly one returns `budget_exhausted` with the reset time. `providers` shows usage.
 
 ```
 STEALTHOPS_BUDGET_VIRUSTOTAL=day=20000,minute=500    # a premium key
@@ -253,7 +253,7 @@ STEALTHOPS_BUDGET_VALIDIN=off                        # no limit for one provider
 STEALTHOPS_BUDGETS=off                               # count only, never block
 ```
 
-Results are cached for 6 hours (shared by every interface) and cost nothing on repeat; the per-provider cache (every interface, the console included) never stores a budget or rate-limit error. In the console, a cached lookup shows enrichment for the current `enrich` setting, and `all` or a single-provider command always asks the provider again. `reload` (console), `--no-cache` (CLI) or Refresh (web) re-queries. In SERVER_MODE, users with their own keys are counted but not blocked.
+Results are cached for 6 hours and cost nothing on repeat. The cache and the budget ledger are one file for every interface, whatever the working directory: `cache.db` next to `keys.env` (set `CACHE_PATH` to use another file; an old `cache/stealthops.db` in the working directory is no longer used, and its budget counters are carried over the first time); the per-provider cache (every interface, the console included) never stores a budget or rate-limit error. In the console, a cached lookup shows enrichment for the current `enrich` setting, and `all` or a single-provider command always asks the provider again. `reload` (console), `--no-cache` (CLI) or Refresh (web) re-queries. In SERVER_MODE, users with their own keys are counted but not blocked.
 
 ---
 
@@ -372,6 +372,24 @@ Registry lookups ask registries, never the target. To route them through Tor too
 - **Evidence files:** each `active_fetch` saves the response body and a JSON record (URL, time, Tor exit IP, headers with cookie values removed, flags) under `%LOCALAPPDATA%\StealthOps\evidence\` (Linux: `~/.config/stealthops/evidence/`; override with `STEALTHOPS_EVIDENCE_DIR`). Bodies are stored once per SHA-256 as read-only `.bin` files and, on Windows, marked as downloaded from the internet, so they never run on a double-click. `index.jsonl` lists every fetch. Pass `save_evidence: false` to skip.
 - **Results go to your AI provider:** anything a tool returns becomes part of the conversation. Keep that in mind for victim data.
 
+### Using StealthOps from your own Python scripts
+
+The service layer the MCP server uses can be imported directly, sharing keys, budgets, cache and key redaction with every other interface:
+
+```python
+from stealthops import StealthService
+
+svc = StealthService(max_result_bytes=None)   # whole results; the default is shaped for an AI context
+page = svc.urlscan_search('filename:"gtm.js?id=GTM-XXXXXXX"', limit=100)
+hits = svc.shodan_search("http.title_hash:123456789")              # each match carries html_assets
+host = svc.shodan_history("198.51.100.7", include_html=True)       # page HTML per span (64 KB cap)
+scan = svc.urlscan_result(uuid, body=False, dom=False, scripts=False, requests_limit=500)  # one call; scan["hashes"]
+```
+
+The methods listed in `stealthops.service.STABLE_METHODS` keep their names, parameters and result shape (`schema_version: 1`; keys may be added, never removed). Methods starting with `_` are internal. Results say when your input was changed: `urlscan_search` sets `query_rewritten_from` when it rewrote a bare tracker ID into the `filename:` form urlscan can match. With the default `max_result_bytes`, a result that would be too large is cut to whole rows with a way to reach the rest (`next_cursor` for urlscan searches, `next_rows_offset` for bulk jobs, `next_offset` for entities).
+
+Shodan matches and history spans carry `html_assets`: the page's script and stylesheet URLs with their query strings (asset names identify a kit build; `?v=` stamps often record the install time). A history span ends when they change.
+
 ---
 
 ## Advanced
@@ -475,7 +493,7 @@ Tests: `pip install -r requirements-dev.txt` then `python -m pytest tests` (no n
 Full notes are on the [releases page](https://github.com/presack/StealthOps/releases).
 
 - **v1.1.41**: internal refactor, no behaviour change: the code now lives in the `stealthops/` package (`python main.py` still works, `python -m stealthops` too) and the tests are grouped by feature.
-- **v1.1.43**: strict mode no longer reports Tor as unavailable while it works: one slow or refused request through Tor used to mark Tor down for every lookup running alongside it (DNS, RDAP, tenant, Tranco). The circuit check now runs once for all of them and is retried before Tor counts as down; a failed request stays that request's own error; the message says why.
+- **v1.1.43**: Strict mode no longer reports Tor as unavailable while it works: one slow or refused request through Tor used to mark Tor down for every lookup running alongside it (DNS, RDAP, tenant, Tranco). The circuit check now runs once for all of them and is retried before Tor counts as down; a failed request stays that request's own error; the message says why. Library use: library use: `from stealthops import StealthService`, `max_result_bytes=None` for whole results, `STABLE_METHODS`; Shodan matches and history spans carry `html_assets` (search banners are requested unminified so the page HTML is there), `include_html`; Shodan keys ordered by query credits with 403 fallback, plans per key in `list_providers`, the search budget follows the account; key sources shown and Windows user-level keys picked up while running; urlscan pages cut to whole rows with a cursor that reaches the rest (bulk rows likewise); `urlscan_result(body=False, requests_limit=..)` and every response hash in `hashes`; one cache file for every entry point.
 - **v1.1.42**: the console prompt shows the routing mode (color-coded, plus passive and the open case); the banner's "Block Non-TOR" line became "If Tor Fails", which says what happens in the current mode; console lookups take enrichment from the per-provider cache (a provider error is never replayed from cache; cached results follow the current `enrich` setting); `mode strict` (and `--mode strict`) now blocks the direct fallback when Tor is down (`block off` / `--no-block-non-tor` re-allow it); `fp` console command for fingerprint searches; `--providers` output can be piped or redirected on Windows.
 - **v1.1.40**: README rewrite (overview, budgets and caching, current Tor behaviour) and new screenshots (`scripts/screenshots.py` regenerates them); certificate e-mail SANs are e-mail entities; the enrichment consensus says "unknown" when nothing could be scored; `--web --mode` is honoured.
 - **v1.1.39**: console case store (`case open|show|tag|add|list|close`, `export`) that records every lookup and pivot while a case is open, and `baseline`; web UI **Passive only** switch and a Context panel (Tranco popularity, noise checks).

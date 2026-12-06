@@ -43,6 +43,25 @@ DEFAULT_LIMITS: dict[str, dict[str, int]] = {
 
 _WINDOWS = ("minute", "day", "month")
 
+# Limits learned at run time from the provider account (Shodan /api-info query credits), used
+# when no STEALTHOPS_BUDGET_<PROVIDER> variable is set.  The variable always wins.
+_RUNTIME_LIMITS: dict[str, dict[str, int]] = {}
+
+
+def set_runtime_limits(provider: str, limits: dict[str, int] | None) -> None:
+    if limits:
+        _RUNTIME_LIMITS[provider] = dict(limits)
+    else:
+        _RUNTIME_LIMITS.pop(provider, None)
+
+
+def limits_source(provider: str) -> str:
+    if os.environ.get(f"STEALTHOPS_BUDGET_{provider.upper()}") is not None:
+        return f"STEALTHOPS_BUDGET_{provider.upper()}"
+    if provider in _RUNTIME_LIMITS:
+        return "provider account"
+    return "default" if provider in DEFAULT_LIMITS else "none"
+
 
 @dataclass(frozen=True)
 class BudgetCheck:
@@ -80,6 +99,8 @@ def _reset_time(window: str, now: datetime) -> str:
 def limits_for(provider: str) -> dict[str, int]:
     raw = os.environ.get(f"STEALTHOPS_BUDGET_{provider.upper()}")
     if raw is None:
+        if provider in _RUNTIME_LIMITS:
+            return dict(_RUNTIME_LIMITS[provider])
         return dict(DEFAULT_LIMITS.get(provider, {}))
     text = raw.strip().lower()
     if text in ("", "off", "none", "unlimited", "0"):
@@ -179,6 +200,7 @@ def snapshot(provider: str) -> dict[str, Any]:
     if limits:
         out["limits"] = limits
         out["remaining"] = {w: max(0, lim - used.get(w, 0)) for w, lim in limits.items()}
+        out["limits_source"] = limits_source(provider)
     return out
 
 
@@ -206,6 +228,7 @@ def exhausted_payload(provider: str, verdict: BudgetCheck) -> dict[str, Any]:
 
 
 def _reset_for_tests() -> None:  # pragma: no cover - test helper
+    _RUNTIME_LIMITS.clear()
     try:
         conn = _connect()
         conn.execute("DELETE FROM provider_usage")

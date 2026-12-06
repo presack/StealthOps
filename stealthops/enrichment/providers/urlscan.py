@@ -56,6 +56,8 @@ def search(query: str, key: str, size: int = 25, search_after: str | None = None
             "tls_age_days": page.get("tlsAgeDays"),
             "redirected": page.get("redirected"),
             "result_link": f"https://urlscan.io/result/{uuid}/" if uuid else None,
+            # this row's search_after cursor: a caller that keeps only part of a page continues from here
+            "sort": ",".join(str(v) for v in row["sort"]) if isinstance(row.get("sort"), list) else None,
         })
         if isinstance(row.get("sort"), list):
             last_sort = ",".join(str(v) for v in row["sort"])
@@ -262,6 +264,7 @@ def result(uuid: str, key: str) -> dict[str, Any]:
         "domains": _l(lists.get("domains")), "ips": _l(lists.get("ips")), "link_domains": _l(lists.get("linkDomains")),
         "urls": _l(lists.get("urls")), "asns": _l(lists.get("asns")), "certificates": certs,
         "resource_hashes": len(_l(lists.get("hashes"))),
+        "hashes": [str(h) for h in _l(lists.get("hashes")) if h],
         "requests": requests_out,
         "links": [{"href": _d(x).get("href"), "text": str(_d(x).get("text") or "")[:120]} for x in _l(data.get("links"))],
         "form_inputs": {"names": _l(data.get("inputNames"))[:50], "types": _l(data.get("inputTypes"))[:50]},
