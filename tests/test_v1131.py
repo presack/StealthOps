@@ -171,6 +171,6 @@ class TestRecordSearch:
         assert "too short" in svc.record_search("txt", "MS=ms1")["error"]
 
     def test_known_noise_tagged(self, netjail, svc) -> None:  # noqa: ANN001
-        netjail.responder = lambda m, url, kw: make_response(url, 200, _saf([_row("abc.wildjunk-a.example"), _row("real.example")]))
+        netjail.responder = lambda m, url, kw: make_response(url, 200, _saf([_row("abc.traefik.me"), _row("real.example")]))
         out = svc.reverse_lookup("ns", "ns1.host.example")
-        assert out["entities"][-1]["value"] == "abc.wildjunk-a.example" and out["entities"][-1]["noise"] == "known_junk_domain"
+        assert out["entities"][-1]["value"] == "abc.traefik.me" and out["entities"][-1]["noise"] == "known_junk_domain"

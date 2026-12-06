@@ -24,3 +24,14 @@ CLAUDE.md
 .env
 cache/
 training/
+
+# Local-only notes and tooling
+ROADMAP.md
+.claude/
+.mcp.json
+# Local data (key store, caches, evidence, case exports)
+keys.env
+*.db
+*.db-journal
+evidence/
+exports/

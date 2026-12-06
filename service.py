@@ -1289,7 +1289,7 @@ class StealthService:
                 try:
                     obs_rate = int(m.group(1)) / int(m.group(2)) if m else float(observed)
                 except (ValueError, ZeroDivisionError):
-                    return self._envelope("baseline_check", name_pattern, error="observed: 'hits/total' like 21/212")
+                    return self._envelope("baseline_check", name_pattern, error="observed: 'hits/total' like 12/150")
                 obs_text = str(observed)
             since = self._since_epoch(seen_after) if seen_after else None
             rng = _random.SystemRandom()

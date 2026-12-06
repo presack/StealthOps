@@ -22,7 +22,12 @@ _TRAINING_MODE = bool(os.environ.get("TRAINING_MODE"))
 
 
 def parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
-    parser = argparse.ArgumentParser(description="StealthOps - privacy-hardened reconnaissance utility")
+    parser = argparse.ArgumentParser(
+        description="StealthOps - privacy-hardened reconnaissance utility",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=("MCP server (for AI assistants such as Claude Code):\n"
+                "  stealthops mcp [--allow-active] [--allow-downloads] [--mode public|stealth|strict]\n"
+                "  run 'stealthops mcp --help' for details"))
     parser.add_argument("--version", action="version", version=f"StealthOps {__version__}")
     parser.add_argument("target", nargs="?", help="Domain, URL, or IP to query")
     parser.add_argument("--query", metavar="TARGET",

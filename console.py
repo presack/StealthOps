@@ -391,6 +391,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("                                     stealth - target contact (headers) via Tor; rest direct [default]")
             print("                                     strict  - target, DNS, RDAP and lookups via Tor; slower")
             print("    block <on|off>                 fail Tor-routed steps instead of falling back to direct")
+            print("                                     (header fetches never fall back, block or not)")
             print("    passive <on|off>               third-party sources only: skip live DNS, PTR, headers and")
             print("                                     providers that query the target's nameservers (MXToolbox)")
             print("    tor install|status             Tor runtime management")

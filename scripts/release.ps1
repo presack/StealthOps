@@ -123,8 +123,8 @@ $LinuxInstallLine
 "@
 }
 
-$InstallPs1 = Join-Path $ProjectRoot "install.ps1"
-$InstallSh  = Join-Path $ProjectRoot "install.sh"
+$InstallPs1 = Join-Path $ProjectRoot "scripts\install.ps1"
+$InstallSh  = Join-Path $ProjectRoot "scripts\install.sh"
 
 & $GhExe release create $Version `
     --title "StealthOps $Version" `

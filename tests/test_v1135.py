@@ -106,7 +106,7 @@ class TestBaseline:
         names = {f"198.51.100.{i}": ([f"r{i}.wild.example"] if i % 4 == 0 else [f"h{i}.other.example"])
                  for i in range(20)}
         self._stub(svc, monkeypatch, names)
-        out = svc.baseline_check("*.wild.example", asn="AS64500", n=20, observed="21/212")
+        out = svc.baseline_check("*.wild.example", asn="AS64500", n=20, observed="12/150")
         b = out["baseline"]
         assert b["matching_ips"] == 5 and b["background_rate"] == 0.25 and b["scope"] == "AS64500"
         assert b["verdict"] == "consistent_with_background" and any("known_noise" in w for w in out["warnings"])

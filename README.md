@@ -38,7 +38,7 @@ stealthops --configure-keys
 
 ---
 
-## Three interfaces
+## Interfaces
 
 ### Console — interactive mode (primary)
 
@@ -183,18 +183,18 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 | DNSDB | `ddb` | IP · Domain · URL | Yes (APIv2; domain lookups include subdomains + their IP history) |
 | urlscan.io | `us` | IP · Domain · URL | Yes |
 | AlienVault OTX | `otx` | IP · Domain | Yes |
-| Shodan | — | IP · ASN | Yes |
+| Shodan | `sh` | IP · ASN | Yes |
 | Censys | `cs` | IP · ASN | Yes |
 | GreyNoise | `gn` | IP · ASN | Yes |
-| Spur | — | IP | Yes |
+| Spur | `sr` | IP | Yes |
 | AbuseIPDB | `ab` | IP | Yes |
-| ipinfo.io | — | IP | No (free tier) |
+| ipinfo.io | `ii` | IP | No (free tier) |
 | DNSDumpster | `dd` | Domain · URL | Yes |
 | SecurityTrails | `st` | Domain · URL | Yes |
 | BGPView | `bv` | ASN | No (free) |
-| Spamhaus ASN-DROP | — | ASN | No (free) |
+| Spamhaus ASN-DROP | `sp` | ASN | No (free) |
 | RIPEstat | `rs` | ASN | No (free) |
-| Wayback Machine | `wb` | Domain | No (free) |
+| Wayback Machine | `wb` / `ar` | Domain | No (free) |
 | Validin | `vl` | IP · Domain | Yes — on-demand only, personal mode only |
 
 Keys are stored in `%LOCALAPPDATA%\StealthOps\keys.env` (Windows) or `~/.config/stealthops/keys.env` (Linux). Environment variables take precedence if set. Keys are redacted from all output, including provider error messages, which can otherwise contain the request URL with the key in it.
@@ -371,7 +371,7 @@ The `deploy/` directory contains scripts for three platforms:
 
 ```bash
 # GCP — provision VM from Cloud Shell
-bash deploy/create-vm.sh <name> my-gcp-project <zone>
+bash deploy/create-vm.sh <name> <gcp-project-id> <zone> <domain>
 
 # Azure / AWS — provision a Linux VM manually, then SSH in and run:
 bash deploy/vm-setup.sh <subdomain.yourdomain.com> <email>

@@ -34,33 +34,33 @@ class TestKnownNoise:
         noise._KNOWN = None
 
     def test_bundled_and_local_entries(self) -> None:
-        assert "bundled list" in noise.known_noise_reason("r4nd0m.wildjunk-a.example")
+        assert "bundled list" in noise.known_noise_reason("r4nd0m.traefik.me")
         assert "bundled list" in noise.known_noise_reason("app.10.1.2.3.nip.io")
         assert "local list" in noise.known_noise_reason("x.junk-local.example")
         assert noise.known_noise_reason(f"www.{TARGET_DOMAIN}") is None
-        assert noise.known_noise_reason("notwildjunk-a.example") is None
+        assert noise.known_noise_reason("nottraefik.me") is None
 
     def test_scanner_labels_only_on_subdomains(self) -> None:
         assert noise.known_noise_reason(f"notexist42.{TARGET_DOMAIN}")
         assert noise.known_noise_reason("notexist42.com") is None  # a registrable name, not a probe label
 
     def test_tagging_sorts_last_and_spares_the_target(self) -> None:
-        items = [{"type": "domain", "value": "zz.wildjunk-b.example"}, {"type": "url", "value": "http://1.2.3.4.sslip.io/a"},
+        items = [{"type": "domain", "value": "zz.localtest.me"}, {"type": "url", "value": "http://1.2.3.4.sslip.io/a"},
                  {"type": "domain", "value": f"mail.{TARGET_DOMAIN}"}]
         out = noise.tag_entities(items, TARGET_DOMAIN, {})
         assert out[0]["value"] == f"mail.{TARGET_DOMAIN}" and "noise" not in out[0]
         assert {e["noise"] for e in out[1:]} == {"known_junk_domain"} and all(e["noise_reason"] for e in out[1:])
-        own = noise.tag_entities([{"type": "domain", "value": "wildjunk-a.example"}], "wildjunk-a.example", {})
+        own = noise.tag_entities([{"type": "domain", "value": "traefik.me"}], "traefik.me", {})
         assert "noise" not in own[0]
 
     def test_lookup_warns(self, svc, monkeypatch) -> None:  # noqa: ANN001
         entry = {"ok": True, "class": "passive-third-party", "cached_at": None, "error": None,
-                 "data": {"subdomains": ["abc.wildjunk-a.example", f"www.{TARGET_DOMAIN}"]}}
+                 "data": {"subdomains": ["abc.traefik.me", f"www.{TARGET_DOMAIN}"]}}
         monkeypatch.setattr(svc, "_run_provider", lambda *a, **k: (dict(entry), None))
         out = svc.lookup(TARGET_DOMAIN, ["dnsdumpster"])
         tagged = [e for e in out["entities"] if e.get("noise") == "known_junk_domain"]
-        assert [e["value"] for e in tagged] == ["abc.wildjunk-a.example"]
-        assert out["entities"][-1]["value"] == "abc.wildjunk-a.example"  # noise sorts last
+        assert [e["value"] for e in tagged] == ["abc.traefik.me"]
+        assert out["entities"][-1]["value"] == "abc.traefik.me"  # noise sorts last
         assert any("known-noise names" in w for w in out["warnings"])
 
 def _save(url: str, body: bytes, **meta) -> dict:  # noqa: ANN003

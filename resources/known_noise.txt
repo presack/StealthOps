@@ -10,12 +10,6 @@
 # Only add a domain after a control-set check: it must appear around random
 # IPs at about the same rate as around the infrastructure you're studying.
 
-# Wildcard domains that answer every name with rotating records, so their
-# names land on random IPs in passive DNS (seen around many unrelated IPs and
-# at the same rate on random control IPs).
-domain wildjunk-a.example     # wildcard junk: random names on random IPs
-domain wildjunk-b.example    # wildcard junk: random names on random IPs
-
 # Public wildcard DNS services: <anything>.<ip>.nip.io resolves to <ip>, so
 # these names say nothing about who operates the IP.
 domain nip.io           # wildcard IP-echo DNS service

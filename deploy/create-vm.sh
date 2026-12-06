@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# create-vm.sh — provision a GCP e2-medium for a StealthOps + CTFd training deployment
+# create-vm.sh — provision a GCP e2-medium for a StealthOps web deployment
 #
 # Usage:
-#   bash deploy/create-vm.sh <deployment-name> <project-id> [zone]
+#   bash deploy/create-vm.sh <deployment-name> <project-id> [zone] [domain]
 #
 # Examples:
-#   bash deploy/create-vm.sh us   my-gcp-project us-central1-a
-#   bash deploy/create-vm.sh event1   my-gcp-project us-east1-a
+#   bash deploy/create-vm.sh event1 my-gcp-project us-central1-a example.com
+#   STEALTHOPS_DOMAIN=example.com bash deploy/create-vm.sh event1 my-gcp-project
 #
-# Zone defaults to us-central1-a if omitted.
+# Zone defaults to us-central1-a if omitted.  The domain (4th argument or
+# STEALTHOPS_DOMAIN) is only used to print the next steps: <name>.<domain>.
 # Region is derived automatically from the zone (everything before the last -X).
 #
 # This script:
@@ -17,7 +18,7 @@
 #   3. Prints the external IP and the exact next steps
 #
 # After running:
-#   - Add DNS A record at Cloudflare:  <name>.example.com → <IP>
+#   - Add a DNS A record:  <name>.<domain> → <IP>
 #     Proxy: DNS only (grey cloud) while certbot runs, switch after if desired
 #   - Wait ~60s for DNS to propagate, SSH in, run vm-setup.sh
 #   - Tear down: gcloud compute instances delete stealthops-<name> --zone=<zone>
@@ -28,11 +29,11 @@ set -euo pipefail
 DEPLOYMENT="${1:-}"
 PROJECT="${2:-}"
 ZONE="${3:-us-central1-a}"
+DOMAIN="${4:-${STEALTHOPS_DOMAIN:-}}"
 
 if [[ -z "$DEPLOYMENT" || -z "$PROJECT" ]]; then
-    echo "usage: bash deploy/create-vm.sh <deployment-name> <project-id> [zone]"
-    echo "  e.g. bash deploy/create-vm.sh us  my-gcp-project us-central1-a"
-    echo "       bash deploy/create-vm.sh event1  my-gcp-project us-east1-a"
+    echo "usage: bash deploy/create-vm.sh <deployment-name> <project-id> [zone] [domain]"
+    echo "  e.g. bash deploy/create-vm.sh event1 my-gcp-project us-central1-a example.com"
     exit 1
 fi
 
@@ -76,7 +77,7 @@ EXTERNAL_IP=$(gcloud compute instances describe "$INSTANCE" \
     --zone="$ZONE" \
     --format='get(networkInterfaces[0].accessConfigs[0].natIP)')
 
-FQDN="${DEPLOYMENT}.example.com"
+FQDN="${DEPLOYMENT}.${DOMAIN:-<your-domain>}"
 
 echo ""
 echo "==========================================================="

@@ -299,7 +299,7 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         """Is a recurring name just background noise? Samples n random IPs (from an ASN's announced
         prefixes with asn=, else global) and checks reverse passive DNS (DNSDB) for names matching
         name_pattern (a domain suffix like example.com, or a glob like *.example.com / *bank*.com).
-        Pass observed="hits/total" (e.g. "21/212": the name appeared on 21 of your 212 IPs) to get a
+        Pass observed="hits/total" (e.g. "12/150": the name appeared on 12 of your 150 IPs) to get a
         verdict: consistent_with_background, above_background or inconclusive. Use the ASN your
         investigation set is hosted in; global samples skew toward unused address space. Never
         contacts the sampled IPs. Costs one DNSDB query per sampled IP (up to 3n with asn=, 8n
