@@ -1,14 +1,13 @@
-"""Roadmap F: wildcard DNS and shared-infrastructure noise."""
+"""Noise detection: wildcard DNS, shared infrastructure, benign scanners, known-noise list."""
 
 from __future__ import annotations
 
 import pytest
 
-from conftest import FakeTor
-from test_safety_phase1 import FAKE_KEYS, TARGET_DOMAIN, TARGET_IP
-
-import noise
-from service import StealthService
+from conftest import FakeTor, make_response
+from helpers import FAKE_KEYS, TARGET_DOMAIN, TARGET_IP
+from stealthops import noise
+from stealthops.service import StealthService
 
 
 def _entry(data):  # noqa: ANN001
@@ -105,3 +104,80 @@ class TestServiceIntegration:
         out = svc.lookup(TARGET_IP, ["viewdns"])
         assert out["noise"]["shared_infrastructure"]
         assert all(e.get("noise") == "shared_infrastructure" for e in out["entities"] if e["type"] == "domain")
+
+
+class TestBenignScanners:
+    def test_greynoise_benign_is_low(self, netjail) -> None:  # noqa: ANN001
+        from stealthops.enrichment.providers import greynoise
+        netjail.responder = lambda m, url, kw: make_response(url, 200, {"ip": TARGET_IP, "noise": True, "riot": False,
+                                                                        "classification": "benign", "name": "Shodan.io"})
+        assert greynoise.run(TARGET_IP, "k")["risk_level"] == "low"
+
+    def test_known_benign_scanner_flag(self, svc_keyed, monkeypatch) -> None:  # noqa: ANN001
+        payloads = {"greynoise": {"classification": "benign", "name": "Shodan.io", "noise": True},
+                    "abuseipdb": {"abuse_confidence_score": 100, "risk_level": "high"}}
+        monkeypatch.setattr(svc_keyed.manager, "run_one", lambda t, p, passive_only=False: payloads[p])
+        out = svc_keyed.lookup(TARGET_IP, ["greynoise", "abuseipdb"])
+        assert out["noise"]["known_benign_scanner"] and "Shodan.io" in out["noise"]["known_benign_scanner_reason"]
+        assert any("known benign scanner" in w for w in out["warnings"])
+
+    def test_unclassified_scanner_not_benign(self) -> None:
+        block = noise.assess(TARGET_IP, "ip", {"greynoise": {"data": {"classification": "unknown", "noise": True}}})
+        assert block["known_benign_scanner"] is False
+
+
+class TestWildcardTriState:
+    def test_unknown_without_evidence_providers(self) -> None:
+        block = noise.assess(TARGET_DOMAIN, "domain", {"viewdns": {"data": {"domain_name": TARGET_DOMAIN}}})
+        assert block["wildcard_dns_suspected"] is None
+        assert block["wildcard_basis"] == "no passive-DNS/subdomain provider in this lookup"
+
+    def test_false_with_basis(self) -> None:
+        block = noise.assess(TARGET_DOMAIN, "domain", {"dnsdumpster": {"data": {"subdomains": [f"www.{TARGET_DOMAIN}"]}}})
+        assert block["wildcard_dns_suspected"] is False and block["wildcard_basis"] == ["dnsdumpster"]
+
+    def test_true_with_basis(self) -> None:
+        rows = [{"rrname": f"*.{TARGET_DOMAIN}.", "rrtype": "A", "rdata": ["192.0.2.1"]}]
+        block = noise.assess(TARGET_DOMAIN, "domain", {"dnsdb": {"data": {"rrsets": rows}}})
+        assert block["wildcard_dns_suspected"] is True and block["wildcard_basis"] == ["dnsdb"]
+
+
+class TestKnownNoise:
+    @pytest.fixture(autouse=True)
+    def fresh_list(self, isolated_env, monkeypatch, tmp_path):  # noqa: ANN001
+        local = tmp_path / "my_noise.txt"
+        local.write_text("domain junk-local.example  # my control-set result\n# comment\nbogus line\n", encoding="utf-8")
+        monkeypatch.setenv("STEALTHOPS_KNOWN_NOISE", str(local))
+        noise.load_known_noise(refresh=True)
+        yield
+        noise._KNOWN = None
+
+    def test_bundled_and_local_entries(self) -> None:
+        assert "bundled list" in noise.known_noise_reason("r4nd0m.traefik.me")
+        assert "bundled list" in noise.known_noise_reason("app.10.1.2.3.nip.io")
+        assert "local list" in noise.known_noise_reason("x.junk-local.example")
+        assert noise.known_noise_reason(f"www.{TARGET_DOMAIN}") is None
+        assert noise.known_noise_reason("nottraefik.me") is None
+
+    def test_scanner_labels_only_on_subdomains(self) -> None:
+        assert noise.known_noise_reason(f"notexist42.{TARGET_DOMAIN}")
+        assert noise.known_noise_reason("notexist42.com") is None  # a registrable name, not a probe label
+
+    def test_tagging_sorts_last_and_spares_the_target(self) -> None:
+        items = [{"type": "domain", "value": "zz.localtest.me"}, {"type": "url", "value": "http://1.2.3.4.sslip.io/a"},
+                 {"type": "domain", "value": f"mail.{TARGET_DOMAIN}"}]
+        out = noise.tag_entities(items, TARGET_DOMAIN, {})
+        assert out[0]["value"] == f"mail.{TARGET_DOMAIN}" and "noise" not in out[0]
+        assert {e["noise"] for e in out[1:]} == {"known_junk_domain"} and all(e["noise_reason"] for e in out[1:])
+        own = noise.tag_entities([{"type": "domain", "value": "traefik.me"}], "traefik.me", {})
+        assert "noise" not in own[0]
+
+    def test_lookup_warns(self, svc_keyed, monkeypatch) -> None:  # noqa: ANN001
+        entry = {"ok": True, "class": "passive-third-party", "cached_at": None, "error": None,
+                 "data": {"subdomains": ["abc.traefik.me", f"www.{TARGET_DOMAIN}"]}}
+        monkeypatch.setattr(svc_keyed, "_run_provider", lambda *a, **k: (dict(entry), None))
+        out = svc_keyed.lookup(TARGET_DOMAIN, ["dnsdumpster"])
+        tagged = [e for e in out["entities"] if e.get("noise") == "known_junk_domain"]
+        assert [e["value"] for e in tagged] == ["abc.traefik.me"]
+        assert out["entities"][-1]["value"] == "abc.traefik.me"  # noise sorts last
+        assert any("known-noise names" in w for w in out["warnings"])

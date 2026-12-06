@@ -49,9 +49,9 @@ $pyiArgs = @(
     "--collect-submodules", "mcp.types",
     "--collect-submodules", "mcp.os",
     "--collect-submodules", "mcp_types",
-    "--hidden-import", "_version",
-    "--hidden-import", "mcp_server",
-    "--add-data", "$(Join-Path $ProjectRoot 'resources');resources"
+    "--hidden-import", "stealthops._version",
+    "--hidden-import", "stealthops.mcp_server",
+    "--add-data", "$(Join-Path $ProjectRoot 'stealthops\resources');resources"
 )
 if (Test-Path $TorVendor) {
     Write-Host "Bundling Tor runtime from $TorVendor"

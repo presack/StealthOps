@@ -60,8 +60,8 @@ if (-not $GhExe) {
 
 # ── Stamp version ────────────────────────────────────────────────────────────
 $VersionNum = $Version.TrimStart("v")
-Set-Content (Join-Path $ProjectRoot "_version.py") "__version__ = `"$VersionNum`"`n"
-git add "_version.py"
+Set-Content (Join-Path $ProjectRoot "stealthops\_version.py") "__version__ = `"$VersionNum`"`n"
+git add "stealthops/_version.py"
 git commit -m "Bump version to $Version"
 git push
 

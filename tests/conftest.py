@@ -206,10 +206,29 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # noqa: AN
 def _no_tranco_spacing(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # noqa: ANN001
     """Tranco calls are spaced ~1 s apart in production; tests never reach the real API.
     Case exports go to the test's tmp folder, never ~/Downloads."""
-    from enrichment.providers import tranco
+    from stealthops.enrichment.providers import tranco
     monkeypatch.setattr(tranco, "MIN_INTERVAL", 0.0)
     # Some tests run lookup() without netjail (fake provider runs): keep the Tranco rank
     # off the network unless a test puts tranco.REAL_RANK back (under netjail).
     monkeypatch.setattr(tranco, "rank", lambda domain, proxies=None: {"source": "tranco", "domain": domain,
                                                                        "ranked": False})
     monkeypatch.setenv("STEALTHOPS_EXPORT_DIR", str(tmp_path / "exports"))
+
+
+@pytest.fixture
+def svc(isolated_env):  # noqa: ANN001
+    """A service with no API keys and Tor up."""
+    from stealthops.service import StealthService
+    return StealthService(tor_engine=FakeTor(up=True), load_keystore=False)
+
+
+@pytest.fixture
+def svc_keyed(isolated_env, monkeypatch):  # noqa: ANN001
+    """A service with every fake API key set, a fresh budget ledger and Tor up."""
+    from stealthops import budget
+    from helpers import FAKE_KEYS
+    from stealthops.service import StealthService
+    for k, v in FAKE_KEYS.items():
+        monkeypatch.setenv(k, v)
+    budget._reset_for_tests()
+    return StealthService(tor_engine=FakeTor(up=True), load_keystore=False)

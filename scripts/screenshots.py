@@ -27,7 +27,7 @@ OUT = Path(sys.argv[1])
 OUT.mkdir(parents=True, exist_ok=True)
 os.environ["STEALTHOPS_CASES_DB"] = str(OUT / "cases.db")
 os.environ["STEALTHOPS_EXPORT_DIR"] = str(OUT / "exports")
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # repo root: the stealthops package
 
 EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 FG = {30: "#1e1e1e", 31: "#e06c75", 32: "#98c379", 33: "#e5c07b", 34: "#61afef", 35: "#c678dd", 36: "#56b6c2",
@@ -91,8 +91,8 @@ def shoot(html_text: str, name: str, width: int, height: int) -> None:
 
 
 def force_color() -> None:
-    import formatter
-    import console
+    from stealthops import formatter
+    from stealthops import console
     formatter.interactive_stdio = lambda: True
     formatter._ANSI_READY = True
     if hasattr(console, "interactive_stdio"):
@@ -102,8 +102,8 @@ def force_color() -> None:
 def run_console(lines: list[str], mode: str) -> str:
     import argparse
     import builtins
-    import console
-    from tor_engine import TorEngine
+    from stealthops import console
+    from stealthops.tor_engine import TorEngine
     force_color()
     buf = io.StringIO()
     feed = iter(lines)
@@ -137,10 +137,10 @@ if which in ("console", "all"):
     (OUT / "console.txt").write_text(text, encoding="utf-8")
 
 if which in ("cli", "all"):
-    import runner
-    from core_ops import QueryConfig, StealthQueryEngine
-    from enrichment import EnrichmentManager
-    from tor_engine import TorEngine
+    from stealthops import runner
+    from stealthops.core_ops import QueryConfig, StealthQueryEngine
+    from stealthops.enrichment import EnrichmentManager
+    from stealthops.tor_engine import TorEngine
     force_color()
     runner.interactive_stdio = lambda: False  # no elapsed line
     buf = io.StringIO()

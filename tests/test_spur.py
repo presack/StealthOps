@@ -5,12 +5,12 @@ from __future__ import annotations
 import unittest
 from unittest.mock import Mock, patch
 
-from enrichment.providers import spur
-from formatter import format_enrichment_report
+from stealthops.enrichment.providers import spur
+from stealthops.formatter import format_enrichment_report
 
 
 class SpurTests(unittest.TestCase):
-    @patch("enrichment.providers.spur.requests.get")
+    @patch("stealthops.enrichment.providers.spur.requests.get")
     def test_extracts_operator_from_tunnel_list(self, get: Mock) -> None:
         get.return_value.status_code = 200
         get.return_value.json.return_value = {
@@ -35,7 +35,7 @@ class SpurTests(unittest.TestCase):
         report = format_enrichment_report({"providers": {"spur": result}})
         self.assertIn("- tunnel_operator: MULLVAD_VPN", report)
 
-    @patch("enrichment.providers.spur.requests.get")
+    @patch("stealthops.enrichment.providers.spur.requests.get")
     def test_supports_legacy_tunnel_object(self, get: Mock) -> None:
         get.return_value.status_code = 200
         get.return_value.json.return_value = {

@@ -45,9 +45,9 @@ echo "==> Running PyInstaller"
   --collect-submodules mcp.types \
   --collect-submodules mcp.os \
   --collect-submodules mcp_types \
-  --hidden-import mcp_server \
-  --add-data "$PROJECT_ROOT/resources:resources" \
-  --hidden-import _version \
+  --hidden-import stealthops.mcp_server \
+  --add-data "$PROJECT_ROOT/stealthops/resources:resources" \
+  --hidden-import stealthops._version \
   "$PROJECT_ROOT/main.py"
 
 echo "Build complete: $PROJECT_ROOT/dist/linux/stealthops"
