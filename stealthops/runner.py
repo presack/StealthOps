@@ -56,8 +56,12 @@ def execute_query(
     headers_pending: bool = False,
     use_cache: bool = False,
     fresh: bool = False,
+    cache_enrichment: bool = False,
 ) -> tuple[int, dict | None]:
     """Run a core query (+ optional enrichment) and print the report.
+
+    cache_enrichment=True (console) takes enrichment from the per-provider cache even
+    when the core result is not cached here (the console keeps its own core cache).
 
     headers_pending=True means the caller fetches HTTP headers in the
     background (Tor-routed); the report shows them as pending.
@@ -101,22 +105,10 @@ def execute_query(
                 _cache_module.put(target, scope, {k: v for k, v in result.items() if k not in ("enrichment", "headers")})
         if headers_pending:
             result["headers"] = {"url": target, "pending": True, "tor_routed": True}
-        provider_ages: dict[str, int] = {}
-        if enrichment_manager and parse_enrichment_selection(enrichment_selection):
-            if use_cache:
-                enrichment = run_with_activity(
-                    "Gathering enrichment",
-                    lambda: enrichment_manager.run_cached(target, enrichment_selection, passive_only=passive,
-                                                          fresh=fresh),
-                )
-                for name, payload in (enrichment.get("providers") or {}).items():
-                    if isinstance(payload, dict) and "_cached_at" in payload:
-                        provider_ages[name] = int(payload.pop("_cached_at"))
-            else:
-                enrichment = run_with_activity(
-                    "Gathering enrichment",
-                    lambda: enrichment_manager.run(target, enrichment_selection, passive_only=passive),
-                )
+        enrichment, provider_ages = gather_enrichment(
+            enrichment_manager, target, enrichment_selection, passive,
+            cached=use_cache or cache_enrichment, fresh=fresh)
+        if enrichment is not None:
             result["enrichment"] = enrichment
             if not emit_json:
                 result["enrichment"]["_use_color"] = bool(use_color)
@@ -136,19 +128,46 @@ def execute_query(
         return 1, None
 
 
+def gather_enrichment(
+    enrichment_manager: EnrichmentManager | None,
+    target: str,
+    selection: str,
+    passive: bool,
+    cached: bool = True,
+    fresh: bool = False,
+) -> tuple[dict | None, dict[str, int]]:
+    """Enrichment for target (None when the selection is off) plus {provider: cached_at} for
+    the providers served from the per-provider cache.  Errors are never cached there."""
+    provider_ages: dict[str, int] = {}
+    if not (enrichment_manager and parse_enrichment_selection(selection)):
+        return None, provider_ages
+    if cached:
+        enrichment = run_with_activity(
+            "Gathering enrichment",
+            lambda: enrichment_manager.run_cached(target, selection, passive_only=passive, fresh=fresh))
+        for name, payload in (enrichment.get("providers") or {}).items():
+            if isinstance(payload, dict) and "_cached_at" in payload:
+                provider_ages[name] = int(payload.pop("_cached_at"))
+    else:
+        enrichment = run_with_activity(
+            "Gathering enrichment", lambda: enrichment_manager.run(target, selection, passive_only=passive))
+    return enrichment, provider_ages
+
+
 def _age(epoch: int) -> str:
     minutes = max(0, int((time.time() - epoch) / 60))
     return f"{minutes}m" if minutes < 60 else f"{minutes // 60}h {minutes % 60}m"
 
 
-def _cache_note(core_cached_at: int | None, provider_ages: dict[str, int]) -> str | None:
+def _cache_note(core_cached_at: int | None, provider_ages: dict[str, int],
+                hint: str = "--no-cache to refresh") -> str | None:
     parts = []
     if core_cached_at:
         parts.append(f"core cached {_age(core_cached_at)} ago")
     if provider_ages:
         oldest = min(provider_ages.values())
         parts.append(f"{len(provider_ages)} provider(s) from cache (oldest {_age(oldest)})")
-    return f"[{'; '.join(parts)} — --no-cache to refresh]" if parts else None
+    return f"[{'; '.join(parts)} — {hint}]" if parts else None
 
 
 def execute_enrichment_only(

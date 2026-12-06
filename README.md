@@ -59,6 +59,8 @@ The console is the primary workflow. Type an indicator to look it up; everything
 stealthops --console
 ```
 
+The prompt shows the routing mode, color-coded like the banner: `stealthops[stealth]>`, `stealthops[strict+passive]>` with passive-only on, `stealthops[public|my-case]>` with a case open. The banner's "If Tor Fails" line says what happens to Tor-routed steps when Tor is down in the current mode (see `block on|off` below).
+
 Key commands:
 
 ```
@@ -79,6 +81,8 @@ record txt "<value>"          domains publishing an exact TXT value (verificatio
 ct [domain] [expired]         certificate transparency (crt.sh): names, issuers, co-certificate names
 shodan history <ip>           per-port history with pivot queries (free)
 shodan count|search <query>   Shodan search (count is free; a page can cost a query credit)
+fp <kind> <value> [count]     hosts sharing a fingerprint: favicon, html, title, headers, dom, jarm,
+                              cert, serial; fp favicon file=<sha256> hashes a saved evidence file
 urlscan search <query>        search existing urlscan.io scans (never submits a scan)
 urlscan result <uuid>         a stored scan: page, scripts, trackers, statically decoded payloads
 more                          next page of the last pivot or case result
@@ -249,7 +253,7 @@ STEALTHOPS_BUDGET_VALIDIN=off                        # no limit for one provider
 STEALTHOPS_BUDGETS=off                               # count only, never block
 ```
 
-Results are cached for 6 hours (shared by every interface) and cost nothing on repeat; the per-provider cache (CLI, web, bulk, MCP) never stores a budget or rate-limit error. `reload` (console), `--no-cache` (CLI) or Refresh (web) re-queries. In SERVER_MODE, users with their own keys are counted but not blocked.
+Results are cached for 6 hours (shared by every interface) and cost nothing on repeat; the per-provider cache (every interface, the console included) never stores a budget or rate-limit error. In the console, a cached lookup shows enrichment for the current `enrich` setting, and `all` or a single-provider command always asks the provider again. `reload` (console), `--no-cache` (CLI) or Refresh (web) re-queries. In SERVER_MODE, users with their own keys are counted but not blocked.
 
 ---
 
@@ -471,6 +475,7 @@ Tests: `pip install -r requirements-dev.txt` then `python -m pytest tests` (no n
 Full notes are on the [releases page](https://github.com/presack/StealthOps/releases).
 
 - **v1.1.41**: internal refactor, no behaviour change: the code now lives in the `stealthops/` package (`python main.py` still works, `python -m stealthops` too) and the tests are grouped by feature.
+- **v1.1.42**: the console prompt shows the routing mode (color-coded, plus passive and the open case); the banner's "Block Non-TOR" line became "If Tor Fails", which says what happens in the current mode; console lookups take enrichment from the per-provider cache (a provider error is never replayed from cache; cached results follow the current `enrich` setting); `fp` console command for fingerprint searches; `--providers` output can be piped or redirected on Windows.
 - **v1.1.40**: README rewrite (overview, budgets and caching, current Tor behaviour) and new screenshots (`scripts/screenshots.py` regenerates them); certificate e-mail SANs are e-mail entities; the enrichment consensus says "unknown" when nothing could be scored; `--web --mode` is honoured.
 - **v1.1.39**: console case store (`case open|show|tag|add|list|close`, `export`) that records every lookup and pivot while a case is open, and `baseline`; web UI **Passive only** switch and a Context panel (Tranco popularity, noise checks).
 - **v1.1.38**: console pivot commands (`reverse`, `record`, `ct`, `shodan history|count|search`, `urlscan search|result`, `more`) on the same service layer as MCP; a CONTEXT section in the report (Tranco popularity, known noise, CDN/shared infrastructure, wildcard DNS, benign scanners); Tranco popularity is now part of every domain lookup (free, routed like the tenant lookups).

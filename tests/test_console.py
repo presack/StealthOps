@@ -182,7 +182,97 @@ class TestConsoleCase:
                                   no_color=True, install_tor=False)
         assert console.run_console(args, FakeTor(up=False)) == 0
         out = capsys.readouterr().out
-        assert "stealthops[op-console]> " in prompts and prompts[-1] == "stealthops> "
+        assert "stealthops[public|op-console]> " in prompts and prompts[-1] == "stealthops[public]> "
         assert "[case op-console] +4 entities" in out
         assert "=== CASE SHOW ===" in out and "saved: " in out
         assert out.count("+4 entities") == 1  # nothing recorded after `case close`
+
+
+class TestPromptAndBanner:
+    def test_prompt_shows_mode_passive_and_case(self) -> None:
+        assert console.console_prompt("strict") == "stealthops[strict]> "
+        assert console.console_prompt("stealth", passive=True) == "stealthops[stealth+passive]> "
+        assert console.console_prompt("public", case="op-1") == "stealthops[public|op-1]> "
+        colored = console.console_prompt("strict", use_color=True)
+        assert colored == "stealthops[\033[95mstrict\033[0m]> "
+        # GNU readline must not count escape codes as prompt width
+        assert console.console_prompt("stealth", use_color=True, readline_active=True) == \
+            "stealthops[\001\033[96m\002stealth\001\033[0m\002]> "
+
+    def test_prompt_follows_mode_command(self, netjail, isolated_env, monkeypatch, capsys) -> None:  # noqa: ANN001
+        prompts: list[str] = []
+        feed = iter(["mode strict", "passive on", "mode public", "exit"])
+        monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or next(feed))
+        monkeypatch.setattr(console.os, "system", lambda cmd: 0)
+        args = argparse.Namespace(mode="stealth", json=False, block_non_tor=False, headers=False, enrich="off",
+                                  no_color=True, install_tor=False)
+        assert console.run_console(args, FakeTor(up=True)) == 0
+        assert prompts == ["stealthops[stealth]> ", "stealthops[strict]> ", "stealthops[strict+passive]> ",
+                           "stealthops[public+passive]> "]
+
+    def test_banner_explains_tor_failure_per_mode(self) -> None:
+        from stealthops.core_ops import QueryConfig, StealthQueryEngine
+
+        def line(mode: str, block: bool) -> str:
+            eng = StealthQueryEngine(FakeTor(up=True), QueryConfig(route_mode=mode, block_non_tor=block))
+            text = console.render_status_lines(eng, FakeTor(up=True), True, False, False)
+            assert "Block Non-TOR" not in text
+            return next(x for x in text.splitlines() if "If Tor Fails" in x)
+
+        assert "n/a - public mode" in line("public", False)
+        assert "never direct" in line("stealth", False)
+        assert "go direct with a warning" in line("strict", False)
+        assert "Blocked" in line("strict", True) and "Blocked" in line("stealth", True)
+
+
+class TestFingerprintCommand:
+    @pytest.mark.parametrize("line,expected", [
+        ("fp favicon -123456", ("fingerprint_search", {"kind": "favicon", "count_only": False, "value": "-123456"})),
+        ("fp title 98765 count", ("fingerprint_search", {"kind": "title_hash", "count_only": True, "value": "98765"})),
+        ("fingerprint jarm 2ad2ad00 page=2",
+         ("fingerprint_search", {"kind": "jarm", "count_only": False, "value": "2ad2ad00", "page": 2})),
+        ("fp html file=ABCDEF", ("fingerprint_search", {"kind": "html_hash", "count_only": False,
+                                                        "evidence_sha256": "abcdef"})),
+    ])
+    def test_parse(self, line: str, expected: tuple) -> None:
+        assert console.parse_pivot_command(shlex.split(line)) == expected
+
+    def test_usage_and_paging(self) -> None:
+        for line in ("fp", "fp favicon", "fp bogus 1", "fp favicon 1 file=ab"):
+            assert console.parse_pivot_command(shlex.split(line)).startswith("usage: fp")
+        last = {"method": "fingerprint_search", "kwargs": {"kind": "favicon", "value": "1"},
+                "result": {"next_page": 2}}
+        assert console.next_page(last) == ("fingerprint_search", {"kind": "favicon", "value": "1", "page": 2})
+
+
+class TestConsoleCache:
+    """The console's own core cache never holds enrichment: that comes from the per-provider
+    cache (errors never stored) and follows the current 'enrich' setting."""
+
+    def _session(self, monkeypatch, capsys, lines, calls):  # noqa: ANN001
+        def fake_query(*a, **k):  # noqa: ANN002, ANN003
+            calls.append(k)
+            return 0, dict(LOOKUP)
+        monkeypatch.setattr(console, "execute_query", fake_query)
+        monkeypatch.setattr(console, "internet_available", lambda timeout=1.0: True)
+        feed = iter(lines)
+        monkeypatch.setattr("builtins.input", lambda prompt="": next(feed))
+        monkeypatch.setattr(console.os, "system", lambda cmd: 0)
+        args = argparse.Namespace(mode="public", json=False, block_non_tor=False, headers=False, enrich="off",
+                                  no_color=True, install_tor=False)
+        assert console.run_console(args, FakeTor(up=True)) == 0
+        return capsys.readouterr().out
+
+    def test_enrichment_errors_not_cached_and_reload_is_fresh(self, netjail, case_env, monkeypatch, capsys) -> None:  # noqa: ANN001
+        from stealthops import cache
+        calls: list[dict] = []
+        out = self._session(monkeypatch, capsys, ["evil-target.example", "reload", "exit"], calls)
+        assert calls[0]["cache_enrichment"] is True and calls[0]["fresh"] is False
+        assert calls[1]["fresh"] is True
+        stored, _ = cache.get("evil-target.example", "full")
+        assert "enrichment" not in stored and stored["dns"]["a"] == ["198.51.100.7"]
+        # a later session serves the core result from cache and re-runs nothing
+        calls.clear()
+        out = self._session(monkeypatch, capsys, ["evil-target.example", "exit"], calls)
+        assert calls == [] and "core cached" in out and "type 'reload' to refresh" in out
+        assert "budget_exhausted" not in out

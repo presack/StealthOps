@@ -153,7 +153,7 @@ if which in ("cli", "all"):
 
 if which in ("render", "all"):
     con = (OUT / "console.txt").read_text(encoding="utf-8").rstrip()
-    con = con[: con.rfind("stealthops[demo-case]> exit")].rstrip() if "exit" in con[-40:] else con
+    con = con[: con.rfind("stealthops[", 0, con.rfind("|demo-case]> exit"))].rstrip() if "exit" in con[-40:] else con
     shoot(terminal_page("stealthops --console", con, 1180), "console", 1230, 1400)
     cli = (OUT / "cli.txt").read_text(encoding="utf-8")
     first, rest = cli.split("\n", 1)

@@ -286,6 +286,18 @@ def run_web(args: argparse.Namespace, host_override: str | None = None, port_ove
     )
 
 
+def _utf8_when_redirected() -> None:
+    """Piped/redirected output on Windows defaults to the ANSI code page (cp1252), which
+    can't encode the box characters in the tables (`stealthops --providers | more` used to
+    crash).  Write UTF-8 there; an interactive console already handles Unicode."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if not stream.isatty() and (stream.encoding or "").lower().replace("-", "") != "utf8":
+                stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main() -> int:
     # `stealthops mcp ...` is a separate entry point (stdio MCP server): dispatch
     # before the normal parser and before any startup output or update check,
@@ -293,6 +305,7 @@ def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "mcp":
         from stealthops.mcp_server import main as mcp_main
         return mcp_main(sys.argv[2:])
+    _utf8_when_redirected()
 
     parser, args = parse_args()
 
@@ -322,7 +335,7 @@ def main() -> int:
         if not _os.environ.get("SERVER_MODE"):
             from stealthops.keystore import get_all as _ks_all
             _key_data = _ks_all()
-        for line in manager.format_provider_status_lines(key_data=_key_data):
+        for line in manager.format_provider_status_lines(use_color=color_enabled(args.no_color), key_data=_key_data):
             print(line)
         return 0
 

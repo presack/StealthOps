@@ -64,3 +64,17 @@ class TestCliCache:
         runner.execute_query(passive, TARGET_DOMAIN, True, use_cache=True)
         assert passive.calls == 1  # the full cached result never stands in for a passive one
         assert cache.get(TARGET_DOMAIN, "core-passive") and cache.get(TARGET_DOMAIN, "core")
+
+
+def test_redirected_output_is_utf8(monkeypatch) -> None:  # noqa: ANN001
+    """`stealthops --providers | more` on Windows: cp1252 can't encode the table's box characters."""
+    import io
+    import sys
+
+    from stealthops import cli
+    out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", io.TextIOWrapper(io.BytesIO(), encoding="cp1252"))
+    cli._utf8_when_redirected()
+    assert sys.stdout.encoding == "utf-8"
+    print("──")  # would raise UnicodeEncodeError under cp1252

@@ -12,8 +12,9 @@ import threading
 
 try:
     import readline  # noqa: F401  enables arrow-key history for input() on Linux
+    _READLINE = True
 except ImportError:
-    pass
+    _READLINE = False
 
 from stealthops._version import __version__
 from stealthops.core_ops import (
@@ -34,7 +35,7 @@ from stealthops.formatter import (
 from stealthops import cache as _cache_module
 import time as _time_module
 
-from stealthops.runner import execute_enrichment_only, execute_query
+from stealthops.runner import _cache_note, execute_enrichment_only, execute_query, gather_enrichment
 from stealthops.tor_engine import TorEngine
 from stealthops.utils import refang
 
@@ -71,6 +72,37 @@ def render_console_banner(
     return banner
 
 
+ROUTE_COLORS = {"strict": "95", "stealth": "96", "public": "93"}
+
+
+def tor_fallback_status(config: QueryConfig) -> tuple[str, str]:
+    """(text, ANSI color) for the banner's "If Tor Fails" line: what happens to Tor-routed
+    steps when Tor is down.  `block on|off` (--block-non-tor) decides it; header fetches
+    never go direct either way (v1.1.36), so only strict mode has anything to fall back."""
+    mode = config.route_mode
+    if mode == "public":
+        return "n/a - public mode uses no Tor", "90"
+    if config.block_non_tor:
+        return "Blocked - Tor-routed steps fail, nothing goes direct", "92"
+    if mode == "stealth":
+        return "Header fetch fails (never direct)", "90"
+    return "DNS/RDAP/tenant go direct with a warning ('block on' stops that)", "93"
+
+
+def console_prompt(route_mode: str, passive: bool = False, case: str | None = None,
+                   use_color: bool = False, readline_active: bool = False) -> str:
+    """stealthops[strict]> / stealthops[stealth+passive|case-name]>; the mode is colored like the
+    banner.  With GNU readline the escape codes are wrapped in \001/\002 so line editing
+    measures the prompt correctly."""
+    tag = route_mode + ("+passive" if passive else "")
+    if use_color:
+        start, end = f"\033[{ROUTE_COLORS.get(route_mode, '93')}m", "\033[0m"
+        if readline_active:
+            start, end = f"\001{start}\002", f"\001{end}\002"
+        tag = f"{start}{tag}{end}"
+    return f"stealthops[{tag}|{case}]> " if case else f"stealthops[{tag}]> "
+
+
 def render_status_lines(
     query_engine: StealthQueryEngine,
     tor_engine: TorEngine,
@@ -95,20 +127,19 @@ def render_status_lines(
         err = truncate_text(tor_engine.last_error or "Unavailable")
         tor_status = f"Unavailable ({err})"
 
-    block_mode = "On" if query_engine.config.block_non_tor else "Off"
+    fallback_text, fallback_color = tor_fallback_status(query_engine.config)
     if query_engine.config.passive_only:
         route = f"{route} | PASSIVE ONLY"
     output_mode = "JSON" if emit_json else "Pretty"
-    route_color = {"strict": "95", "stealth": "96"}.get(mode, "93")
-    route_disp = _c(use_color, route, route_color)
+    route_disp = _c(use_color, route, ROUTE_COLORS.get(mode, "93"))
     tor_disp = _c(use_color, tor_status, "92" if tor_ok and mode != "public" else "93")
-    block_disp = _c(use_color, block_mode, "91" if block_mode == "On" else "90")
+    fallback_disp = _c(use_color, fallback_text, fallback_color)
     output_disp = _c(use_color, output_mode, "95" if output_mode == "JSON" else "97")
 
     return (
         f"  > Route Mode ...................... [{route_disp}]\n"
         f"  > TOR Routing ..................... [{tor_disp}]\n"
-        f"  > Block Non-TOR ................... [{block_disp}]\n"
+        f"  > If Tor Fails .................... [{fallback_disp}]\n"
         f"  > Output Mode ..................... [{output_disp}]"
     )
 
@@ -206,11 +237,16 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
     bg_notices: list[str] = []
     at_prompt = False
 
+    def _prompt() -> str:
+        return console_prompt(query_engine.config.route_mode, query_engine.config.passive_only,
+                              _svc_holder[0].active_case if _svc_holder else None, use_color,
+                              _READLINE and os.name != "nt")
+
     def _post_notice(notice: str) -> None:
         """Print now if idle at the prompt, else before the next prompt."""
         with bg_lock:
             if at_prompt:
-                sys.stdout.write(f"\n{notice}\nstealthops> ")
+                sys.stdout.write(f"\n{notice}\n{_prompt()}")
                 sys.stdout.flush()
             else:
                 bg_notices.append(notice)
@@ -258,18 +294,45 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _run_query(target_value: str) -> tuple[int, dict | None]:
-        """execute_query, deferring Tor-routed headers to the background."""
+    def _run_query(target_value: str, fresh: bool = False) -> tuple[int, dict | None]:
+        """execute_query, deferring Tor-routed headers to the background.  Enrichment comes
+        from the per-provider cache (fresh=True refreshes it); the core result is stored
+        under the console's own scope by _store_result."""
         background = _headers_in_background()
         rc, result_data = execute_query(
             query_engine, target_value, emit_json,
             use_color=use_color, include_headers=include_headers and not background,
             enrichment_manager=enrichment_manager, enrichment_selection=enrich_selection,
-            headers_pending=background,
+            headers_pending=background, cache_enrichment=True, fresh=fresh,
         )
         if rc == 0 and result_data and background:
             _start_bg_headers(target_value, result_data)
         return rc, result_data
+
+    def _store_result(target_value: str, result_data: dict) -> None:
+        """Console core cache: the result without enrichment (that lives in the per-provider
+        cache, which never keeps errors, and follows the current 'enrich' setting)."""
+        _cache_module.put(target_value, _core_scope(), {k: v for k, v in result_data.items() if k != "enrichment"})
+
+    def _show_cached(target_value: str, hit: tuple) -> dict:
+        """Print a cached core result with enrichment for the current selection; returns it."""
+        cached_data, cached_ts = dict(hit[0]), hit[1]
+        cached_data.pop("enrichment", None)
+        cached_data = _refresh_cached_headers(target_value, cached_data)
+        enrichment, provider_ages = gather_enrichment(enrichment_manager, target_value, enrich_selection,
+                                                      bool(query_engine.config.passive_only))
+        if enrichment is not None:
+            cached_data["enrichment"] = enrichment
+            if not emit_json:
+                enrichment["_use_color"] = bool(use_color)
+        if emit_json:
+            import json as _json
+            print(_json.dumps(cached_data, indent=2))
+        else:
+            from stealthops.formatter import format_cli_report, colorize_report
+            print(colorize_report(format_cli_report(cached_data), use_color))
+        print(_cache_note(cached_ts, provider_ages, hint="type 'reload' to refresh"))
+        return cached_data
 
     def _refresh_cached_headers(target_value: str, cached_data: dict) -> dict:
         """Cached result without headers while headers are on: fetch them."""
@@ -333,8 +396,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
         try:
             with bg_lock:
                 at_prompt = True
-            _case_name = _svc_holder[0].active_case if _svc_holder else None
-            raw_in = input(f"stealthops[{_case_name}]> " if _case_name else "stealthops> ")
+            raw_in = input(_prompt())
         except EOFError:
             shutdown_web()
             print("")
@@ -406,6 +468,9 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("    ct [domain] [expired]          certificate transparency (crt.sh): names + issuers")
             print("    shodan history [ip]            per-port history (free)")
             print("    shodan search|count <query>    Shodan search (count is free; a page may cost a credit)")
+            print("    fp <kind> <value> [count]      Shodan hosts sharing a fingerprint (favicon, html, title,")
+            print("                                     headers, dom, jarm, cert, serial); file=<sha256> hashes a")
+            print("                                     saved evidence file; count is free, a page may cost a credit")
             print("    urlscan search <query>         search existing urlscan.io scans (never submits)")
             print("    urlscan result <uuid>          stored scan: page, scripts, trackers, decoded payloads")
             print("    more                           next page of the last pivot or case result")
@@ -435,8 +500,9 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("                                     public  - everything direct (DNS via DoH)")
             print("                                     stealth - target contact (headers) via Tor; rest direct [default]")
             print("                                     strict  - target, DNS, RDAP and lookups via Tor; slower")
-            print("    block <on|off>                 fail Tor-routed steps instead of falling back to direct")
-            print("                                     (header fetches never fall back, block or not)")
+            print("    block <on|off>                 when Tor is down: on = Tor-routed steps fail; off = strict-mode")
+            print("                                     DNS/RDAP/tenant go direct with a warning (banner: If Tor Fails;")
+            print("                                     header fetches never go direct, block or not)")
             print("    passive <on|off>               third-party sources only: skip live DNS, PTR, headers and")
             print("                                     providers that query the target's nameservers (MXToolbox)")
             print("    tor install|status             Tor runtime management")
@@ -602,7 +668,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 print("")
                 continue
             try:
-                rc, _enrich = execute_enrichment_only(enrichment_manager, target, "all-enabled", emit_json, use_color=use_color, passive_only=query_engine.config.passive_only)
+                rc, _enrich = execute_enrichment_only(enrichment_manager, target, "all-enabled", emit_json, use_color=use_color, passive_only=query_engine.config.passive_only, use_cache=True, fresh=True)
             except KeyboardInterrupt:
                 _print_interrupted()
                 continue
@@ -745,17 +811,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             target = refang(parts[1])
             _cache_hit = _cache_module.get(target, _core_scope())
             if _cache_hit is not None:
-                _cached_data, _cached_ts = _cache_hit
-                _cached_data = _refresh_cached_headers(target, _cached_data)
-                if emit_json:
-                    import json as _json
-                    print(_json.dumps(_cached_data, indent=2))
-                else:
-                    from stealthops.formatter import format_cli_report, colorize_report
-                    print(colorize_report(format_cli_report(_cached_data), use_color))
-                _age_m = int((_time_module.time() - _cached_ts) / 60)
-                _age_s = f"{_age_m}m" if _age_m < 60 else f"{_age_m // 60}h {_age_m % 60}m"
-                print(f"[cached {_age_s} ago — type 'reload' to refresh]")
+                _cached_data = _show_cached(target, _cache_hit)
                 last_target = target
                 session_history.pop(target, None)
                 session_history[target] = _cached_data
@@ -771,7 +827,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 continue
             if rc == 0 and _result:
                 last_target = target
-                _cache_module.put(target, _core_scope(), _result)
+                _store_result(target, _result)
                 session_history.pop(target, None)
                 session_history[target] = _result
                 _capture(target, _result)
@@ -832,7 +888,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 print("")
                 continue
             try:
-                rc, _enrich = execute_enrichment_only(enrichment_manager, target, provider_cmd, emit_json, use_color=use_color, passive_only=query_engine.config.passive_only)
+                rc, _enrich = execute_enrichment_only(enrichment_manager, target, provider_cmd, emit_json, use_color=use_color, passive_only=query_engine.config.passive_only, use_cache=True, fresh=True)
             except KeyboardInterrupt:
                 _print_interrupted()
                 continue
@@ -989,13 +1045,13 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 continue
             target = last_target
             try:
-                rc, _result = _run_query(target)
+                rc, _result = _run_query(target, fresh=True)
             except KeyboardInterrupt:
                 _print_interrupted()
                 continue
             if rc == 0 and _result:
                 last_target = target
-                _cache_module.put(target, _core_scope(), _result)
+                _store_result(target, _result)
                 session_history.pop(target, None)
                 session_history[target] = _result
                 _capture(target, _result)
@@ -1164,17 +1220,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
         if shorthand_target:
             _cache_hit = _cache_module.get(shorthand_target, _core_scope())
             if _cache_hit is not None:
-                _cached_data, _cached_ts = _cache_hit
-                _cached_data = _refresh_cached_headers(shorthand_target, _cached_data)
-                if emit_json:
-                    import json as _json
-                    print(_json.dumps(_cached_data, indent=2))
-                else:
-                    from stealthops.formatter import format_cli_report, colorize_report
-                    print(colorize_report(format_cli_report(_cached_data), use_color))
-                _age_m = int((_time_module.time() - _cached_ts) / 60)
-                _age_s = f"{_age_m}m" if _age_m < 60 else f"{_age_m // 60}h {_age_m % 60}m"
-                print(f"[cached {_age_s} ago — type 'reload' to refresh]")
+                _cached_data = _show_cached(shorthand_target, _cache_hit)
                 last_target = shorthand_target
                 session_history.pop(shorthand_target, None)
                 session_history[shorthand_target] = _cached_data
@@ -1190,7 +1236,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 continue
             if rc == 0 and _result:
                 last_target = shorthand_target
-                _cache_module.put(shorthand_target, _core_scope(), _result)
+                _store_result(shorthand_target, _result)
                 session_history.pop(shorthand_target, None)
                 session_history[shorthand_target] = _result
                 _capture(shorthand_target, _result)
@@ -1210,6 +1256,8 @@ PIVOT_USAGE = {
     "record": "usage: record <txt|ns|mx> <value> [since=YYYY-MM-DD]   (quote TXT values with spaces)",
     "ct": "usage: ct <domain> [expired]",
     "shodan": "usage: shodan history <ip> | shodan search <query> [page=N] | shodan count <query>",
+    "fp": ("usage: fp <favicon|html|title|headers|dom|jarm|cert|serial> <value> [count] [page=N]\n"
+           "       fp <favicon|html|title> file=<sha256>   (hash computed from an evidence-store file)"),
     "urlscan": "usage: urlscan search <query> [distinct=domain|apex|ip] | urlscan result <uuid>",
     "case": ("usage: case open <name> [description] | case close | case list | case [show] [name] [tier=..] "
              "[type=..] [nonoise]\n       case tag <value> <pivot|detect|review|context> [note] | "
@@ -1244,6 +1292,8 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         cmd = "urlscan"
     elif cmd in ("case", "cases", "export", "baseline"):
         return _parse_case_command(cmd, parts)
+    elif cmd in ("fp", "fingerprint"):
+        return _parse_fingerprint(parts)
     elif cmd not in ("reverse", "record", "ct"):
         return None
     if cmd == "reverse":
@@ -1294,6 +1344,30 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
     if opts.get("distinct"):
         kwargs["distinct"] = opts["distinct"]
     return "urlscan_search", kwargs
+
+
+FP_KINDS = {"favicon": "favicon", "html": "html_hash", "html_hash": "html_hash", "title": "title_hash",
+            "title_hash": "title_hash", "headers": "headers_hash", "headers_hash": "headers_hash",
+            "dom": "dom_hash", "dom_hash": "dom_hash", "jarm": "jarm", "cert": "cert_sha256",
+            "cert_sha256": "cert_sha256", "serial": "cert_serial", "cert_serial": "cert_serial"}
+
+
+def _parse_fingerprint(parts: list[str]) -> tuple[str, dict] | str:
+    """fp <kind> <value> [count] [page=N]  |  fp <kind> file=<sha256>  -> fingerprint_search."""
+    kind = FP_KINDS.get(parts[1].lower()) if len(parts) > 1 else None
+    words, opts = _split_options(parts[2:], {"page", "file"})
+    count_only = any(w.lower() == "count" for w in words)
+    words = [w for w in words if w.lower() != "count"]
+    if not kind or not (words or opts.get("file")) or (words and opts.get("file")):
+        return PIVOT_USAGE["fp"]
+    kwargs: dict = {"kind": kind, "count_only": count_only}
+    if opts.get("file"):
+        kwargs["evidence_sha256"] = opts["file"].lower()
+    else:
+        kwargs["value"] = " ".join(words)
+    if opts.get("page", "").isdigit():
+        kwargs["page"] = int(opts["page"])
+    return "fingerprint_search", kwargs
 
 
 _OFFSET_METHODS = {"reverse_lookup", "record_search", "ct_search", "urlscan_result", "case_show"}
@@ -1380,7 +1454,7 @@ def next_page(last: dict) -> tuple[str, dict] | None:
     if result.get("next_cursor") and method == "urlscan_search":
         kwargs["cursor"] = result["next_cursor"]
         return method, kwargs
-    if result.get("next_page") and method == "shodan_search":
+    if result.get("next_page") and method in ("shodan_search", "fingerprint_search"):
         kwargs["page"] = result["next_page"]
         return method, kwargs
     return None
