@@ -176,3 +176,15 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # noqa: AN
             monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CACHE_PATH", str(tmp_path / "cache.db"))
     monkeypatch.setenv("STEALTHOPS_KEYS_DIR", str(tmp_path / "keys"))
+
+
+@pytest.fixture(autouse=True)
+def _no_tranco_spacing(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # noqa: ANN001
+    """Tranco calls are spaced ~1 s apart in production; tests never reach the real API.
+    Case exports go to the test's tmp folder, never ~/Downloads."""
+    from enrichment.providers import tranco
+    monkeypatch.setattr(tranco, "MIN_INTERVAL", 0.0)
+    # Some tests run lookup() without netjail (fake provider runs): keep the Tranco rank
+    # off the network unless a test puts tranco.REAL_RANK back (under netjail).
+    monkeypatch.setattr(tranco, "rank", lambda domain: {"source": "tranco", "domain": domain, "ranked": False})
+    monkeypatch.setenv("STEALTHOPS_EXPORT_DIR", str(tmp_path / "exports"))

@@ -288,6 +288,10 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 | `shodan_search` | Shodan search with the total/facets from the free count endpoint first; a page of results spends 1 query credit (budgeted, reported) | Shodan only |
 | `shodan_history` | Per-port banner timeline for an IP (title, hashes, server, cert, first/last seen) plus ready-made pivot queries; free | Shodan only |
 | `fingerprint_search` | Hosts sharing a favicon, title/HTML/header/DOM hash, JARM or certificate; favicon/title/HTML hashes can be computed from files in the evidence store | Shodan only |
+| `ct_search` | Certificate-transparency names for a domain and its subdomains (crt.sh), with validity windows, issuers and names on other domains sharing a certificate | crt.sh only |
+| `baseline_check` | Background rate of a recurring name on random IPs (same ASN or global) via reverse passive DNS, with a verdict against your observed rate | DNSDB + RIPEstat only |
+| `case_open` / `case_show` / `case_tag` / `case_add` / `case_list` / `case_close` | Local case store: results' entities collected per investigation with tiers (pivot / detect / review / context) | local only |
+| `export` | A case as a JSON or CSV file for report scripts, defanged by default, filtered by tier | local only |
 | `urlscan_result` | Reads a stored urlscan.io scan: verdict, redirects, contacted/linked hosts, form fields, plus trackers, indicators and statically decoded inline payloads from the stored page, DOM and scripts (nothing executed) | urlscan.io only |
 | `bulk_lookup` / `bulk_status` | Passive triage of up to 500 targets as a job: budget planned up front (refuse or trim), one compact row per target, shared /24 networks, entities ranked by how many targets they connect | third-party providers only |
 | `evidence_list` / `evidence_get` | List and read records in the local evidence store (URL, time, Tor exit, headers, flags, hashes); text bodies only, capped; binary returns its hash | none (local files) |
@@ -412,6 +416,7 @@ bash ./scripts/build-linux.sh    # Linux binary → dist/linux/stealthops (run i
 
 Full notes are on the [releases page](https://github.com/presack/StealthOps/releases).
 
+- **v1.1.35**: local case store with tiers and `export` (JSON/CSV), `baseline_check`, `ct_search` (crt.sh), Tranco popularity in domain lookups; IP ASN via RIPEstat before port-43 WHOIS (faster, fills gaps); the web home page no longer fetches the Tor download index on every load.
 - **v1.1.34**: `urlscan_result` MCP tool with a safe static decoder (`decode.py`: base64/atob, fromCharCode, escape runs, XOR arrays, single-byte XOR); decoded indicators are marked `extracted_from: decoded_inline_payload`.
 - **v1.1.33**: `bulk_lookup` / `bulk_status` MCP tools: bulk triage with an up-front budget plan, background jobs, per-target rows, shared networks and cross-target entities.
 - **v1.1.32**: `shodan_search`, `shodan_history`, `fingerprint_search` MCP tools; Shodan-compatible favicon/title/HTML hashes in `active_fetch` and `asset_hash` results; Shodan search credits budgeted (default 100/month).

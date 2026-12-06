@@ -462,3 +462,16 @@ def txt_variants(value: str, key: str, limit: int = 20) -> dict[str, Any]:
     if error:
         out["error"] = error
     return out
+
+
+def ip_names(ip: str, key: str, limit: int = 200, time_last_after: int | None = None) -> dict[str, Any]:
+    """Owner names that resolved to an IP (reverse passive DNS), for baseline sampling."""
+    params: dict[str, Any] = {"limit": limit}
+    if time_last_after:
+        params["time_last_after"] = time_last_after
+    rows, error = _v2_get(f"lookup/rdata/ip/{ip}", key, params)
+    names = sorted({str(r.get("rrname") or "").rstrip(".").lower() for r in rows if r.get("rrname")})
+    out: dict[str, Any] = {"source": "dnsdb", "ip": ip, "names": names, "rows": len(rows)}
+    if error:
+        out["error"] = error
+    return out

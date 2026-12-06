@@ -139,6 +139,35 @@ domain, and "REDACTED FOR PRIVACY"-style values match millions. A `limit_hit` /
 "stopped at N rows" warning means the list is incomplete: narrow with `seen_after` or
 raise `max_results`. SecurityTrails is used only when named in `sources` (small quotas).
 
+**Cases, tiers and export.** Start an investigation with `case_open(name)`: every following
+result's entities are added to the case, merged per value with sources, relations, tools,
+targets and dates. Each entity carries a tier: **pivot** (leads to more of the actor's
+infrastructure: tracker IDs, contacts, verification tokens, unique hashes), **detect**
+(worth a detection or blocklist entry; only ever set by you), **review** (default: needs a
+look) and **context** (shared infrastructure, known noise, ASNs, OTX pulses). Tiers are
+suggested automatically; set yours with `case_tag(value, tier, note=why)` and it is kept
+when the value is seen again. `case_add` records indicators found while reasoning.
+`export(format="json"|"csv", tiers=[...])` writes the case for report scripts, defanged by
+default and without noise-tagged entities unless `include_noise=true`. Cases are stored
+locally and survive restarts.
+
+**Is a recurring name noise?** When the same name keeps appearing across unrelated IPs (a
+wildcard domain answering every label, a hoster's reverse-DNS scheme), run
+`baseline_check(name_pattern, asn=<the set's main ASN>, observed="hits/total")`. It samples
+random IPs from that ASN and checks reverse passive DNS. `consistent_with_background` means
+the name shows up on random IPs about as often as on yours: noise, not a link (add it to
+`known_noise.txt`). Prefer an ASN sample; global samples land mostly in unused space.
+
+**Certificates.** `ct_search(domain)` lists names from certificate-transparency logs
+(crt.sh): forgotten subdomains, staging hosts, and names on other domains that share a
+certificate with the target. A shared certificate is a strong link when the operator
+requested it (a few related names); certificates bundling many unrelated customers are
+tagged `shared_certificate`. Certificate dates are validity windows, not DNS sightings.
+crt.sh is slow (20-60 s) and sometimes overloaded.
+
+**Popularity.** `lookup` on a domain includes its Tranco rank (`popularity`). A domain in the
+top 10,000 is rarely the actor's own; look for compromise or abuse of it instead.
+
 **Reading a urlscan scan.** `urlscan_search` finds scans; `urlscan_result(uuid)` reads one
 from urlscan's stored copy, so the site never sees you. Look first at URLs "referenced ... not
 contacted during scan": endpoints the kit mentions but the scanner never loaded (exfil

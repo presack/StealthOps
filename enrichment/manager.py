@@ -105,6 +105,8 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
     "ipinfo": ProviderSpec("ipinfo", "IPinfo", (), True, ("ip",)),
     "greynoise": ProviderSpec("greynoise", "GreyNoise", ("GREYNOISE_API_KEY",), True, ("ip", "asn")),
     "otx": ProviderSpec("otx", "AlienVault OTX", ("ALIENVAULT_API_KEY",), True, ("ip", "domain")),
+    # DNSDumpster's developer docs describe the API as serving "our databases" (stored scan data), not
+    # live resolution of the queried domain, so it stays passive-third-party (reviewed v1.1.35).
     "dnsdumpster": ProviderSpec("dnsdumpster", "DNSDumpster", ("DNSDUMPSTER_API_KEY",), True, ("domain", "url")),
     "dnsdb": ProviderSpec("dnsdb", "DNSDB", ("DNSDB_API_KEY",), True, ("ip", "domain", "url")),
     "urlscan": ProviderSpec("urlscan", "urlscan.io", ("URLSCAN_API_KEY",), True, ("ip", "domain", "url")),

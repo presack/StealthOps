@@ -36,12 +36,14 @@ import requests
 
 import budget
 import cache
+import cases
 import decode
 import entities as ent
 import evidence
 import fingerprints
 import noise
 import pivots
+import psl
 from extract import TRACKER_SHAPED, find_contacts, find_indicators, find_trackers, page_flags, urlscan_tracker_query
 from core_ops import COLLECTOR_TRAFFIC_CLASSES, TOR_CATEGORIES, QueryConfig, StealthQueryEngine, normalize_route_mode
 from enrichment.manager import (
@@ -205,6 +207,7 @@ class StealthService:
         self.enforce_budgets = enforce_budgets
         self._keys_lock = threading.Lock()
         self._bulk_jobs: dict[str, dict[str, Any]] = {}
+        self._active_case: str | None = None
         self._bulk_lock = threading.Lock()
 
     # ------------------------------------------------------------------ infra
@@ -278,6 +281,16 @@ class StealthService:
         if error:
             out["error"] = error
         out.update(extra)
+        for item in all_entities:
+            if isinstance(item, dict) and "tier" not in item:
+                item["tier"] = cases.suggest_tier(item)
+        if (self._active_case and all_entities and not error and offset == 0
+                and not tool.startswith(("case_", "export"))):
+            try:
+                added = cases.add_entities(self._active_case, all_entities, tool=tool, target=target)
+                out["case"] = {"name": self._active_case, "added": added}
+            except Exception as exc:  # the case store never breaks a result
+                out["warnings"].append(f"case store: {type(exc).__name__}")
         if defang:
             out["results"] = ent.defang_obj(out["results"])
             out["entities"] = [dict(e, value=ent.defang(e["value"])) for e in out["entities"]]
@@ -507,8 +520,16 @@ class StealthService:
                 warnings.append(f"shared infrastructure ({noise_block['shared_infrastructure_reason']}): co-hosted "
                                 "domains are not evidence of a relationship; tagged noise=shared_infrastructure")
 
+            popularity = None
+            if target_type in ("domain", "url") and not offset and _tool == "lookup":
+                popularity = self._popularity(_host(clean))
+                if popularity and popularity.get("ranked") and int(popularity.get("best_rank_30d") or 10**9) <= 10000:
+                    warnings.append(f"popular domain (Tranco rank {popularity['rank']}): widely used sites are "
+                                    "rarely the actor's own infrastructure; check for compromise or abuse instead")
             common = dict(target_type=target_type, entities=entities, warnings=warnings, quota=quota,
                           skipped=skipped, cap=limit, offset=offset, defang=defang, noise=noise_block)
+            if popularity is not None:
+                common["popularity"] = popularity
             if offset:
                 # Later pages: entities only.  Provider data came with offset=0
                 # (and the providers were served from cache, so this cost nothing).
@@ -961,6 +982,319 @@ class StealthService:
                 item["match"] = "exact" if item.get("matched") == clean else "variant"
             return out
         return self._safe("record_search", value, run)
+
+    # ------------------------------------------------------------ Case store + export
+
+    def _case(self, name: str | None) -> str | None:
+        return cases.clean_name(name) if name else self._active_case
+
+    def case_open(self, name: str, description: str | None = None) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            clean = cases.clean_name(name)
+            if not clean:
+                return self._envelope("case_open", name, error="case name: 1-80 letters, digits, spaces or . _ - : @ # ( ) +",
+                                      route=self._LOCAL_ROUTE)
+            info = cases.open_case(clean, description)
+            self._active_case = clean
+            return self._envelope("case_open", clean, target_type="case", route=self._LOCAL_ROUTE, case=info,
+                                  warnings=["case is open: entities from every following result are added to it "
+                                            "(tier suggested automatically; change with case_tag)"])
+        return self._safe("case_open", name, run)
+
+    def case_close(self) -> dict[str, Any]:
+        closed, self._active_case = self._active_case, None
+        return self._envelope("case_close", closed, target_type="case", route=self._LOCAL_ROUTE,
+                              case=cases.case_info(closed) if closed else None)
+
+    def case_list(self) -> dict[str, Any]:
+        return self._safe("case_list", None, lambda: self._envelope(
+            "case_list", None, target_type="case", route=self._LOCAL_ROUTE, cases=cases.list_cases(),
+            active_case=self._active_case))
+
+    def case_show(self, name: str | None = None, tiers: list[str] | None = None, type: str | None = None,
+                  include_noise: bool = True, offset: int = 0, limit: int = DEFAULT_LIST_CAP,
+                  defang: bool = False) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            n = self._case(name)
+            info = cases.case_info(n) if n else None
+            if not info:
+                return self._envelope("case_show", name, error="no such case (case_list shows them; case_open starts one)",
+                                      route=self._LOCAL_ROUTE)
+            rows = cases.get_entities(n, tiers, type, include_noise)
+            return self._envelope("case_show", n, target_type="case", entities=rows, cap=limit, offset=offset,
+                                  defang=defang, route=self._LOCAL_ROUTE, case=info)
+        return self._safe("case_show", name, run)
+
+    def case_tag(self, value: str, tier: str, type: str | None = None, note: str | None = None,
+                 name: str | None = None) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            n = self._case(name)
+            if not n or not cases.case_info(n):
+                return self._envelope("case_tag", value, error="no open case: case_open first or pass name",
+                                      route=self._LOCAL_ROUTE)
+            t = str(tier or "").lower()
+            if t not in cases.TIERS:
+                return self._envelope("case_tag", value, error=f"tier must be one of {', '.join(cases.TIERS)}",
+                                      route=self._LOCAL_ROUTE)
+            changed = cases.set_tier(n, refang(str(value or "").strip()), t, type, (note or None) and str(note)[:500])
+            if not changed:
+                return self._envelope("case_tag", value, error="value is not in the case (case_add adds it)",
+                                      route=self._LOCAL_ROUTE)
+            return self._envelope("case_tag", value, target_type="case", route=self._LOCAL_ROUTE, updated=changed,
+                                  case=cases.case_info(n))
+        return self._safe("case_tag", value, run)
+
+    def case_add(self, values: list[str] | str, tier: str | None = None, note: str | None = None,
+                 relation: str | None = None, name: str | None = None) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            n = self._case(name)
+            if not n or not cases.case_info(n):
+                return self._envelope("case_add", None, error="no open case: case_open first or pass name",
+                                      route=self._LOCAL_ROUTE)
+            raw = values.replace(",", "\n").splitlines() if isinstance(values, str) else list(values or [])
+            items, rejected = [], []
+            for v in raw:
+                v = refang(str(v).strip())
+                etype = ent.classify(v) if v else None
+                (items.append(ent._entity(etype, v, "analyst", relation or "added by analyst")) if etype
+                 else rejected.append(v)) if v else None
+            if tier and str(tier).lower() not in cases.TIERS:
+                return self._envelope("case_add", None, error=f"tier must be one of {', '.join(cases.TIERS)}",
+                                      route=self._LOCAL_ROUTE)
+            added = cases.add_entities(n, items, tool="case_add")
+            for e in items:
+                if tier or note:
+                    cases.set_tier(n, e["value"], str(tier or cases.suggest_tier(e)).lower(), e["type"], note)
+            warnings = [f"not recognised as an indicator, skipped: {', '.join(rejected[:10])}"] if rejected else []
+            return self._envelope("case_add", n, target_type="case", route=self._LOCAL_ROUTE, added=added,
+                                  warnings=warnings, case=cases.case_info(n))
+        return self._safe("case_add", None, run)
+
+    def export(self, name: str | None = None, format: str = "json", tiers: list[str] | None = None,
+               include_noise: bool = False, defang: bool = True) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            n = self._case(name)
+            if not n or not cases.case_info(n):
+                return self._envelope("export", name, error="no such case (case_list shows them)", route=self._LOCAL_ROUTE)
+            fmt = str(format or "json").lower()
+            if fmt not in ("json", "csv"):
+                return self._envelope("export", n, error="format must be json or csv", route=self._LOCAL_ROUTE)
+            bad = [t for t in (tiers or []) if t not in cases.TIERS]
+            if bad:
+                return self._envelope("export", n, error=f"unknown tiers {bad}: use {', '.join(cases.TIERS)}",
+                                      route=self._LOCAL_ROUTE)
+            info = cases.export(n, fmt, tiers or None, include_noise, ent.defang if defang else None)
+            warnings = [] if defang else ["values are NOT defanged: handle the file as live indicators"]
+            if not info["entity_count"]:
+                warnings.append("nothing matched the tiers / noise filter: the file holds no entities")
+            return self._envelope("export", n, target_type="case", route=self._LOCAL_ROUTE, export=info,
+                                  warnings=warnings)
+        return self._safe("export", name, run)
+
+    # ------------------------------------------------------------ Baseline (background rate) check
+
+    @staticmethod
+    def _name_matcher(pattern: str) -> Callable[[str], bool] | None:
+        p = str(pattern or "").strip().lower().rstrip(".")
+        if not p or len(p) > 200 or not re.fullmatch(r"[a-z0-9*?._-]+", p):
+            return None
+        if "*" in p or "?" in p:
+            import fnmatch
+            return lambda name: fnmatch.fnmatchcase(name, p)
+        return lambda name: name == p or name.endswith("." + p)
+
+    def _sample_ips(self, asn: str | None, count: int, rng: Any) -> tuple[list[str], str | None]:
+        if not asn:
+            out: list[str] = []
+            while len(out) < count:
+                addr = ipaddress.IPv4Address(rng.getrandbits(32))
+                if addr.is_global and not addr.is_multicast:
+                    out.append(str(addr))
+            return out, None
+        from enrichment.providers.ripestat import _get as ripestat_get
+        data, err = ripestat_get("announced-prefixes", f"AS{asn}")
+        if err:
+            return [], f"RIPEstat announced-prefixes: {err}"
+        nets = []
+        for item in data.get("prefixes") or []:
+            try:
+                net = ipaddress.ip_network(str(item.get("prefix")), strict=False)
+            except ValueError:
+                continue
+            if net.version == 4 and net.prefixlen <= 30:
+                nets.append(net)
+        if not nets:
+            return [], f"AS{asn} announces no IPv4 prefixes"
+        weights = [n.num_addresses for n in nets]
+        out = []
+        for net in rng.choices(nets, weights=weights, k=count):
+            out.append(str(net.network_address + rng.randrange(1, net.num_addresses - 1)))
+        return out, None
+
+    def baseline_check(self, name_pattern: str, asn: str | int | None = None, n: int = 20,
+                       observed: str | float | None = None, seen_after: str | None = None) -> dict[str, Any]:
+        """How often does a recurring name appear on random IPs (same ASN or global)?  Reverse passive
+        DNS (DNSDB) on a random sample; compares with the rate seen on the investigation set."""
+        def run() -> dict[str, Any]:
+            import random as _random
+            from enrichment.providers import dnsdb
+            self._refresh_keys()
+            match = self._name_matcher(name_pattern)
+            if not match:
+                return self._envelope("baseline_check", name_pattern, error="name_pattern: a domain suffix "
+                                      "(example.com) or glob (*.example.com, *bank*.com)")
+            reason = self._skip_reason("dnsdb", "ip")
+            if reason:
+                return self._envelope("baseline_check", name_pattern, error=f"dnsdb: {reason}")
+            asn_clean = re.sub(r"(?i)^as", "", str(asn).strip()) if asn not in (None, "") else None
+            if asn_clean is not None and not asn_clean.isdigit():
+                return self._envelope("baseline_check", name_pattern, error="asn must be a number like 13335 or AS13335")
+            size = max(5, min(int(n or 20), 50))
+            obs_rate, obs_text = None, None
+            if observed not in (None, ""):
+                m = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", str(observed))
+                try:
+                    obs_rate = int(m.group(1)) / int(m.group(2)) if m else float(observed)
+                except (ValueError, ZeroDivisionError):
+                    return self._envelope("baseline_check", name_pattern, error="observed: 'hits/total' like 21/212")
+                obs_text = str(observed)
+            since = self._since_epoch(seen_after) if seen_after else None
+            rng = _random.SystemRandom()
+            sampled: list[dict[str, Any]] = []
+            errors: list[str] = []
+            tries = 0
+            max_tries = size * (8 if not asn_clean else 3)
+            while sum(1 for s in sampled if s["names"]) < size and tries < max_tries:
+                batch, err = self._sample_ips(asn_clean, min(size, max_tries - tries), rng)
+                if err:
+                    return self._envelope("baseline_check", name_pattern, error=err)
+                tries += len(batch)
+                with ThreadPoolExecutor(max_workers=5) as pool:
+                    for res in pool.map(lambda ip: self._keyed_call(
+                            "dnsdb", lambda key: dnsdb.ip_names(ip, key, 200, since)), batch):
+                        if res.get("error"):
+                            errors.append(str(res["error"]))
+                            continue
+                        sampled.append({"ip": res["ip"], "names": res.get("names") or []})
+                if len(errors) > size:
+                    break
+            with_data = [s for s in sampled if s["names"]]
+            hits = [{"ip": s["ip"], "names": [x for x in s["names"] if match(x)][:5]} for s in with_data]
+            hits = [h for h in hits if h["names"]]
+            bg = len(hits) / len(with_data) if with_data else None
+            verdict, why = "inconclusive", ""
+            if not with_data:
+                why = "no sampled IP had passive-DNS data"
+            elif obs_rate is not None:
+                if hits and obs_rate <= 2 * bg:
+                    verdict, why = "consistent_with_background", "observed rate is no more than 2x the rate on random IPs"
+                elif not hits and obs_rate > 3 / len(with_data):
+                    verdict, why = "above_background", f"0 of {len(with_data)} random IPs matched"
+                elif hits and obs_rate > 3 * bg:
+                    verdict, why = "above_background", "observed rate is over 3x the random-IP rate"
+                else:
+                    why = "rates too close or sample too small: raise n"
+            elif hits and bg >= 0.05:
+                verdict, why = "likely_noise", "the name appears on 5% or more of random IPs"
+            elif not hits:
+                verdict, why = "not_seen_on_random_ips", f"0 of {len(with_data)} random IPs with DNS data matched"
+            warnings = []
+            if errors:
+                warnings.append(f"{len(errors)} DNSDB lookups failed (first: {errors[0]})")
+            if len(with_data) < size:
+                warnings.append(f"only {len(with_data)} of the wanted {size} sampled IPs had passive-DNS data "
+                                f"({tries} tried)")
+            if verdict in ("consistent_with_background", "likely_noise"):
+                warnings.append("treat names matching this pattern as noise; to tag them automatically add the "
+                                "domain to known_noise.txt in the StealthOps key folder")
+            if not asn_clean:
+                warnings.append("global sample: random addresses skew to unused space; an ASN sample (asn=) matches "
+                                "the hosting of the investigation set better")
+            return self._envelope(
+                "baseline_check", name_pattern, target_type="pattern", warnings=warnings,
+                quota={"dnsdb": budget.snapshot("dnsdb")},
+                baseline={"pattern": name_pattern, "scope": f"AS{asn_clean}" if asn_clean else "global",
+                          "ips_tried": tries, "ips_with_dns_data": len(with_data), "matching_ips": len(hits),
+                          "background_rate": round(bg, 4) if bg is not None else None,
+                          "observed": obs_text, "observed_rate": round(obs_rate, 4) if obs_rate is not None else None,
+                          "verdict": verdict, "reason": why, "examples": hits[:10],
+                          "seen_after": seen_after})
+        return self._safe("baseline_check", name_pattern, run)
+
+    # ------------------------------------------------------------ Certificate transparency
+
+    def ct_search(self, domain: str, include_expired: bool = False, fresh: bool = False, defang: bool = False,
+                  offset: int = 0, limit: int = DEFAULT_LIST_CAP) -> dict[str, Any]:
+        """Names in CT-logged certificates for a domain and its subdomains (crt.sh), with validity windows,
+        issuers, and other names sharing those certificates."""
+        def run() -> dict[str, Any]:
+            from enrichment.providers import crtsh
+            clean = refang(str(domain or "").strip()).lower().rstrip(".")
+            host = _host(clean) if "/" in clean else clean
+            host = host.lstrip("*.")
+            if ent.classify(host) != "domain":
+                return self._envelope("ct_search", domain, error="ct_search needs a domain")
+            key = f"{host}\x1f{int(bool(include_expired))}"
+            hit = None if fresh else cache.get(key, "crtsh")
+            cached_at = None
+            if hit:
+                payload, fetched = hit
+                cached_at = _iso(fetched)
+            else:
+                payload = crtsh.search(host, include_expired)
+                if not payload.get("error"):
+                    cache.put(key, "crtsh", payload)
+            error = payload.get("error")
+            if error:
+                return self._envelope("ct_search", host, target_type="domain", error=error,
+                                      warnings=["crt.sh is often slow or overloaded: retry later"])
+            found: list[dict[str, Any]] = []
+            for item in payload.get("names") or []:
+                name = item["name"].lstrip("*.")
+                found.append(ent._entity("domain", name, "crtsh",
+                                         "wildcard name in a CT-logged certificate" if item["name"].startswith("*.")
+                                         else "name in a CT-logged certificate", first_seen=item.get("first_seen"),
+                                         last_seen=item.get("last_seen"),
+                                         link=f"https://crt.sh/?id={item.get('last_cert_id')}"))
+            shared = 0
+            for item in payload.get("co_certificate_names") or []:
+                e = ent._entity("domain", item["name"].lstrip("*."), "crtsh", f"shares a certificate with {host}",
+                                first_seen=item.get("first_seen"), last_seen=item.get("last_seen"),
+                                link=f"https://crt.sh/?id={item.get('last_cert_id')}")
+                if (item.get("shared_cert_names") or 0) > 10:
+                    e["noise"] = "shared_certificate"
+                    e["noise_reason"] = f"certificate covers {item['shared_cert_names']} unrelated names (CDN/hosting)"
+                    shared += 1
+                found.append(e)
+            entities = noise.tag_entities(ent.dedupe(found), host, {})
+            warnings = ["certificate dates are validity windows (not_before..not_after), not DNS observations; "
+                        "a name in a certificate may never have resolved"]
+            if payload.get("co_certificate_names"):
+                warnings.append(f"{len(payload['co_certificate_names'])} names outside {host} share certificates with "
+                                "it: a strong link when the certificate is the operator's own, noise when a CDN or "
+                                f"host bundles customers ({shared} tagged shared_certificate)")
+            if payload.get("truncated"):
+                warnings.append("crt.sh returned more certificates than StealthOps reads: list incomplete")
+            if not include_expired:
+                warnings.append("expired certificates excluded: include_expired=true for history (slower)")
+            return self._envelope("ct_search", host, target_type="domain",
+                                  results={"crtsh": {"ok": True, "class": "passive-third-party", "cached_at": cached_at,
+                                                     "data": payload, "error": None}},
+                                  entities=entities, warnings=warnings, defang=defang, cap=limit, offset=offset,
+                                  result_cap=URLSCAN_RESULT_LIST_CAP)
+        return self._safe("ct_search", domain, run)
+
+    def _popularity(self, host: str) -> dict[str, Any] | None:
+        """Tranco rank of the registrable domain (cached a day); None when unavailable."""
+        from enrichment.providers import tranco
+        reg = psl.registration_domain(host) or host
+        hit = cache.get(reg, "tranco", ttl=86400)
+        if hit:
+            return hit[0]
+        out = tranco.rank(reg)
+        if not out.get("error"):
+            cache.put(reg, "tranco", out)
+        return out
 
     # ------------------------------------------------------------ urlscan stored results
 

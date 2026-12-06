@@ -1911,7 +1911,7 @@ def build_app(
             render_page(
                 route_mode=query_engine.config.route_mode,
                 notice=message,
-                update_source=tor_engine.preview_update_source(),
+                update_source=tor_engine.preview_update_source(refresh=True),
             )
         )
 

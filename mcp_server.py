@@ -35,7 +35,8 @@ StealthOps: privacy-hardened infrastructure OSINT (domains, IPs, URLs, ASNs).
 
 Rules this server enforces:
 - Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, reverse_lookup,
-  record_search, shodan_search, shodan_history, fingerprint_search, bulk_lookup, bulk_status, urlscan_result,
+  record_search, shodan_search, shodan_history, fingerprint_search, bulk_lookup, bulk_status, urlscan_result, ct_search,
+  baseline_check,
   list_providers) use
   third-party data only and never contact the target or its nameservers. evidence_list / evidence_get
   read the local evidence store and use no network.
@@ -110,6 +111,8 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
     passive = ToolAnnotations(read_only_hint=True, open_world_hint=True, destructive_hint=False, idempotent_hint=True)
     tor_read = ToolAnnotations(read_only_hint=True, open_world_hint=True, destructive_hint=False, idempotent_hint=True)
     active = ToolAnnotations(read_only_hint=False, open_world_hint=True, destructive_hint=False, idempotent_hint=False)
+    local_write = ToolAnnotations(read_only_hint=False, open_world_hint=False, destructive_hint=False,
+                                  idempotent_hint=True)
 
     async def call(fn, *args: Any, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN001
         return await anyio.to_thread.run_sync(lambda: fn(*args, **kwargs))
@@ -270,6 +273,84 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         extracted_from=decoded_inline_payload. Find scans with urlscan_search."""
         return await call(service.urlscan_result, uuid, dom=dom, scripts=scripts, max_scripts=max_scripts,
                           fresh=fresh, defang=defang, offset=offset, limit=limit)
+
+    @server.tool(annotations=passive)
+    async def ct_search(domain: str, include_expired: bool = False, fresh: bool = False, defang: bool = False,
+                        offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """Certificate-transparency names for a domain and its subdomains (crt.sh; the domain is never
+        contacted): each name with the validity window of the certificates covering it, issuers,
+        wildcard names, and names OUTSIDE the domain that share a certificate with it (a strong
+        link for an operator's own certificate; tagged shared_certificate noise for CDN/hosting
+        bundles). Dates are certificate validity, not DNS observations. crt.sh is slow (often
+        20-60 s) and sometimes overloaded; results are cached. include_expired=true for history."""
+        return await call(service.ct_search, domain, include_expired=include_expired, fresh=fresh,
+                          defang=defang, offset=offset, limit=limit)
+
+    @server.tool(annotations=passive)
+    async def baseline_check(name_pattern: str, asn: str | None = None, n: int = 20, observed: str | None = None,
+                             seen_after: str | None = None) -> dict[str, Any]:
+        """Is a recurring name just background noise? Samples n random IPs (from an ASN's announced
+        prefixes with asn=, else global) and checks reverse passive DNS (DNSDB) for names matching
+        name_pattern (a domain suffix like example.com, or a glob like *.example.com / *bank*.com).
+        Pass observed="hits/total" (e.g. "21/212": the name appeared on 21 of your 212 IPs) to get a
+        verdict: consistent_with_background, above_background or inconclusive. Use the ASN your
+        investigation set is hosted in; global samples skew toward unused address space. Never
+        contacts the sampled IPs."""
+        return await call(service.baseline_check, name_pattern, asn=asn, n=n, observed=observed,
+                          seen_after=seen_after)
+
+    @server.tool(annotations=local_write)
+    async def case_open(name: str, description: str | None = None) -> dict[str, Any]:
+        """Open (or create) a local case and make it active: from now on the entities of every tool
+        result are added to it, merged per type+value with sources, relations, tools, targets and
+        dates, each with a tier (pivot / detect / review / context; suggested automatically,
+        changed with case_tag). Cases are stored locally and survive restarts; nothing is sent
+        anywhere."""
+        return await call(service.case_open, name, description=description)
+
+    @server.tool(annotations=local_write)
+    async def case_close() -> dict[str, Any]:
+        """Stop adding results to the active case (it stays stored)."""
+        return await call(service.case_close)
+
+    @server.tool(annotations=local_write)
+    async def case_list() -> dict[str, Any]:
+        """Stored cases with entity counts per tier, and which one is active."""
+        return await call(service.case_list)
+
+    @server.tool(annotations=local_write)
+    async def case_show(name: str | None = None, tiers: list[str] | None = None, type: str | None = None,
+                        include_noise: bool = True, offset: int = 0, limit: int = 50,
+                        defang: bool = False) -> dict[str, Any]:
+        """Entities of a case (default: the active one), ordered pivot, detect, review, context;
+        filter by tiers and entity type; paged."""
+        return await call(service.case_show, name=name, tiers=tiers, type=type, include_noise=include_noise,
+                          offset=offset, limit=limit, defang=defang)
+
+    @server.tool(annotations=local_write)
+    async def case_tag(value: str, tier: str, type: str | None = None, note: str | None = None,
+                       name: str | None = None) -> dict[str, Any]:
+        """Set an entity's tier in a case: pivot (leads to more infrastructure), detect (worth a
+        detection/blocklist entry), review (needs a look), context (background). An analyst tier
+        is kept when the entity is seen again. Optional note (why)."""
+        return await call(service.case_tag, value, tier, type=type, note=note, name=name)
+
+    @server.tool(annotations=local_write)
+    async def case_add(values: list[str], tier: str | None = None, note: str | None = None,
+                       relation: str | None = None, name: str | None = None) -> dict[str, Any]:
+        """Add indicators to a case by hand (IPs, domains, URLs, hashes, e-mails), e.g. ones found
+        while reasoning, with an optional tier, note and relation."""
+        return await call(service.case_add, values, tier=tier, note=note, relation=relation, name=name)
+
+    @server.tool(annotations=local_write)
+    async def export(name: str | None = None, format: str = "json", tiers: list[str] | None = None,
+                     include_noise: bool = False, defang: bool = True) -> dict[str, Any]:
+        """Write a case's entities to a JSON or CSV file for report scripts (in the Downloads folder,
+        or STEALTHOPS_EXPORT_DIR). Each row: tier, type, value, sources, relations, first/last
+        seen, link, noise, extracted_from, note. Values are defanged by default; noise-tagged
+        entities are left out unless include_noise=true. Returns the file path."""
+        return await call(service.export, name=name, format=format, tiers=tiers, include_noise=include_noise,
+                          defang=defang)
 
     @server.tool(annotations=passive)
     async def bulk_lookup(targets: list[str], providers: list[str] | None = None, on_budget: str = "refuse",

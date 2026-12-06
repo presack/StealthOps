@@ -1,0 +1,52 @@
+"""Tranco top-sites rank (keyless; never contacts the domain).
+
+`/api/ranks/domain/<domain>` returns the daily ranks of the past ~30 days ({"ranks": []} when
+unranked).  The public API allows about 1 request/second, so calls are spaced process-wide.
+Verified live 2026-12-05.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+import requests
+
+URL = "https://tranco-list.eu/api/ranks/domain/{}"
+MIN_INTERVAL = 1.1
+_lock = threading.Lock()
+_last = [0.0]
+
+
+def rank(domain: str) -> dict[str, Any]:
+    for attempt in (1, 2):
+        with _lock:
+            wait = _last[0] + MIN_INTERVAL - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                r = requests.get(URL.format(domain), timeout=(5, 15), headers={"accept": "application/json"})
+            except requests.RequestException as exc:
+                return {"source": "tranco", "domain": domain, "error": f"tranco: {type(exc).__name__}"}
+            finally:
+                _last[0] = time.monotonic()
+        if r.status_code == 429 and attempt == 1:
+            time.sleep(1.5)
+            continue
+        break
+    if r.status_code >= 400:
+        return {"source": "tranco", "domain": domain, "error": f"tranco: http {r.status_code}"}
+    try:
+        ranks = [x for x in (r.json().get("ranks") or []) if isinstance(x, dict) and x.get("rank")]
+    except (ValueError, AttributeError):
+        return {"source": "tranco", "domain": domain, "error": "tranco: invalid JSON"}
+    if not ranks:
+        return {"source": "tranco", "domain": domain, "ranked": False}
+    latest = max(ranks, key=lambda x: str(x.get("date")))
+    return {"source": "tranco", "domain": domain, "ranked": True, "rank": latest.get("rank"),
+            "date": latest.get("date"), "best_rank_30d": min(int(x["rank"]) for x in ranks),
+            "days_ranked_30d": len(ranks)}
+
+
+REAL_RANK = rank  # tests stub `rank`; this keeps the real one reachable

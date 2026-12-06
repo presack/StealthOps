@@ -265,7 +265,9 @@ class TestBudgetsAndShape:
 
 PASSIVE_TOOLS = {"lookup", "list_providers", "rdap_domain", "dns_history", "ns_lookup", "tor_status", "urlscan_search",
                  "vt_relations", "evidence_list", "evidence_get",
-                 "reverse_lookup", "record_search", "shodan_search", "shodan_history", "fingerprint_search", "bulk_lookup", "bulk_status", "urlscan_result"}
+                 "reverse_lookup", "record_search", "shodan_search", "shodan_history", "fingerprint_search", "bulk_lookup", "bulk_status", "urlscan_result",
+                 "ct_search", "baseline_check"}
+CASE_TOOLS = {"case_open", "case_close", "case_list", "case_show", "case_tag", "case_add", "export"}
 ACTIVE_TOOLS = {"active_fetch", "asset_hash"}
 
 
@@ -284,8 +286,11 @@ class TestServer:
     def test_default_server_has_no_active_tools(self, svc_down) -> None:  # noqa: ANN001
         tools, resources, prompts, method = asyncio.run(_list(svc_down, False))
         names = {t.name for t in tools}
-        assert names == PASSIVE_TOOLS
-        assert all(t.annotations.read_only_hint for t in tools)
+        assert names == PASSIVE_TOOLS | CASE_TOOLS
+        assert all(t.annotations.read_only_hint for t in tools if t.name in PASSIVE_TOOLS)
+        for t in tools:  # case tools write only the local case store
+            if t.name in CASE_TOOLS:
+                assert t.annotations.open_world_hint is False and t.annotations.destructive_hint is False
         assert [str(r.uri) for r in resources] == ["stealthops://methodology"]
         assert [p.name for p in prompts] == ["investigate_target"]
         assert "Attribution language" in method.contents[0].text
@@ -293,7 +298,7 @@ class TestServer:
     def test_allow_active_registers_active_tools(self, svc_down) -> None:  # noqa: ANN001
         tools, *_ = asyncio.run(_list(svc_down, True))
         by_name = {t.name: t for t in tools}
-        assert set(by_name) == PASSIVE_TOOLS | ACTIVE_TOOLS
+        assert set(by_name) == PASSIVE_TOOLS | CASE_TOOLS | ACTIVE_TOOLS
         for name in ACTIVE_TOOLS:
             assert by_name[name].annotations.read_only_hint is False
             assert "CONTACTS THE TARGET" in (by_name[name].description or "")
@@ -318,7 +323,7 @@ class TestServer:
         env = dict(os.environ, CACHE_PATH=str(tmp_path / "c.db"), STEALTHOPS_KEYS_DIR=str(tmp_path / "k"))
         out = subprocess.run([sys.executable, "-c", script, ROOT], capture_output=True, text=True, timeout=120, env=env)
         assert out.returncode == 0, out.stderr[-2000:]
-        assert str(sorted(PASSIVE_TOOLS)) in out.stdout
+        assert str(sorted(PASSIVE_TOOLS | CASE_TOOLS)) in out.stdout
 
     def test_install_hint_without_sdk(self, tmp_path) -> None:  # noqa: ANN001
         script = (

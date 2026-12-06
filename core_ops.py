@@ -1329,6 +1329,24 @@ class StealthQueryEngine:
                     continue
         return None
 
+    def _ripestat_origin(self, ip: str, proxies: dict[str, str] | None) -> dict[str, Any]:
+        """Origin ASN + announced prefix from RIPEstat network-info (registry route)."""
+        try:
+            response = routed_get("https://stat.ripe.net/data/network-info/data.json", proxies,
+                                  params={"resource": ip}, headers={"accept": "application/json"},
+                                  timeout=(1.5, RDAP_TIMEOUT_SECONDS))
+            response.raise_for_status()
+            data = (response.json() or {}).get("data") or {}
+        except Exception:
+            return {}
+        asns = [str(a) for a in data.get("asns") or [] if str(a).isdigit()]
+        if not asns:
+            return {}
+        out: dict[str, Any] = {"asn": asns[0], "asn_source": "ripestat"}
+        if data.get("prefix"):
+            out["routed_prefix"] = data["prefix"]
+        return out
+
     def _ip_whois_fallback(self, ip: str) -> dict[str, Any]:
         """Port-43 WHOIS for IPs: RIPE/AFRINIC/APNIC/LACNIC RDAP omits route objects,
         so the ASN (origin:) and network description (descr:) only appear in WHOIS."""
@@ -1709,7 +1727,10 @@ class StealthQueryEngine:
         asn = self._extract_asn(payload)
         whois_extra: dict[str, Any] = {}
         if not asn:
-            whois_extra = self._ip_whois_fallback(ip_value)
+            # RIPE/APNIC/LACNIC RDAP omits the origin ASN.  RIPEstat's routing view answers for
+            # every registry over HTTPS in ~0.7 s; port-43 WHOIS (referral chain, up to ~5 s and
+            # often without an origin: line) is only the last resort.
+            whois_extra = self._ripestat_origin(ip_value, proxies) or self._ip_whois_fallback(ip_value)
             if whois_extra.get("asn"):
                 asn = whois_extra["asn"]
                 try:
@@ -1721,6 +1742,8 @@ class StealthQueryEngine:
 
         if asn:
             result["asn"] = asn
+            if whois_extra.get("routed_prefix"):
+                result["routed_prefix"] = whois_extra["routed_prefix"]
         else:
             result["asn_unavailable_reason"] = "RDAP response does not include origin ASN data for this IP"
 

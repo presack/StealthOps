@@ -436,12 +436,26 @@ class TorEngine:
         self.last_update_message = "; ".join(messages)
         return self.last_update_message
 
-    def preview_update_source(self) -> str:
+    PREVIEW_TTL_OK = 6 * 3600
+    PREVIEW_TTL_FAIL = 600
+
+    def preview_update_source(self, refresh: bool = False) -> str:
+        """Text for the web UI's Tor update note.  Resolving it fetches the Tor Project's download
+        index (several seconds), so the answer is kept: 6 h when it worked, 10 min when it failed.
+        The web home page used to pay that cost on every load."""
+        cached = getattr(self, "_preview_cache", None)
+        now = time.monotonic()
+        if cached and not refresh and now < cached[0]:
+            return cached[1]
         try:
             candidate = self.updater.preview_update_source()
-            return f"Ready to download Tor {candidate['version']} from: {candidate['download_url']}"
+            text = f"Ready to download Tor {candidate['version']} from: {candidate['download_url']}"
+            ttl = self.PREVIEW_TTL_OK
         except Exception as exc:
-            return f"Unable to resolve update source: {exc}"
+            text = f"Unable to resolve update source: {exc}"
+            ttl = self.PREVIEW_TTL_FAIL
+        self._preview_cache = (now + ttl, text)
+        return text
 
     def stop_tor(self) -> None:
         if self.process is None:
