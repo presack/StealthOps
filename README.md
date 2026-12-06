@@ -72,7 +72,17 @@ shodan history <ip>           per-port history with pivot queries (free)
 shodan count|search <query>   Shodan search (count is free; a page can cost a query credit)
 urlscan search <query>        search existing urlscan.io scans (never submits a scan)
 urlscan result <uuid>         a stored scan: page, scripts, trackers, statically decoded payloads
-more                          next page of the last pivot result
+more                          next page of the last pivot or case result
+baseline <pattern> [asn=N]    how often a name appears on random IPs (DNSDB): is it rare?
+
+# Case (local case store)
+case open <name> [notes]      open/resume a case; the prompt shows it and every result
+                              (lookups, enrichment, pivots) adds its entities
+case [show] [tier=..]         entities with tiers: pivot, detect, review, context
+case tag <value> <tier> [note]  set a tier (your choice is kept)
+case add <value ...>          add indicators by hand
+case list / case close
+export [csv] [tier=..] [raw]  write the case to a file (defanged unless raw)
 
 # Enrichment
 enrich all                    persistent mode: run all providers on every query
@@ -151,7 +161,7 @@ stealthops --update
 stealthops --web
 ```
 
-Opens at `http://127.0.0.1:5000`. Select enrichment providers via checkboxes, switch between Public / Stealth / Strict routing, and download PDF reports — all from the browser. Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
+Opens at `http://127.0.0.1:5000`. Select enrichment providers via checkboxes, switch between Public / Stealth / Strict routing, tick **Passive only** to keep every request off target-controlled infrastructure, and download PDF reports — all from the browser. Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
 
 ---
 
@@ -433,6 +443,7 @@ bash ./scripts/build-linux.sh    # Linux binary → dist/linux/stealthops (run i
 
 Full notes are on the [releases page](https://github.com/presack/StealthOps/releases).
 
+- **v1.1.39**: console case store (`case open|show|tag|add|list|close`, `export`) that records every lookup and pivot while a case is open, and `baseline`; web UI **Passive only** switch and a Context panel (Tranco popularity, noise checks).
 - **v1.1.38**: console pivot commands (`reverse`, `record`, `ct`, `shodan history|count|search`, `urlscan search|result`, `more`) on the same service layer as MCP; a CONTEXT section in the report (Tranco popularity, known noise, CDN/shared infrastructure, wildcard DNS, benign scanners); Tranco popularity is now part of every domain lookup (free, routed like the tenant lookups).
 - **v1.1.37**: provider budgets enforced in every mode (console, CLI, web, bulk), shown under `providers`; the CLI reuses the 6-hour result cache (`--no-cache`); `stealthops --bulk FILE`; clean `--json` output.
 - **v1.1.36**: the console opens at once while Tor downloads or starts in the background (the banner shows the progress and a notice says when it's ready); `headers on` reports whether Tor is up, and `headers` fetches the last target's headers on demand; header fetches in stealth/strict never fall back to a direct connection (the request isn't sent if Tor is down). MCP fixes from the research-instance retest: favicon hashes only from real images, shared-host and mass-issued-certificate results tagged as noise, `first_seen_after` and a `complete` flag for busy NS pairs, a query count and cap for `baseline_check`, oversized results shrunk to about 40 KB, a repeating-key XOR decoder, cleaner bulk ASN/country values, Shodan span and generic-title fixes, a known-noise list that reloads when edited, and export defanging in relations and notes.

@@ -1124,6 +1124,48 @@ class StealthService:
                                             "(tier suggested automatically; change with case_tag)"])
         return self._safe("case_open", name, run)
 
+    @property
+    def active_case(self) -> str | None:
+        return self._active_case
+
+    def case_capture(self, target: str, result: dict[str, Any]) -> int:
+        """Add a console/CLI lookup result (core + enrichment) to the open case; returns the
+        number of new entities (0 when no case is open).  Noise-tagged like an MCP lookup."""
+        if not self._active_case or not isinstance(result, dict):
+            return 0
+        clean = refang(str(target or "").strip())
+        host = _host(clean)
+        found: list[dict[str, Any]] = []
+        etype = ent.classify(clean)
+        if etype:
+            found.append(ent._entity(etype, host if etype == "domain" else clean, "lookup", "queried target"))
+        dns = result.get("dns") or {}
+
+        def add(value: Any, want: str, relation: str) -> None:
+            text = str(value or "").strip().rstrip(".")
+            if text and ent.classify(text) == want:  # skips null MX ("."), junk and private names
+                found.append(ent._entity(want, text, "dns", relation))
+        for rtype, key in (("A", "a"), ("AAAA", "aaaa")):
+            for ip in dns.get(key) or []:
+                add(ip, "ip", f"{host} {rtype}")
+        for ns in dns.get("ns") or []:
+            add(ns, "domain", f"nameserver of {host}")
+        for mx in (result.get("mx") or {}).get("mx") or []:
+            if isinstance(mx, dict):
+                add(mx.get("host"), "domain", f"MX of {host}")
+        providers = (result.get("enrichment") or {}).get("providers") or {}
+        results = {}
+        for name, payload in providers.items():
+            if isinstance(payload, dict) and not str(payload.get("error") or "").startswith(
+                    ("budget_exhausted", "missing_api_key", "unsupported_target_type")):
+                found.extend(ent.extract(name, payload, exclude=[clean, host]))
+                results[name] = {"ok": not payload.get("error"), "data": payload}
+        kind = "ip" if etype == "ip" else "domain"
+        entities = noise.tag_entities(ent.dedupe(found), host, noise.assess(host, kind, results))
+        for item in entities:
+            item.setdefault("tier", cases.suggest_tier(item))
+        return cases.add_entities(self._active_case, entities, tool="console_lookup", target=clean)
+
     def case_close(self) -> dict[str, Any]:
         closed, self._active_case = self._active_case, None
         return self._envelope("case_close", closed, target_type="case", route=self._LOCAL_ROUTE,

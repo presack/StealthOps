@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from typing import Any
 
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -138,6 +139,12 @@ def build_app(
         # Long-running server: bring Tor up in the background so the first
         # Tor-routed request doesn't pay the cold start. Never downloads.
         tor_engine.warm_up_async()
+
+    # Sticky form choices for the single-user page (personal mode); passive-only is off by default.
+    web_state: dict[str, Any] = {"passive_only": False}
+
+    def _form_flag(value: Any) -> bool:
+        return str(value or "").strip().lower() in {"1", "true", "on", "yes"}
 
     def _form_mode(value: str) -> str:
         if training_mode:
@@ -810,7 +817,27 @@ def build_app(
             "class='text-cyan-400 underline hover:text-cyan-300'>Refresh</button></div>"
         )
 
-        return cache_banner + download_bar + f"""
+        passive_banner = (
+            "<div class='mt-2 rounded-lg border border-emerald-700 bg-emerald-900/30 px-3 py-2 text-xs "
+            "text-emerald-200'>Passive only: third-party sources only. Live DNS, MX, PTR and HTTP headers "
+            "were not queried, and providers that ask the target's nameservers were skipped.</div>"
+            if results.get("passive_only") else ""
+        )
+        try:
+            from noise import report_context
+            context_lines = report_context(results)
+        except Exception:  # advisory only
+            context_lines = []
+        context_html = (
+            "<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-2'>"
+            "<h3 class='font-semibold mb-2' title='Tranco popularity and noise checks: how much a result can "
+            "mean, never a verdict'>Context</h3><ul class='list-disc ml-5 space-y-1 text-sm text-amber-200'>"
+            + "".join(f"<li class='break-words'>{html.escape(c.strip(' -'))}</li>" for c in context_lines)
+            + "</ul></section>"
+            if context_lines else ""
+        )
+
+        return cache_banner + download_bar + passive_banner + context_html + f"""
 <section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-2'>
   <h3 class='font-semibold mb-2'>Address lookup</h3>
   <div class='min-h-[4rem]'>
@@ -886,8 +913,11 @@ def build_app(
         enrich_selection: str = "off",
         username: str = "",
         enrichment_mgr: "EnrichmentManager | None" = None,
+        passive_only: bool | None = None,
     ) -> str:
         route_mode = normalize_route_mode(route_mode, "public") or "public"
+        if passive_only is None:
+            passive_only = bool(web_state.get("passive_only"))
         stealth_ready = get_tor_ok() if route_mode != "public" else False
         tor_starting = route_mode != "public" and not stealth_ready and tor_engine.is_warming()
         if route_mode == "public":
@@ -1022,6 +1052,16 @@ def build_app(
             _form_route = f"<input type='hidden' name='route_mode' value='{html.escape(route_mode)}' />"
             _route_note = html.escape(ROUTE_MODE_SUMMARY.get(route_mode, "")) + "."
 
+        _passive_toggle = "" if training_mode else (
+            "<label class='flex items-center gap-2 text-sm text-slate-300' title='Third-party sources only: skip "
+            "live DNS, PTR, HTTP headers and providers that query the target&#39;s nameservers (MXToolbox; ViewDNS "
+            "live lookups). Nothing reaches infrastructure the target controls.'>"
+            f"<input type='checkbox' name='passive_only' value='1' {'checked' if passive_only else ''} "
+            "class='rounded bg-slate-900 border-slate-600' /> Passive only "
+            "<span class='text-xs text-slate-500'>(no live DNS, headers or nameserver-querying providers)</span>"
+            "</label>"
+        )
+
         # Download link — always visible
         _download_nav = (
             "<a href='/download' class='text-slate-400 hover:text-slate-100 text-sm leading-none' "
@@ -1089,6 +1129,7 @@ def build_app(
         </div>
         {provider_strip}
         {_form_route}
+        {_passive_toggle}
         <div class='flex gap-3'>
           <button class='px-4 py-2 rounded-lg font-semibold text-white {run_button_class}'>{html.escape(run_button_label)}</button>
           <span class='self-center text-xs text-slate-400'>{_route_note}</span>
@@ -1276,12 +1317,15 @@ def build_app(
             )
         query_engine.config.route_mode = _form_mode(route_mode)
         query_engine.config.block_non_tor = query_engine.config.route_mode != "public"
+        passive = (not training_mode) and _form_flag(form.get("passive_only"))
+        web_state["passive_only"] = passive
+        query_engine.config.passive_only = passive
         if query_engine.config.route_mode != "public":
             tor_engine.ensure_tor()
         try:
-            results = query_engine.run_all(target.strip())
+            results = query_engine.run_all(target.strip(), include_headers=not passive)
             if parse_enrichment_selection(enrich_selection):
-                results["enrichment"] = enrichment_manager.run(target.strip(), enrich_selection)
+                results["enrichment"] = enrichment_manager.run(target.strip(), enrich_selection, passive_only=passive)
             notice = ""
             if query_engine.config.route_mode != "public" and not tor_engine.verify_circuit(cached=True):
                 notice = f"{query_engine.config.route_mode.capitalize()} mode selected, but Tor is not verified: {tor_engine.last_error or 'unknown error'}"
@@ -1336,6 +1380,10 @@ def build_app(
         selected_mode = _form_mode(route_mode)
         target_value = refang(target.strip())
         force_refresh = str(form.get("force_refresh", "")).strip() == "1"
+        passive = (not training_mode) and _form_flag(form.get("passive_only"))
+        web_state["passive_only"] = passive
+        full_scope = "full-passive" if passive else "full"
+        core_scope = _cache_module.core_scope(passive)
         session_username = getattr(request.state, "username", "") if server_mode else ""
         job_id = uuid.uuid4().hex
 
@@ -1343,7 +1391,7 @@ def build_app(
         # When enrichment is requested the worker always runs so new providers can be fetched
         # and merged with any previously cached provider results.
         if not training_mode and not force_refresh and not parse_enrichment_selection(enrich_selection):
-            hit = _cache_module.get(target_value, "full", ttl=CACHE_TTL)
+            hit = _cache_module.get(target_value, full_scope, ttl=CACHE_TTL)
             if hit is not None:
                 cached_payload, cached_at_ts = hit
                 with jobs_lock:
@@ -1377,6 +1425,7 @@ def build_app(
                 QueryConfig(
                     block_non_tor=selected_mode != "public",
                     route_mode=selected_mode,
+                    passive_only=passive,
                 ),
             )
             if selected_mode != "public":
@@ -1430,7 +1479,7 @@ def build_app(
                 else:
                     # Personal / server mode.
                     # Core: use per-target cache so repeat enrichment runs don't re-fetch DNS/WHOIS.
-                    cached_core = None if force_refresh else _cache_module.get(target_value, "core", ttl=CACHE_TTL)
+                    cached_core = None if force_refresh else _cache_module.get(target_value, core_scope, ttl=CACHE_TTL)
                     if cached_core is not None:
                         final = dict(cached_core[0])
                         on_update(final)
@@ -1439,26 +1488,24 @@ def build_app(
                                 jobs[job_id]["cached_at"] = int(cached_core[1])
                     else:
                         final = local_engine.run_all_staged(target_value, on_update=on_update)
-                        _cache_module.put(target_value, "core", {k: v for k, v in final.items() if k != "enrichment"})
+                        _cache_module.put(target_value, core_scope, {k: v for k, v in final.items() if k != "enrichment"})
 
                     # Enrichment: per-provider cache so each provider is fetched at most once per TTL.
                     # force_refresh bypasses all caches and only shows providers selected this run.
                     providers_out: dict = {}
+                    skipped: list = []
                     if parse_enrichment_selection(enrich_selection):
-                        resolved = local_enrich.resolve_requested(enrich_selection)
-                        for pname in resolved:
-                            if not force_refresh:
-                                cached_p = _cache_module.get(target_value, pname, ttl=CACHE_TTL)
-                                if cached_p is not None and not cached_p[0].get("error"):
-                                    providers_out[pname] = cached_p[0]
-                                    continue
-                            payload = local_enrich.run_one(target_value, pname)
-                            if not payload.get("error"):  # budget / rate-limit errors never stick
-                                _cache_module.put(target_value, pname, payload)
+                        # Per-provider cache, errors never cached, passive-aware (non-passive providers skipped).
+                        enrichment = local_enrich.run_cached(target_value, enrich_selection, passive_only=passive,
+                                                             fresh=force_refresh)
+                        for pname, payload in (enrichment.get("providers") or {}).items():
+                            if isinstance(payload, dict):
+                                payload.pop("_cached_at", None)
                             providers_out[pname] = payload
+                        skipped = enrichment.get("skipped") or []
 
                     # Merge previously cached providers from other runs (skipped on force_refresh).
-                    existing_full = None if force_refresh else _cache_module.get(target_value, "full", ttl=CACHE_TTL)
+                    existing_full = None if force_refresh else _cache_module.get(target_value, full_scope, ttl=CACHE_TTL)
                     if existing_full:
                         for pname, pdata in existing_full[0].get("enrichment", {}).get("providers", {}).items():
                             if pname not in providers_out:
@@ -1470,9 +1517,11 @@ def build_app(
                             "selection": parse_enrichment_selection(enrich_selection) or [],
                             "resolved": list(providers_out.keys()),
                             "providers": providers_out,
-                            "skipped": [],
+                            "skipped": skipped,
                         }
-                    _cache_module.put(target_value, "full", final)
+                        if passive:
+                            final["enrichment"]["passive_only"] = True
+                    _cache_module.put(target_value, full_scope, final)
                     with jobs_lock:
                         if job_id in jobs:
                             jobs[job_id]["results"] = final

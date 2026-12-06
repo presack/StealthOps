@@ -512,8 +512,16 @@ def build_enrichment_consensus(enrichment_data: dict) -> list[str]:
 _ENVELOPE_STANDARD = {
     "schema_version", "tool", "target", "target_type", "defanged", "route", "results", "entities",
     "entity_count", "warnings", "truncated", "truncated_fields", "next_offset", "quota", "generated_at",
-    "error", "case", "skipped", "noise", "popularity", "summary", "detail", "sent",
+    "error", "case", "skipped", "noise", "popularity", "summary", "detail", "sent", "cases", "export",
+    "active_case",
 }
+
+
+def _case_summary(case: dict[str, Any]) -> str:
+    tiers = case.get("tiers") or {}
+    parts = [f"{t} {n}" for t, n in tiers.items() if n]
+    line = f"case '{case.get('name')}': {case.get('entity_count', 0)} entities"
+    return line + (f" ({', '.join(parts)})" if parts else "")
 
 
 def _short(value: Any, width: int = 90) -> str:
@@ -562,6 +570,14 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
         lines.append(f"error: {result['error']}")
         if result.get("detail"):
             lines.append(f"  {result['detail']}")
+    for item in result.get("cases") or []:
+        if isinstance(item, dict):
+            mark = "* " if item.get("name") == result.get("active_case") else "  "
+            lines.append(f"{mark}{_case_summary(item)}  updated {str(item.get('updated_at') or '')[:10]}"
+                         + (f"  - {item['description']}" if item.get("description") else ""))
+    if isinstance(result.get("export"), dict):
+        info = result["export"]
+        lines.append(f"saved: {info.get('path')}  ({info.get('entity_count')} entities, {info.get('bytes')} bytes)")
     extras = [f"{k}: {_short(v)}" for k, v in result.items()
               if k not in _ENVELOPE_STANDARD and not k.startswith("_") and not isinstance(v, dict)
               and v not in (None, "", [])]
@@ -587,8 +603,10 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
                 seen = f"  [{str(item.get('first_seen') or '?')[:10]} .. {str(item.get('last_seen') or '?')[:10]}]"
             rel = item.get("relation") or ", ".join(item.get("relations") or [])
             noise = f"  (noise: {item['noise']})" if item.get("noise") else ""
-            lines.append(f"  {str(item.get('type', '')):<8} {_short(item.get('value', ''), 60):<{width}}  "
-                         f"{_short(rel, 70)}{seen}{noise}".rstrip())
+            tier = f"{item['tier']:<8}" if tool.startswith("case") and item.get("tier") else ""
+            note = f"  note: {_short(item['note'], 60)}" if item.get("note") else ""
+            lines.append(f"  {tier}{str(item.get('type', '')):<8} {_short(item.get('value', ''), 60):<{width}}  "
+                         f"{_short(rel, 70)}{seen}{noise}{note}".rstrip())
     for warning in result.get("warnings") or []:
         lines.append(f"[!] {warning}")
     if result.get("next_offset") is not None:
@@ -603,7 +621,11 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
     if spent:
         lines.append("budget: " + "; ".join(spent))
     if isinstance(result.get("case"), dict):
-        lines.append(f"case '{result['case'].get('name')}': {result['case'].get('added')} entities added")
+        case = result["case"]
+        if "added" in case:
+            lines.append(f"case '{case.get('name')}': +{case.get('added')} entities")
+        else:
+            lines.append(_case_summary(case))
     return colorize_report("\n".join(lines), use_color)
 
 

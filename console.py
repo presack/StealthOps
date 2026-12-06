@@ -173,6 +173,27 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
     last_target: str = ""
     session_history: dict[str, dict] = {}  # target -> result data, most recent last
     last_pivot: dict = {}  # last service-backed command: {"method", "kwargs", "result"} for `more`
+    _svc_holder: list = []  # one StealthService per session: it holds the open case
+
+    def _service():  # noqa: ANN202
+        if not _svc_holder:
+            from service import StealthService
+            _svc_holder.append(StealthService(tor_engine=tor_engine, route_mode=query_engine.config.route_mode,
+                                              manager=enrichment_manager, load_keystore=False))
+        _svc_holder[0].route_mode = query_engine.config.route_mode
+        return _svc_holder[0]
+
+    def _capture(target_value: str, data: dict) -> None:
+        """Add a lookup result to the open case (no-op without one)."""
+        if not _svc_holder or not _svc_holder[0].active_case:
+            return
+        try:
+            added = _svc_holder[0].case_capture(target_value, data)
+        except Exception as exc:  # the case store never breaks a query
+            print(f"[case] not recorded: {type(exc).__name__}: {exc}")
+            return
+        if added:
+            print(f"[case {_svc_holder[0].active_case}] +{added} entities")
 
     # Background HTTP headers: when headers go through Tor, the report prints
     # immediately and headers are fetched on a worker thread.  When they land
@@ -310,7 +331,8 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
         try:
             with bg_lock:
                 at_prompt = True
-            raw_in = input("stealthops> ")
+            _case_name = _svc_holder[0].active_case if _svc_holder else None
+            raw_in = input(f"stealthops[{_case_name}]> " if _case_name else "stealthops> ")
         except EOFError:
             shutdown_web()
             print("")
@@ -384,7 +406,16 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("    shodan search|count <query>    Shodan search (count is free; a page may cost a credit)")
             print("    urlscan search <query>         search existing urlscan.io scans (never submits)")
             print("    urlscan result <uuid>          stored scan: page, scripts, trackers, decoded payloads")
-            print("    more                           next page of the last pivot result")
+            print("    more                           next page of the last pivot or case result")
+            print("    baseline <pattern> [asn=N]     how often a name shows up on random IPs (DNSDB; n=20 default)")
+            print("")
+            print(f"  {_h('Case')}  (local case store: entities from every result while a case is open)")
+            print("    case open <name> [description] open or resume a case (prompt shows it)")
+            print("    case close | case list         stop recording / list cases")
+            print("    case [show] [tier=..] [type=..] entities with tiers (pivot, detect, review, context)")
+            print("    case tag <value> <tier> [note] set an entity's tier (your tier is kept)")
+            print("    case add <value ...> [tier=..] add indicators by hand")
+            print("    export [csv] [tier=..] [raw]   write the case to a file (defanged unless raw)")
             print("")
             print(f"  {_h('Keys')}")
             print("    set-key [provider key]         add or update API key (no args = wizard)")
@@ -635,8 +666,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
 
         if cmd in {"vtrel", "vtdl"}:
             from formatter import format_vt_relations
-            from service import StealthService
-            svc = StealthService(tor_engine=tor_engine, manager=enrichment_manager, load_keystore=False)
+            svc = _service()
             try:
                 if cmd == "vtrel":
                     vt_target = refang(parts[1]) if len(parts) > 1 else (last_target or "")
@@ -727,6 +757,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 last_target = target
                 session_history.pop(target, None)
                 session_history[target] = _cached_data
+                _capture(target, _cached_data)
                 if len(session_history) > 50:
                     del session_history[next(iter(session_history))]
                 print("")
@@ -741,6 +772,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 _cache_module.put(target, _core_scope(), _result)
                 session_history.pop(target, None)
                 session_history[target] = _result
+                _capture(target, _result)
                 if len(session_history) > 50:
                     del session_history[next(iter(session_history))]
             elif rc == 0:
@@ -765,9 +797,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 print("")
                 continue
             from formatter import format_envelope
-            from service import StealthService
-            svc = StealthService(tor_engine=tor_engine, route_mode=query_engine.config.route_mode,
-                                 manager=enrichment_manager, load_keystore=False)
+            svc = _service()
             method, kwargs = pivot
             try:
                 pivot_result = getattr(svc, method)(**kwargs)
@@ -966,6 +996,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 _cache_module.put(target, _core_scope(), _result)
                 session_history.pop(target, None)
                 session_history[target] = _result
+                _capture(target, _result)
                 if len(session_history) > 10:
                     del session_history[next(iter(session_history))]
             print("")
@@ -1145,6 +1176,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 last_target = shorthand_target
                 session_history.pop(shorthand_target, None)
                 session_history[shorthand_target] = _cached_data
+                _capture(shorthand_target, _cached_data)
                 if len(session_history) > 50:
                     del session_history[next(iter(session_history))]
                 print("")
@@ -1159,6 +1191,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 _cache_module.put(shorthand_target, _core_scope(), _result)
                 session_history.pop(shorthand_target, None)
                 session_history[shorthand_target] = _result
+                _capture(shorthand_target, _result)
                 if len(session_history) > 50:
                     del session_history[next(iter(session_history))]
             elif rc == 0:
@@ -1176,6 +1209,11 @@ PIVOT_USAGE = {
     "ct": "usage: ct <domain> [expired]",
     "shodan": "usage: shodan history <ip> | shodan search <query> [page=N] | shodan count <query>",
     "urlscan": "usage: urlscan search <query> [distinct=domain|apex|ip] | urlscan result <uuid>",
+    "case": ("usage: case open <name> [description] | case close | case list | case [show] [name] [tier=..] "
+             "[type=..] [nonoise]\n       case tag <value> <pivot|detect|review|context> [note] | "
+             "case add <value ...> [tier=..] [note=..]"),
+    "export": "usage: export [json|csv] [tier=pivot,detect] [noise] [raw] [case=<name>]",
+    "baseline": "usage: baseline <name-pattern> [asn=N] [n=20] [observed=0.4] [since=YYYY-MM-DD] [max=N]",
 }
 
 
@@ -1202,6 +1240,8 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         cmd = "shodan"
     elif cmd in ("urlscan", "us") and sub in ("search", "result"):
         cmd = "urlscan"
+    elif cmd in ("case", "cases", "export", "baseline"):
+        return _parse_case_command(cmd, parts)
     elif cmd not in ("reverse", "record", "ct"):
         return None
     if cmd == "reverse":
@@ -1254,7 +1294,77 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
     return "urlscan_search", kwargs
 
 
-_OFFSET_METHODS = {"reverse_lookup", "record_search", "ct_search", "urlscan_result"}
+_OFFSET_METHODS = {"reverse_lookup", "record_search", "ct_search", "urlscan_result", "case_show"}
+
+
+CASE_TIERS = ("pivot", "detect", "review", "context")
+
+
+def _parse_case_command(cmd: str, parts: list[str]) -> tuple[str, dict] | str:
+    sub = parts[1].lower() if len(parts) > 1 else ""
+    if cmd == "cases" or (cmd == "case" and sub == "list"):
+        return "case_list", {}
+    if cmd == "export":
+        words, opts = _split_options(parts[1:], {"tier", "case"})
+        kwargs: dict = {"format": "csv" if any(w.lower() == "csv" for w in words) else "json",
+                        "include_noise": any(w.lower() == "noise" for w in words),
+                        "defang": not any(w.lower() == "raw" for w in words)}
+        if opts.get("tier"):
+            kwargs["tiers"] = [t.strip().lower() for t in opts["tier"].split(",") if t.strip()]
+        if opts.get("case"):
+            kwargs["name"] = opts["case"]
+        unknown = [w for w in words if w.lower() not in ("csv", "json", "noise", "raw")]
+        return PIVOT_USAGE["export"] if unknown else ("export", kwargs)
+    if cmd == "baseline":
+        words, opts = _split_options(parts[1:], {"asn", "n", "observed", "since", "max", "basis"})
+        if len(words) != 1:
+            return PIVOT_USAGE["baseline"]
+        kwargs = {"name_pattern": words[0]}
+        if opts.get("asn"):
+            kwargs["asn"] = opts["asn"].upper().removeprefix("AS")
+        for key, arg in (("n", "n"), ("max", "max_queries")):
+            if opts.get(key, "").isdigit():
+                kwargs[arg] = int(opts[key])
+        if opts.get("observed"):
+            kwargs["observed"] = opts["observed"]
+        if opts.get("since"):
+            kwargs["seen_after"] = opts["since"]
+        if opts.get("basis"):
+            kwargs["observed_basis"] = opts["basis"]
+        return "baseline_check", kwargs
+    # case ...
+    if sub in ("", "show"):
+        words, opts = _split_options(parts[2:], {"tier", "type"})
+        kwargs = {"include_noise": not any(w.lower() == "nonoise" for w in words)}
+        names = [w for w in words if w.lower() != "nonoise"]
+        if names:
+            kwargs["name"] = " ".join(names)
+        if opts.get("tier"):
+            kwargs["tiers"] = [t.strip().lower() for t in opts["tier"].split(",") if t.strip()]
+        if opts.get("type"):
+            kwargs["type"] = opts["type"].lower()
+        return "case_show", kwargs
+    if sub == "open":
+        if len(parts) < 3:
+            return PIVOT_USAGE["case"]
+        return "case_open", {"name": parts[2], "description": " ".join(parts[3:]) or None}
+    if sub == "close":
+        return "case_close", {}
+    if sub == "tag":
+        if len(parts) < 4 or parts[3].lower() not in CASE_TIERS:
+            return PIVOT_USAGE["case"]
+        return "case_tag", {"value": refang(parts[2]), "tier": parts[3].lower(), "note": " ".join(parts[4:]) or None}
+    if sub == "add":
+        words, opts = _split_options(parts[2:], {"tier", "note"})
+        if not words:
+            return PIVOT_USAGE["case"]
+        kwargs = {"values": [refang(w) for w in " ".join(words).replace(",", " ").split()]}
+        if opts.get("tier"):
+            kwargs["tier"] = opts["tier"].lower()
+        if opts.get("note"):
+            kwargs["note"] = opts["note"]
+        return "case_add", kwargs
+    return PIVOT_USAGE["case"]
 
 
 def next_page(last: dict) -> tuple[str, dict] | None:
