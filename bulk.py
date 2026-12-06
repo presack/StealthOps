@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 import cache as _cache_module
-from enrichment import PROVIDER_SPECS, parse_enrichment_selection
+from enrichment import parse_enrichment_selection
 from enrichment.providers._shared import classify_target
 
 
@@ -250,44 +250,28 @@ def bulk_query(
     rows: list[dict] = []
     total = len(targets)
 
+    passive = bool(getattr(getattr(query_engine, "config", None), "passive_only", False))
+    scope = _cache_module.core_scope(passive)
+
     for i, target in enumerate(targets, 1):
         try:
             cached_core = (
                 None if force_refresh
-                else _cache_module.get(target, "core", ttl=CACHE_TTL)
+                else _cache_module.get(target, scope, ttl=CACHE_TTL)
             )
             if cached_core is not None:
                 result: dict = dict(cached_core[0])
             else:
                 result = query_engine.run_all(target, include_headers=False)
-                _cache_module.put(
-                    target, "core",
-                    {k: v for k, v in result.items() if k != "enrichment"},
-                )
+                _cache_module.put(target, scope, {k: v for k, v in result.items() if k != "enrichment"})
 
             if parse_enrichment_selection(enrich_selection):
-                providers_out: dict = {}
-                # On-demand (scarce-quota) providers never run in bulk.
-                resolved = [
-                    p for p in enrich_mgr.resolve_requested(enrich_selection)
-                    if not PROVIDER_SPECS[p].opt_in
-                ]
-                for pname in resolved:
-                    cached_p = (
-                        None if force_refresh
-                        else _cache_module.get(target, pname, ttl=CACHE_TTL)
-                    )
-                    if cached_p is not None:
-                        providers_out[pname] = cached_p[0]
-                    else:
-                        payload = enrich_mgr.run_one(target, pname)
-                        _cache_module.put(target, pname, payload)
-                        providers_out[pname] = payload
-                if providers_out:
-                    result["enrichment"] = {
-                        "enabled": True,
-                        "providers": providers_out,
-                    }
+                # Per-provider cache (errors never cached); on-demand (scarce-quota)
+                # providers never run in bulk; budgets are enforced by the manager.
+                enrichment = enrich_mgr.run_cached(target, enrich_selection, passive_only=passive,
+                                                   fresh=force_refresh, exclude_opt_in=True)
+                if enrichment.get("providers"):
+                    result["enrichment"] = {"enabled": True, "providers": enrichment["providers"]}
 
             rows.append(flatten_result(target, result))
 

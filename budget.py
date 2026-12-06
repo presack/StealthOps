@@ -4,9 +4,13 @@ Every real provider lookup (cache hits excluded) is counted in a SQLite table
 next to the result cache, so counts are shared by every StealthOps process on
 the machine (console, web, CLI, MCP server).
 
-Limits are *enforced* only where a caller asks (the MCP service layer): an
-agent pivoting in a loop can otherwise exhaust a free tier in minutes.  The
-CLI, console and web count but are never blocked.
+Limits are enforced for every caller (console, CLI, web, bulk, MCP) since
+v1.1.37: the enrichment manager checks before each provider lookup, and
+per-minute limits make it wait briefly instead of failing.  An agent pivoting
+in a loop, or a bulk run, can otherwise exhaust a free tier in minutes.
+SERVER_MODE users with their own keys are counted but not blocked (the ledger
+is per machine, their quotas are per key).  STEALTHOPS_BUDGETS=off turns
+enforcement off everywhere (counting continues).
 
 A "call" is one provider lookup as StealthOps runs it, which may be several
 HTTP requests (e.g. ViewDNS domain lookups); limits are set in those units.
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -175,6 +180,29 @@ def snapshot(provider: str) -> dict[str, Any]:
         out["limits"] = limits
         out["remaining"] = {w: max(0, lim - used.get(w, 0)) for w, lim in limits.items()}
     return out
+
+
+def enforcement_enabled() -> bool:
+    return os.environ.get("STEALTHOPS_BUDGETS", "").strip().lower() not in ("off", "0", "false", "no")
+
+
+def wait_for_minute(provider: str, max_wait: float = 20.0) -> None:
+    """Per-minute limits reset quickly: wait (up to max_wait) instead of failing a burst."""
+    deadline = time.monotonic() + max_wait
+    while time.monotonic() < deadline:
+        verdict = check(provider)
+        if verdict.allowed or verdict.window != "minute":
+            return
+        time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
+
+
+def exhausted_payload(provider: str, verdict: BudgetCheck) -> dict[str, Any]:
+    """The provider payload shown when a budget blocks a lookup."""
+    return {"error": f"budget_exhausted: {verdict.window} limit {verdict.limit} reached; resets {verdict.resets_at}"
+                     f" (raise it with STEALTHOPS_BUDGET_{provider.upper()})",
+            "budget": {"window": verdict.window, "limit": verdict.limit, "used": verdict.used,
+                       "resets_at": verdict.resets_at},
+            "summary": f"{provider}: budget exhausted ({verdict.window})"}
 
 
 def _reset_for_tests() -> None:  # pragma: no cover - test helper

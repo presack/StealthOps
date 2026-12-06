@@ -52,6 +52,14 @@ def parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     query_grp.add_argument("--pdf", nargs="?", const=True, default=None, metavar="PATH",
                            help="Save a PDF report after the query (default path: ~/Downloads)")
     query_grp.add_argument("--no-color", action="store_true", help="Disable ANSI color output")
+    query_grp.add_argument("--no-cache", action="store_true",
+                           help="Query live and refresh the cache (results are otherwise reused for 6h, "
+                                "shared with the web UI and bulk)")
+    query_grp.add_argument("--bulk", metavar="FILE",
+                           help="Triage a list of indicators (one per line, '#' comments, '-' = stdin) "
+                                "to CSV; enrichment from --enrich (on-demand providers never run in bulk)")
+    query_grp.add_argument("--out", metavar="PATH",
+                           help="CSV path for --bulk (default: ~/Downloads/stealthops-bulk-<time>.csv)")
 
     tor_grp = parser.add_argument_group("routing / Tor")
     tor_grp.add_argument("--mode", type=_route_mode_arg, default=None, metavar="{public,stealth,strict}",
@@ -118,6 +126,70 @@ def _route_mode_arg(value: str) -> str:
     return mode
 
 
+def _read_bulk_targets(source: str) -> list[str]:
+    if source == "-":
+        lines = sys.stdin.read().splitlines()
+    else:
+        with open(source, encoding="utf-8-sig") as handle:
+            lines = handle.read().splitlines()
+    targets: list[str] = []
+    for line in lines:
+        for item in line.split("#", 1)[0].replace(",", " ").split():
+            value = refang(item.strip())
+            if value and value not in targets:
+                targets.append(value)
+    return targets
+
+
+def run_bulk(args: argparse.Namespace) -> int:
+    """CLI bulk triage: the console/web `bulk` flow (shared caches, budgets) to a CSV."""
+    import json as _json
+    import time as _time
+    from pathlib import Path
+
+    from bulk import bulk_query, write_csv
+
+    try:
+        targets = _read_bulk_targets(args.bulk)
+    except OSError as exc:
+        print(f"error: cannot read {args.bulk}: {exc}")
+        return 1
+    if not targets:
+        print("error: no indicators found")
+        return 1
+    route_mode = args.mode or DEFAULT_ROUTE_MODE
+    tor_engine = create_tor_engine(args, status_callback=lambda msg: print(f"[privacy] tor_runtime={msg}",
+                                                                           file=sys.stderr))
+    if route_mode == "strict" and not tor_engine.ensure_tor() and args.block_non_tor:
+        print("error: strict mode with --block-non-tor and Tor is unavailable")
+        return 1
+    query_engine = StealthQueryEngine(
+        tor_engine,
+        QueryConfig(block_non_tor=args.block_non_tor, route_mode=route_mode, passive_only=args.passive_only),
+    )
+    print(f"running bulk triage for {len(targets)} indicator(s)...", file=sys.stderr)
+
+    def progress(done: int, total: int) -> None:
+        sys.stderr.write(f"\r  [{done}/{total}] processing...")
+        sys.stderr.flush()
+
+    rows = bulk_query(targets, query_engine, EnrichmentManager(), enrich_selection=args.enrich,
+                      force_refresh=bool(args.no_cache), on_progress=progress)
+    sys.stderr.write("\r" + " " * 40 + "\r")
+    if args.json:
+        print(_json.dumps(rows, indent=2))
+    if args.out or not args.json:
+        if args.out:
+            path = Path(args.out).expanduser()
+        else:
+            folder = Path.home() / "Downloads"
+            folder.mkdir(exist_ok=True)
+            path = folder / f"stealthops-bulk-{_time.strftime('%Y%m%d-%H%M%S')}.csv"
+        write_csv(rows, path)
+        print(f"saved: {path}", file=sys.stderr if args.json else sys.stdout)
+    return 0
+
+
 def run_cli(args: argparse.Namespace) -> int:
     target = args.query or args.target
     if not target:
@@ -153,6 +225,7 @@ def run_cli(args: argparse.Namespace) -> int:
             return 1
         rc, _ = execute_enrichment_only(
             enrichment_manager, target, args.enrich, args.json, use_color=use_color, passive_only=args.passive_only,
+            use_cache=True, fresh=bool(args.no_cache),
         )
         return rc
 
@@ -167,6 +240,7 @@ def run_cli(args: argparse.Namespace) -> int:
         query_engine, target, args.json,
         use_color=use_color, include_headers=bool(args.headers),
         enrichment_manager=enrichment_manager, enrichment_selection=args.enrich,
+        use_cache=True, fresh=bool(args.no_cache),
     )
     if rc == 0 and result_data is not None and args.pdf is not None:
         try:
@@ -345,14 +419,14 @@ def main() -> int:
             print(f"copied {count} key(s) from '{from_user}' to '{to_user}'")
             return 0
 
-    if args.install_tor and not args.query and not args.target and not args.console and not args.web:
+    if args.install_tor and not args.query and not args.target and not args.console and not args.web and not args.bulk:
         tor_engine = create_tor_engine(args, status_callback=lambda msg: print(f"[privacy] tor_runtime={msg}"))
         print("[privacy] starting managed Tor install/update")
         message = tor_engine.manage_tor_runtime(force_update=True)
         print(f"[privacy] tor_runtime={message}")
         return 0
 
-    no_explicit_action = not any([args.query, args.target, args.console, args.web, args.install_tor])
+    no_explicit_action = not any([args.query, args.target, args.console, args.web, args.install_tor, args.bulk])
     if no_explicit_action:
         parser.print_help()
         if interactive_stdio():
@@ -385,6 +459,9 @@ def main() -> int:
     if args.console:
         tor_engine = create_tor_engine(args, status_callback=lambda msg: print(f"[privacy] tor_runtime={msg}"))
         return run_console(args, tor_engine)
+
+    if args.bulk:
+        return run_bulk(args)
 
     if args.query or args.target:
         return run_cli(args)

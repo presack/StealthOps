@@ -123,6 +123,8 @@ stealthops example.com --headers          # headers fetched via Tor (default ste
 stealthops example.com --mode strict
 stealthops example.com --passive-only --enrich all   # third-party sources only
 stealthops 8.8.8.8 --enrich vt,shodan --json
+stealthops 8.8.8.8 --enrich all --no-cache          # skip the 6h result cache
+stealthops --bulk iocs.txt --enrich vt,ab --out triage.csv
 stealthops --web
 stealthops --providers
 stealthops --update
@@ -155,6 +157,8 @@ bulk                                  paste mode — type indicators, blank line
 ```
 
 The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The session's active enrichment selection is used (e.g. `enrich all` or a specific provider list).
+
+**CLI:** `stealthops --bulk iocs.txt [--enrich PROVIDERS] [--out file.csv] [--json]` reads one indicator per line (commas and spaces also separate, `#` starts a comment, defanged values are accepted, `-` reads stdin). Results share the cache with the console and web UI.
 
 **Web UI:** navigate to `/bulk`, paste indicators into the text box, select providers (VT + AbuseIPDB + GreyNoise + OTX pre-checked), and submit. A progress bar tracks completion; click Download CSV when done.
 
@@ -313,7 +317,7 @@ Registry lookups ask registries, never the target. To route them through Tor too
 - **Local only:** stdio transport, no network listener, no telemetry. Outbound traffic goes only to the providers, registries and Tor that a tool uses.
 - **Passive by default:** passive tools never contact the target or its nameservers (no live DNS, PTR or header fetch; MXToolbox and urlscan scan submission are excluded).
 - **Active tools are opt-in and Tor-only:** without `--allow-active` they don't exist. With it, every request goes through a Tor circuit verified within the last 60 seconds, with no direct fallback and no parameter to enable one. If Tor is down the tool returns `{"error": "tor_unavailable", "sent": false}` and sends nothing. Requests are GET-only, cookieless, and refuse private, loopback and `.onion` addresses.
-- **Quotas are enforced:** each provider lookup counts against shared daily, monthly and per-minute budgets (defaults: Validin 10/day and 50/month, VirusTotal 500/day and 4/minute, SecurityTrails 50/month). Change them with e.g. `STEALTHOPS_BUDGET_VIRUSTOTAL=day=20000,minute=500` or `=off`. Cached results (6 hours) spend nothing.
+- **Quotas are enforced:** each provider lookup counts against shared daily, monthly and per-minute budgets (defaults: Validin 10/day and 50/month, VirusTotal 500/day and 4/minute, SecurityTrails 50/month). Change them with e.g. `STEALTHOPS_BUDGET_VIRUSTOTAL=day=20000,minute=500` or `=off`. Cached results (6 hours) spend nothing. Since v1.1.37 the same budgets apply in the console, CLI, web UI and bulk (one ledger; per-minute limits wait briefly instead of failing; `providers` shows usage). `STEALTHOPS_BUDGETS=off` switches enforcement off everywhere; SERVER_MODE users with their own keys are counted but never blocked.
 - **Keys stay local:** API keys are never included in tool results, errors or logs.
 - **Evidence files:** each `active_fetch` saves the response body and a JSON record (URL, time, Tor exit IP, headers with cookie values removed, flags) under `%LOCALAPPDATA%\StealthOps\evidence\` (Linux: `~/.config/stealthops/evidence/`; override with `STEALTHOPS_EVIDENCE_DIR`). Bodies are stored once per SHA-256 as read-only `.bin` files and, on Windows, marked as downloaded from the internet, so they never run on a double-click. `index.jsonl` lists every fetch. Pass `save_evidence: false` to skip.
 - **Results go to your AI provider:** anything a tool returns becomes part of the conversation. Keep that in mind for victim data.

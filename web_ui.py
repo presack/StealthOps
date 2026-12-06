@@ -1408,11 +1408,12 @@ def build_app(
                     providers_out: dict = {}
                     for pname in resolved:
                         cached_payload = _cache_module.get(target_value, pname, ttl=CACHE_TTL)
-                        if cached_payload is not None:
+                        if cached_payload is not None and not cached_payload[0].get("error"):
                             providers_out[pname] = cached_payload[0]
                         else:
                             payload = local_enrich.run_one(target_value, pname)
-                            _cache_module.put(target_value, pname, payload)
+                            if not payload.get("error"):  # budget / rate-limit errors never stick
+                                _cache_module.put(target_value, pname, payload)
                             providers_out[pname] = payload
                     final["enrichment"] = {
                         "enabled": True,
@@ -1448,11 +1449,12 @@ def build_app(
                         for pname in resolved:
                             if not force_refresh:
                                 cached_p = _cache_module.get(target_value, pname, ttl=CACHE_TTL)
-                                if cached_p is not None:
+                                if cached_p is not None and not cached_p[0].get("error"):
                                     providers_out[pname] = cached_p[0]
                                     continue
                             payload = local_enrich.run_one(target_value, pname)
-                            _cache_module.put(target_value, pname, payload)
+                            if not payload.get("error"):  # budget / rate-limit errors never stick
+                                _cache_module.put(target_value, pname, payload)
                             providers_out[pname] = payload
 
                     # Merge previously cached providers from other runs (skipped on force_refresh).

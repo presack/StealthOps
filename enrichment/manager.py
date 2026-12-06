@@ -206,7 +206,10 @@ def selection_to_csv(values: list[str]) -> str:
 
 
 class EnrichmentManager:
-    def __init__(self, key_overrides: dict[str, str] | None = None) -> None:
+    def __init__(self, key_overrides: dict[str, str] | None = None, enforce_budgets: bool | None = None) -> None:
+        # Per-user keys (SERVER_MODE) have their own quotas: the per-machine ledger
+        # counts them but must not block one user because of another.
+        self.enforce_budgets = (not key_overrides) if enforce_budgets is None else bool(enforce_budgets)
         self._keys = self._load_keys()
         if key_overrides:
             for provider, raw_key in key_overrides.items():
@@ -401,8 +404,28 @@ class EnrichmentManager:
             lines.append(_c("  ● on demand = excluded from 'all'/bulk; run by alias (e.g. vl <target>)", "90"))
         lines.append(_c("  Class: passive = only the provider sees it; resolver = provider queries the"
                         " target's nameservers (skipped by --passive-only)", "90"))
+        lines.extend(self._budget_lines(_c))
         lines.append("")
         return lines
+
+    def _budget_lines(self, _c: Any) -> list[str]:
+        """Budget usage for providers with limits (one ledger for console, CLI, web and MCP)."""
+        import budget
+        rows = []
+        for name in sorted(set(PROVIDER_SPECS) | set(budget.DEFAULT_LIMITS)):
+            limits = budget.limits_for(name)
+            if not limits:
+                continue
+            used = budget.usage(name)
+            parts = [f"{window} {used.get(window, 0)}/{limit}" for window, limit in limits.items()]
+            full = any(used.get(window, 0) >= limit for window, limit in limits.items())
+            rows.append(f"  {name:<22}{' · '.join(parts)}" + ("  (limit reached)" if full else ""))
+        if not rows:
+            return []
+        state = ("enforced in every mode" if self.enforce_budgets and budget.enforcement_enabled()
+                 else "counted only (enforcement off)")
+        return ["", _c(f"  Budgets ({state}; override with STEALTHOPS_BUDGET_<PROVIDER>=day=..,month=..|off):", "1;97"),
+                *[_c(r, "90") for r in rows]]
 
     def format_quota_lines(self) -> list[str]:
         lines = ["Enrichment Usage (session):"]
@@ -478,6 +501,10 @@ class EnrichmentManager:
             if self._provider_requires_key(provider) and not keys:
                 out["skipped"].append({"provider": provider, "reason": "missing_api_key"})
                 continue
+            blocked = self._budget_gate(provider)
+            if blocked:
+                out["providers"][provider] = blocked
+                continue
             try:
                 payload = self._run_provider_with_fallback(provider, target, keys)
                 payload = self._redacted(self._with_summary(provider, payload))
@@ -527,6 +554,51 @@ class EnrichmentManager:
                 return payload
         payload["summary"] = f"{provider}: ok"
         return payload
+
+    def _budget_gate(self, provider: str) -> dict[str, Any] | None:
+        """None when the lookup may run, else the budget-exhausted payload."""
+        import budget
+        if not self.enforce_budgets or not budget.enforcement_enabled() or not budget.limits_for(provider):
+            return None
+        budget.wait_for_minute(provider)
+        verdict = budget.check(provider)
+        return None if verdict.allowed else budget.exhausted_payload(provider, verdict)
+
+    def run_cached(self, target: str, raw_selection: str, passive_only: bool = False, fresh: bool = False,
+                   exclude_opt_in: bool = False) -> dict[str, Any]:
+        """run() with the per-provider result cache (scope = provider name, the scope the web
+        UI, bulk and MCP use).  Only successful payloads are cached, so a budget or rate-limit
+        error never sticks.  Cached payloads carry `_cached_at` (epoch seconds)."""
+        import cache
+        resolved = self.resolve_requested(raw_selection)
+        if exclude_opt_in:
+            resolved = [p for p in resolved if not PROVIDER_SPECS[p].opt_in]
+        target_type, _ = classify_target(target)
+        cached: dict[str, dict[str, Any]] = {}
+        to_run: list[str] = []
+        for provider in resolved:
+            scope = f"{provider}:passive" if passive_only and provider == "viewdns" else provider
+            hit = None
+            if not fresh and self._provider_supports_target(provider, target_type):
+                hit = cache.get(target, scope) or (cache.get(target, provider) if scope != provider else None)
+            if hit and not hit[0].get("error"):
+                cached[provider] = {**hit[0], "_cached_at": hit[1]}
+            else:
+                to_run.append(provider)
+        if to_run:
+            out = self.run(target, ",".join(to_run), passive_only=passive_only)
+            for provider, payload in (out.get("providers") or {}).items():
+                if isinstance(payload, dict) and not payload.get("error"):
+                    scope = f"{provider}:passive" if passive_only and provider == "viewdns" else provider
+                    cache.put(target, scope, payload)
+        else:
+            out = {"enabled": bool(resolved), "target_type": target_type, "providers": {}, "skipped": []}
+            if passive_only:
+                out["passive_only"] = True
+        out["selection"] = parse_enrichment_selection(raw_selection)
+        out["resolved"] = resolved
+        out["providers"] = {**cached, **(out.get("providers") or {})}
+        return out
 
     def _record_usage(self, provider: str, error: bool) -> None:
         # Shared, persistent ledger (all processes/modes); limits are only
@@ -596,6 +668,9 @@ class EnrichmentManager:
             return {"error": f"unsupported_target_type:{target_type}"}
         if self._provider_requires_key(provider) and not keys:
             return {"error": "missing_api_key"}
+        blocked = self._budget_gate(provider)
+        if blocked:
+            return blocked
         try:
             payload = self._run_provider_with_fallback(provider, target, keys)
             payload = self._redacted(self._with_summary(provider, payload))

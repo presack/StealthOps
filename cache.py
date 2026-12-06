@@ -81,6 +81,12 @@ def get(target: str, scope: str, ttl: int = _TTL_DEFAULT) -> tuple[dict, int] | 
 last_error: str | None = None
 
 
+def core_scope(passive_only: bool) -> str:
+    """Cache scope for a core result without enrichment (web UI, bulk, CLI).  Passive-only
+    results lack live DNS / headers, so they never stand in for a full result."""
+    return "core-passive" if passive_only else "core"
+
+
 def put(target: str, scope: str, payload: dict) -> bool:
     """Store payload for (target, scope). Never raises; False (and last_error) on failure."""
     global last_error

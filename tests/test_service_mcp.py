@@ -231,14 +231,28 @@ class TestBudgetsAndShape:
         again = svc_up.lookup(TARGET_IP, ["virustotal"])
         assert again["results"]["virustotal"]["cached_at"] and again["results"]["virustotal"]["ok"]
 
-    def test_cli_counts_but_is_never_blocked(self, netjail, keyed, monkeypatch) -> None:  # noqa: ANN001
+    def test_every_mode_is_blocked_since_v1137(self, netjail, keyed, monkeypatch) -> None:  # noqa: ANN001
         from enrichment.manager import EnrichmentManager
         monkeypatch.setenv("STEALTHOPS_BUDGET_VIRUSTOTAL", "day=1")
         netjail.responder = lambda m, url, kw: make_response(url, 200, {"data": {"attributes": {}}})
         manager = EnrichmentManager()
-        for _ in range(3):
-            assert manager.run_one(TARGET_IP, "virustotal").get("error") != "budget_exhausted"
+        assert not manager.run_one(TARGET_IP, "virustotal").get("error")
+        second = manager.run_one(TARGET_IP, "virustotal")
+        assert second["error"].startswith("budget_exhausted: day limit 1") and second["budget"]["window"] == "day"
+        assert manager.run(TARGET_IP, "virustotal")["providers"]["virustotal"]["error"].startswith("budget_exhausted")
         import budget
+        assert budget.usage("virustotal")["day"] == 1 and len(netjail.calls) == 1  # blocked calls cost nothing
+
+    def test_off_switch_and_per_user_keys_count_only(self, netjail, keyed, monkeypatch) -> None:  # noqa: ANN001
+        from enrichment.manager import EnrichmentManager
+        import budget
+        monkeypatch.setenv("STEALTHOPS_BUDGET_VIRUSTOTAL", "day=1")
+        netjail.responder = lambda m, url, kw: make_response(url, 200, {"data": {"attributes": {}}})
+        per_user = EnrichmentManager(key_overrides={"virustotal": "user-key-0123456789"})
+        for _ in range(2):
+            assert not per_user.run_one(TARGET_IP, "virustotal").get("error")
+        monkeypatch.setenv("STEALTHOPS_BUDGETS", "off")
+        assert not EnrichmentManager().run_one(TARGET_IP, "virustotal").get("error")
         assert budget.usage("virustotal")["day"] == 3
 
     def test_result_shape_and_paging(self, netjail, svc_up, keyed) -> None:  # noqa: ANN001

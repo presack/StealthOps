@@ -278,6 +278,7 @@ class StealthService:
         self.route_mode = normalize_route_mode(route_mode, "stealth") or "stealth"
         self.manager = manager or EnrichmentManager()
         self.enforce_budgets = enforce_budgets
+        self.manager.enforce_budgets = enforce_budgets  # checks never record: a second check costs nothing
         self._keys_lock = threading.Lock()
         self._bulk_jobs: dict[str, dict[str, Any]] = {}
         self._active_case: str | None = None
@@ -488,12 +489,7 @@ class StealthService:
 
     def _wait_for_minute_budget(self, provider: str, max_wait: float = 20.0) -> None:
         """Per-minute limits reset quickly: wait briefly instead of failing a burst."""
-        deadline = time.monotonic() + max_wait
-        while time.monotonic() < deadline:
-            verdict = budget.check(provider)
-            if verdict.allowed or verdict.window != "minute":
-                return
-            time.sleep(2.0)
+        budget.wait_for_minute(provider, max_wait)
 
     def _run_provider(self, target: str, target_type: str, provider: str, fresh: bool) -> tuple[dict[str, Any], dict | None]:
         """One provider, passive-only, with cache + budget.  Returns (result entry, quota)."""
