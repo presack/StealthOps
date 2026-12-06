@@ -1,8 +1,17 @@
 # StealthOps
 
-Privacy-hardened OSINT and network reconnaissance. DNS, WHOIS, MX records, HTTP headers, Microsoft 365 / Google Workspace tenant discovery, and 19 threat-intel enrichment providers — with optional Tor routing for operational security.
+Privacy-hardened OSINT and infrastructure research. DNS, WHOIS/RDAP, MX, HTTP headers, Microsoft 365 / Google Workspace tenant discovery and 19 threat-intel providers, plus pivots (reverse NS/MX/WHOIS, TXT tokens, certificate transparency, Shodan, urlscan), a local case store, and an MCP server for AI assistants. Tor is used exactly where it hides you from the target.
 
 ![Web dashboard](assets/screenshot-web-result.png)
+
+**What you get**
+
+- **One lookup, everything free first:** DNS (always DNS-over-HTTPS), RDAP/WHOIS, network WHOIS, cloud tenant, Tranco popularity, and a **Context** section that warns when a result means less than it seems (popular site, CDN or shared hosting, known noise, wildcard DNS, benign scanners).
+- **Enrichment on demand** from 19 providers, with shared per-provider budgets so a loop or a bulk run can't burn a free tier.
+- **Pivots** from what you found to what else the actor runs: domains on the same nameservers or MX, the same verification token, certificate names, Shodan history and searches, stored urlscan scans.
+- **Cases:** open a case and every result's indicators are collected with tiers (pivot, detect, review, context); export to JSON/CSV, defanged.
+- **Privacy by default:** only the step that contacts the target goes through Tor (stealth mode); **passive-only** keeps every request off infrastructure the target controls; keys never appear in output.
+- **Four ways in:** interactive console (primary), single-shot CLI and bulk CSV, web dashboard, and an MCP server.
 
 ---
 
@@ -42,7 +51,7 @@ stealthops --configure-keys
 
 ### Console — interactive mode (primary)
 
-The console is the primary workflow. It keeps session state, supports tab-like enrichment shortcuts, and accepts direct target input without any prefix.
+The console is the primary workflow. Type an indicator to look it up; everything else is a short command. It keeps session state (last target, open case, the last pivot for `more`), and a typical investigation goes: look up the target, read the Context section, enrich, pivot, and collect what matters in a case.
 
 ![Console mode](assets/screenshot-console.png)
 
@@ -107,6 +116,10 @@ headers on                    fetch HTTP headers (contacts the target; via Tor i
 headers                       show headers for the last target (fetched in the background)
 passive on                    third-party sources only: no live DNS, PTR or headers (see below)
 
+# Output
+json on|off                   raw JSON instead of the report
+report [target] [path]        PDF report (default: ~/Downloads)
+
 # Other
 help                          grouped command reference
 web                           launch web server in background
@@ -126,10 +139,10 @@ It is not gated on M365-looking DNS, so tenants behind third-party mail gateways
 ```
 === CLOUD TENANT ===  [source: login.microsoftonline.com + DNS]
 Microsoft 365 / Entra: tenant found
-  Tenant ID: 64afd9ba-0ecf-4acf-bc36-935f6235ba8b
-  Org Name: Massachusetts Institute of Technology
-  Initial Domain: mitprod.onmicrosoft.com
-  Auth: Federated -> okta.mit.edu
+  Tenant ID: 3f2a9c41-7b6e-4d1a-9e85-0c4b2d7f1a63
+  Org Name: Example Corp
+  Initial Domain: examplecorp.onmicrosoft.com
+  Auth: Federated -> sso.example.com
   Cloud: Commercial | region NA
 ```
 
@@ -161,7 +174,9 @@ stealthops --update
 stealthops --web
 ```
 
-Opens at `http://127.0.0.1:5000`. Select enrichment providers via checkboxes, switch between Public / Stealth / Strict routing, tick **Passive only** to keep every request off target-controlled infrastructure, and download PDF reports — all from the browser. Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
+Opens at `http://127.0.0.1:5000`. Select enrichment providers via checkboxes, switch between Public / Stealth / Strict routing, tick **Passive only** to keep every request off target-controlled infrastructure, and download PDF reports — all from the browser. Results show the same Context panel as the console. Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
+
+![Web dashboard home](assets/screenshot-web.png)
 
 ---
 
@@ -191,8 +206,6 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 | Domain | Registrar, Created, Expires, Domain Status, Nameservers, MX Hosts, M365 Tenant, M365 Auth |
 | Threat intel | VT Malicious, VT Reputation, AbuseIPDB Score, AbuseIPDB Risk, AbuseIPDB Categories, GreyNoise, Shodan, OTX Pulses, IPv4 Prefixes |
 | | Notes |
-
-![Web UI](assets/screenshot-web.png)
 
 ---
 
@@ -226,6 +239,18 @@ Keys are stored in `%LOCALAPPDATA%\StealthOps\keys.env` (Windows) or `~/.config/
 
 `stealthops --providers` shows each provider's **traffic class**: `passive` (only the provider sees the lookup) or `resolver` (the provider resolves the name live, so the target's nameservers are queried).
 
+### Budgets and caching
+
+Free tiers are small, so every provider call counts against a shared budget (one ledger for the console, CLI, web, bulk and MCP). Defaults: Validin 10/day and 50/month, VirusTotal 500/day and 4/minute, SecurityTrails 50/month, Shodan search credits 100/month, VirusTotal downloads 20/day. A per-minute limit makes StealthOps wait briefly; a daily or monthly one returns `budget_exhausted` with the reset time. `providers` shows usage.
+
+```
+STEALTHOPS_BUDGET_VIRUSTOTAL=day=20000,minute=500    # a premium key
+STEALTHOPS_BUDGET_VALIDIN=off                        # no limit for one provider
+STEALTHOPS_BUDGETS=off                               # count only, never block
+```
+
+Results are cached for 6 hours (shared by every interface) and cost nothing on repeat; the per-provider cache (CLI, web, bulk, MCP) never stores a budget or rate-limit error. `reload` (console), `--no-cache` (CLI) or Refresh (web) re-queries. In SERVER_MODE, users with their own keys are counted but not blocked.
+
 ---
 
 ## Routing modes (Tor)
@@ -237,14 +262,14 @@ Tor only adds privacy where it hides you from someone who would otherwise see yo
 | HTTP headers (`--headers` / `headers on`) | **The target's own server** | direct | **Tor** | **Tor** |
 | DNS lookups | Cloudflare's resolver — never the target's nameservers | DoH direct | DoH direct | DoH via Tor |
 | RDAP / WHOIS | Registries and RIRs (ARIN, RIPE, Verisign…) | direct | direct | Tor (RDAP only) |
-| Cloud tenant (Microsoft) | Microsoft | direct | direct | Tor |
+| Cloud tenant (Microsoft), Tranco rank | Microsoft, Tranco | direct | direct | Tor |
 | Enrichment APIs | The provider — your API key identifies you anyway | direct | direct | direct |
 
 - **DNS is always DNS-over-HTTPS**, so your local network and ISP never see plaintext lookups. Plain DNS is used only as a flagged fallback if DoH is unreachable.
 - **`stealth`** keeps queries fast (a full lookup takes about 2 seconds) and only sends target contact through Tor. In the console, Tor-routed headers are fetched **in the background**: the report prints immediately and a notice appears when headers are ready (`headers` to view). The web dashboard fills the headers panel in automatically.
 - **`strict`** routes everything that can go through Tor (about 4 seconds per lookup). Port-43 WHOIS can't be proxied, so strict mode uses RDAP only. RDAP is queried at the registry itself (via the IANA bootstrap file) because the `rdap.org` redirector often blocks Tor exits.
-- **Tor starts automatically in the background** when the console or web dashboard launches in stealth mode, so it's ready before you need it. It never downloads anything on its own; if Tor isn't installed you're prompted when you first need it. Strict mode waits for Tor at startup, since DNS goes through it. Single-shot CLI runs start Tor only when that run uses it. A Tor that StealthOps launches exits when StealthOps exits.
-- **Tor unavailable?** Tor-routed steps fall back to direct and say so (`non-tor fallback used`). With `--block-non-tor` / `block on` they fail instead.
+- **Tor starts in the background.** The console opens at once in every mode: it downloads (first run) or starts Tor on a background thread, shows the progress in the banner, and prints a notice when Tor is ready. The web dashboard starts an installed Tor in the background but never downloads it. Single-shot CLI runs start Tor only when that run uses it. A Tor that StealthOps launches exits when StealthOps exits.
+- **Tor unavailable?** Header fetches (target contact) are never sent direct: if Tor is down the request isn't made. Other Tor-routed steps (strict-mode DNS, RDAP, tenant, Tranco) fall back to direct and say so (`non-tor fallback used`); with `--block-non-tor` / `block on` they fail instead.
 - Many sites challenge or block Tor exits; when headers look like a challenge page the report flags it.
 
 ```
@@ -259,7 +284,7 @@ stealthops --console                        # then: mode public|stealth|strict
 
 ### Passive-only
 
-`--passive-only` (console: `passive on`) uses **third-party data sources only**. Nothing reaches the target or its nameservers, not even through Tor:
+`--passive-only` (console: `passive on`, web: the **Passive only** checkbox) uses **third-party data sources only**. Nothing reaches the target or its nameservers, not even through Tor:
 
 | Runs | Skipped |
 |---|---|
@@ -338,7 +363,7 @@ Registry lookups ask registries, never the target. To route them through Tor too
 - **Local only:** stdio transport, no network listener, no telemetry. Outbound traffic goes only to the providers, registries and Tor that a tool uses.
 - **Passive by default:** passive tools never contact the target or its nameservers (no live DNS, PTR or header fetch; MXToolbox and urlscan scan submission are excluded).
 - **Active tools are opt-in and Tor-only:** without `--allow-active` they don't exist. With it, every request goes through a Tor circuit verified within the last 60 seconds, with no direct fallback and no parameter to enable one. If Tor is down the tool returns `{"error": "tor_unavailable", "sent": false}` and sends nothing. Requests are GET-only, cookieless, and refuse private, loopback and `.onion` addresses.
-- **Quotas are enforced:** each provider lookup counts against shared daily, monthly and per-minute budgets (defaults: Validin 10/day and 50/month, VirusTotal 500/day and 4/minute, SecurityTrails 50/month). Change them with e.g. `STEALTHOPS_BUDGET_VIRUSTOTAL=day=20000,minute=500` or `=off`. Cached results (6 hours) spend nothing. Since v1.1.37 the same budgets apply in the console, CLI, web UI and bulk (one ledger; per-minute limits wait briefly instead of failing; `providers` shows usage). `STEALTHOPS_BUDGETS=off` switches enforcement off everywhere; SERVER_MODE users with their own keys are counted but never blocked.
+- **Quotas are enforced:** the same provider budgets as every other interface (see [Budgets and caching](#budgets-and-caching)); each result carries a `quota` block, and `bulk_lookup` plans the budget before it starts.
 - **Keys stay local:** API keys are never included in tool results, errors or logs.
 - **Evidence files:** each `active_fetch` saves the response body and a JSON record (URL, time, Tor exit IP, headers with cookie values removed, flags) under `%LOCALAPPDATA%\StealthOps\evidence\` (Linux: `~/.config/stealthops/evidence/`; override with `STEALTHOPS_EVIDENCE_DIR`). Bodies are stored once per SHA-256 as read-only `.bin` files and, on Windows, marked as downloaded from the internet, so they never run on a double-click. `index.jsonl` lists every fetch. Pass `save_evidence: false` to skip.
 - **Results go to your AI provider:** anything a tool returns becomes part of the conversation. Keep that in mind for victim data.
@@ -383,7 +408,7 @@ TRAINING_MODE=1 TRAINING_AUTH_USER=stealthops TRAINING_AUTH_PASS=<passphrase> py
 
 ### Cloud / Docker deployment
 
-The `deploy/` directory contains scripts for three platforms:
+The `deploy/` directory contains:
 
 | Script | Platform | Purpose |
 |---|---|---|
@@ -437,12 +462,15 @@ bash ./scripts/build-linux.sh    # Linux binary → dist/linux/stealthops (run i
 .\scripts\release.ps1 v1.2.3     # Stamp version, build both, publish GitHub release
 ```
 
+Tests: `pip install -r requirements-dev.txt` then `python -m pytest tests` (no network: every test runs in a jail that blocks real connections). README screenshots: `python scripts/screenshots.py` (see its docstring).
+
 ---
 
 ## Changelog
 
 Full notes are on the [releases page](https://github.com/presack/StealthOps/releases).
 
+- **v1.1.40**: README rewrite (overview, budgets and caching, current Tor behaviour) and new screenshots (`scripts/screenshots.py` regenerates them); certificate e-mail SANs are e-mail entities; the enrichment consensus says "unknown" when nothing could be scored; `--web --mode` is honoured.
 - **v1.1.39**: console case store (`case open|show|tag|add|list|close`, `export`) that records every lookup and pivot while a case is open, and `baseline`; web UI **Passive only** switch and a Context panel (Tranco popularity, noise checks).
 - **v1.1.38**: console pivot commands (`reverse`, `record`, `ct`, `shodan history|count|search`, `urlscan search|result`, `more`) on the same service layer as MCP; a CONTEXT section in the report (Tranco popularity, known noise, CDN/shared infrastructure, wildcard DNS, benign scanners); Tranco popularity is now part of every domain lookup (free, routed like the tenant lookups).
 - **v1.1.37**: provider budgets enforced in every mode (console, CLI, web, bulk), shown under `providers`; the CLI reuses the 6-hour result cache (`--no-cache`); `stealthops --bulk FILE`; clean `--json` output.

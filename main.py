@@ -270,6 +270,7 @@ def run_web(args: argparse.Namespace, host_override: str | None = None, port_ove
         tor_update_mode=args.tor_update,
         tor_update_manifest=args.tor_update_manifest,
         prefer_system_tor=args.prefer_system_tor,
+        route_mode=getattr(args, "mode", None),
     )
     if not internet_available(timeout=1.0):
         print("[notice] internet connectivity check failed; queries will fail until connectivity returns")

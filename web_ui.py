@@ -77,6 +77,7 @@ def build_app(
     tor_update_mode: str = "auto",
     tor_update_manifest: str | None = None,
     prefer_system_tor: bool = False,
+    route_mode: str | None = None,
 ) -> FastAPI:
     app = FastAPI(title="StealthOps")
 
@@ -133,7 +134,8 @@ def build_app(
     )
     # Personal mode defaults to stealth (only target contact via Tor); hosted
     # server/training deployments stay public (no Tor in the container).
-    _initial_mode = "public" if (training_mode or server_mode) else DEFAULT_ROUTE_MODE
+    _initial_mode = ("public" if (training_mode or server_mode)
+                     else normalize_route_mode(route_mode, DEFAULT_ROUTE_MODE) or DEFAULT_ROUTE_MODE)
     query_engine = StealthQueryEngine(tor_engine, QueryConfig(block_non_tor=False, route_mode=_initial_mode))
     if _initial_mode != "public":
         # Long-running server: bring Tor up in the background so the first

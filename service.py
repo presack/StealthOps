@@ -1121,7 +1121,8 @@ class StealthService:
             self._active_case = clean
             return self._envelope("case_open", clean, target_type="case", route=self._LOCAL_ROUTE, case=info,
                                   warnings=["case is open: entities from every following result are added to it "
-                                            "(tier suggested automatically; change with case_tag)"])
+                                            "(tier suggested automatically; change it with case_tag, in the "
+                                            "console `case tag`)"])
         return self._safe("case_open", name, run)
 
     @property
@@ -1435,13 +1436,16 @@ class StealthService:
             mass = 0
             for item in payload.get("names") or []:
                 name = item["name"].lstrip("*.")
-                e = ent._entity("domain", name, "crtsh",
+                etype = ent.classify(name)  # SANs may carry e-mail addresses (S/MIME, rfc822Name)
+                if etype not in ("domain", "email"):
+                    continue
+                e = ent._entity(etype, name, "crtsh",
                                 "wildcard name in a CT-logged certificate" if item["name"].startswith("*.")
                                 else "name in a CT-logged certificate", first_seen=item.get("first_seen"),
                                 last_seen=item.get("last_seen"), link=f"https://crt.sh/?id={item.get('last_cert_id')}")
                 parent = name.split(".", 1)[-1] if "." in name else name
                 label = name.split(".", 1)[0]
-                if not item["name"].startswith("*.") and name != host and (
+                if etype == "domain" and not item["name"].startswith("*.") and name != host and (
                         (children.get(parent, 0) > CT_MASS_ISSUANCE and (item.get("certificates") or 0) <= 1)
                         or noise.looks_random(label)):
                     e["noise"] = "ct_mass_issuance"
@@ -1451,7 +1455,10 @@ class StealthService:
                 found.append(e)
             shared = 0
             for item in payload.get("co_certificate_names") or []:
-                e = ent._entity("domain", item["name"].lstrip("*."), "crtsh", f"shares a certificate with {host}",
+                etype = ent.classify(item["name"].lstrip("*."))
+                if etype not in ("domain", "email"):
+                    continue
+                e = ent._entity(etype, item["name"].lstrip("*."), "crtsh", f"shares a certificate with {host}",
                                 first_seen=item.get("first_seen"), last_seen=item.get("last_seen"),
                                 link=f"https://crt.sh/?id={item.get('last_cert_id')}")
                 if (item.get("shared_cert_names") or 0) > 10:

@@ -466,6 +466,8 @@ def build_enrichment_consensus(enrichment_data: dict) -> list[str]:
         overall = "high"
     elif medium >= 2:
         overall = "medium"
+    elif not (low or medium):
+        overall = "unknown"  # nothing scored: no votes is not a "low risk" verdict
 
     use_color = bool(enrichment_data.get("_use_color"))
 
@@ -1494,7 +1496,7 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
         append_summary(payload, lines)
         for key in sorted(payload.keys()):
             value = payload.get(key)
-            if value in (None, "", []):
+            if value in (None, "", []) or key in ("summary", "source", "target_type"):
                 continue
             if isinstance(value, dict):
                 lines.append("- " + key + ": " + ", ".join(f"{k}={v}" for k, v in sorted(value.items())))

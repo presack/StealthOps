@@ -132,6 +132,8 @@ def run_web_background(
         cmd.extend(["--tor-update-manifest", args.tor_update_manifest])
     if args.prefer_system_tor:
         cmd.append("--prefer-system-tor")
+    if getattr(args, "mode", None):
+        cmd.extend(["--mode", args.mode])
 
     return subprocess.Popen(
         cmd,
