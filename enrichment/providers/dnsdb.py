@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
 
@@ -352,4 +352,113 @@ def _extract_rrnames(rows: list[dict[str, Any]]) -> list[str]:
         rrname = str(row.get("rrname") or row.get("owner") or "").strip().rstrip(".")
         if rrname and rrname not in out:
             out.append(rrname)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Value searches for reverse_lookup / record_search (v1.1.31).  Verified live
+# 2026-12-05 on an APIv2 FSI key:
+#   lookup/rdata/name/<host>/NS|MX  -> names delegated to / mailing via host
+#   lookup/rdata/raw/<hex>/TXT      -> exact, case-sensitive TXT value
+#   glob/rdata/<pattern>/TXT        -> Flex: case-insensitive, distinct values
+# ---------------------------------------------------------------------------
+
+def _iso_ts(value: object) -> str | None:
+    try:
+        return datetime.fromtimestamp(int(value), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def txt_raw_hex(value: str) -> str:
+    """Wire-format TXT rdata (one length-prefixed string) as hex, for rdata/raw lookups."""
+    data = str(value).encode("utf-8")[:255]
+    return f"{len(data):02X}{data.hex().upper()}"
+
+
+def _v2_get(path: str, key: str, params: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    root, api_mode = _root_config()
+    if api_mode != "v2":
+        return [], "dnsdb_value_search_requires_apiv2"
+    try:
+        response = requests.get(f"{root}/{path}", params=params, timeout=(6, 60),
+                                headers={"accept": "application/x-ndjson", "X-API-Key": key})
+    except requests.RequestException as exc:
+        return [], f"dnsdb: {type(exc).__name__}"
+    if response.status_code == 404:
+        return [], ""  # APIv2 404 = no results
+    if response.status_code >= 400:
+        return [], short_http_error(response)
+    return _parse_response(response)
+
+
+def _owners(rows: list[dict[str, Any]], limit: int, error: str, **extra: Any) -> dict[str, Any]:
+    """Aggregate rrset rows to one entry per owner name with first/last seen."""
+    found: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        name = str(row.get("rrname") or "").rstrip(".").lower()
+        if not name:
+            continue
+        first = _iso_ts(row.get("time_first") or row.get("zone_time_first"))
+        last = _iso_ts(row.get("time_last") or row.get("zone_time_last"))
+        item = found.setdefault(name, {"domain": name, "first_seen": first, "last_seen": last, "count": 0})
+        item["count"] += int(row.get("count") or 0)
+        if first and (not item["first_seen"] or first < item["first_seen"]):
+            item["first_seen"] = first
+        if last and (not item["last_seen"] or last > item["last_seen"]):
+            item["last_seen"] = last
+    out: dict[str, Any] = {"source": "dnsdb", **extra, "rows_returned": len(rows), "limit": limit,
+                           "limit_hit": len(rows) >= limit,
+                           "domains": sorted(found.values(), key=lambda d: str(d.get("last_seen") or ""), reverse=True)}
+    if error:
+        out["error"] = error
+    return out
+
+
+def _params(limit: int, time_last_after: int | None) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": max(1, min(int(limit or 1000), 10000))}
+    if time_last_after:
+        params["time_last_after"] = int(time_last_after)
+    return params
+
+
+def value_search(kind: str, value: str, key: str, limit: int = 1000,
+                 time_last_after: int | None = None) -> dict[str, Any]:
+    """Names whose NS / MX points at a host, or whose TXT equals a value exactly (case-sensitive)."""
+    kind = kind.lower()
+    clean = str(value or "").strip()
+    if kind in ("ns", "mx"):
+        clean = clean.rstrip(".").lower()
+        path = f"lookup/rdata/name/{quote(clean, safe='.-_')}/{kind.upper()}"
+    elif kind == "txt":
+        path = f"lookup/rdata/raw/{txt_raw_hex(clean)}/TXT"
+    else:
+        return {"source": "dnsdb", "error": f"unsupported_kind:{kind}"}
+    params = _params(limit, time_last_after)
+    rows, error = _v2_get(path, key, params)
+    return _owners(rows, params["limit"], error, kind=kind, value=clean)
+
+
+def raw_search(raw_hex: str, key: str, limit: int = 1000, time_last_after: int | None = None) -> dict[str, Any]:
+    """Names with a TXT whose wire-format rdata is raw_hex (from txt_variants)."""
+    params = _params(limit, time_last_after)
+    rows, error = _v2_get(f"lookup/rdata/raw/{raw_hex}/TXT", key, params)
+    return _owners(rows, params["limit"], error, kind="txt")
+
+
+def txt_variants(value: str, key: str, limit: int = 20) -> dict[str, Any]:
+    """Distinct TXT values containing value, case-insensitively (Flex glob)."""
+    clean = str(value or "").strip()
+    if any(ch in clean for ch in "*?[]\\"):
+        return {"source": "dnsdb", "values": [], "error": "value contains glob characters"}
+    rows, error = _v2_get(f"glob/rdata/{quote('*' + clean + '*', safe='')}/TXT", key,
+                          {"limit": max(1, min(int(limit or 20), 100))})
+    values = []
+    for row in rows:
+        rdata, raw = row.get("rdata"), row.get("raw_rdata")
+        if isinstance(rdata, str) and isinstance(raw, str):
+            values.append({"rdata": rdata.strip('"'), "raw_rdata": raw})
+    out: dict[str, Any] = {"source": "dnsdb", "values": values}
+    if error:
+        out["error"] = error
     return out

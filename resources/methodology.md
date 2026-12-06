@@ -109,7 +109,10 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 | Pivot | How | Strength |
 |---|---|---|
 | Passive DNS co-resolution | domains sharing an IP inside the same time window (`dns_history` on the IP) | medium; weak on shared hosting/CDN |
-| Cloudflare NS pair | `ns_lookup` / `rdap_domain` nameservers: each Cloudflare account gets a fixed pair (e.g. `dax` + `mary`) | weak alone (pairs are reused across many accounts); good corroboration |
+| Cloudflare NS pair | `ns_lookup` / `rdap_domain` nameservers: each Cloudflare account gets a fixed pair (e.g. `dax` + `mary`); find other domains on the pair with `reverse_lookup(kind="ns", query="dax.ns.cloudflare.com, mary.ns.cloudflare.com")` | weak alone (pairs are reused across many accounts); good corroboration |
+| Shared verification token | `record_search(type="txt", value="google-site-verification=...")` (also `MS=ms...`, `facebook-domain-verification=...`): domains that published the same token, with first/last seen | **strong**: the token is issued to one account. Tokens are case-sensitive: a `match: "variant"` (different case or a longer string) is a different value, a lead only |
+| Self-hosted nameserver / MX | `reverse_lookup(kind="ns"|"mx", query=<host>)` when the NS or MX is the operator's own host (e.g. `ns1.<their-domain>`) | strong when the host is the operator's; **noise** for registrar defaults and big providers (flagged in warnings) |
+| Registrant value | `reverse_lookup(kind="whois", query=<e-mail / name / org>)` (ViewDNS; SecurityTrails if named) | strong for a real, specific e-mail; weak for common names; refused for privacy-service values |
 | Google site-verification token | TXT `google-site-verification=` (`ns_lookup`) | strong: one token is one Search Console property |
 | Microsoft tenant | `lookup`/core tenant ID, `MS=ms…` TXT | strong for org attribution; consumer domains excluded |
 | urlscan resource hashes | identical JS/CSS/favicon SHA256 across scans | strong for kit reuse |
@@ -122,6 +125,18 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 | Registrar + creation-date clustering | same registrar, nameservers and created within hours | medium |
 | Privacy-proxy contact ID | `privacy_proxy.id` from `rdap_domain` (e.g. Withheld for Privacy `<hash>.protect@withheldforprivacy.com`) | see below |
 | Reverse IP | other domains on the same IP | **noise on CDN/shared IPs** (thousands of domains on Cloudflare): ignore unless the IP is dedicated |
+
+**Reverse lookups and their noise.** `reverse_lookup` and `record_search` use passive-DNS
+and WHOIS databases only; they never touch the target. Use `seen_after="YYYY-MM-DD"` (DNSDB)
+to keep only domains seen recently, i.e. infrastructure live in your time window. Warnings
+mark values shared by huge numbers of unrelated domains (Namecheap/GoDaddy default DNS,
+Route 53, DigitalOcean, Google/Microsoft MX, parking services): don't report those results
+as links. NS/MX pairs return only domains using *all* the hosts (`weak_alone: true`).
+Reverse WHOIS on a privacy-service value is refused (`pivot_refused`) without spending
+credits: Withheld for Privacy, Domains By Proxy and similar addresses are issued per
+domain, and "REDACTED FOR PRIVACY"-style values match millions. A `limit_hit` /
+"stopped at N rows" warning means the list is incomplete: narrow with `seen_after` or
+raise `max_results`. SecurityTrails is used only when named in `sources` (small quotas).
 
 **Repeat scans.** Many urlscan hits for one ID or hash are often the same site scanned
 again and again. `urlscan_search(..., distinct="domain")` (or `"apex"`, `"ip"`) groups the

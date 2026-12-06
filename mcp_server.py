@@ -34,7 +34,8 @@ SERVER_INSTRUCTIONS = """\
 StealthOps: privacy-hardened infrastructure OSINT (domains, IPs, URLs, ASNs).
 
 Rules this server enforces:
-- Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, list_providers) use
+- Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, reverse_lookup,
+  record_search, list_providers) use
   third-party data only and never contact the target or its nameservers. evidence_list / evidence_get
   read the local evidence store and use no network.
 - ns_lookup and tor_status use Tor only (DNS over HTTPS through Tor; never a direct fallback).
@@ -188,6 +189,37 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         cursor. Zero-detection referrer files of popular domains are usually noise."""
         return await call(service.vt_relations, target, relationships, limit=limit, cursor=cursor,
                           defang=defang, fresh=fresh)
+
+    @server.tool(annotations=passive)
+    async def reverse_lookup(kind: str, query: str, limit: int = 50, offset: int = 0,
+                             sources: list[str] | None = None, seen_after: str | None = None,
+                             max_results: int = 2000, defang: bool = False, fresh: bool = False) -> dict[str, Any]:
+        """Domains sharing a value (passive, third-party data only). kind="ns": domains delegated to
+        a nameserver; give 2-4 names ("ns1.x.net, ns2.x.net") to get domains using ALL of them
+        (weak_alone: providers reuse pairs). kind="mx": domains whose MX is a host. kind="whois":
+        domains with the same registrant e-mail / name / organization (ViewDNS; SecurityTrails if
+        named). Sources: DNSDB first for ns/mx (first/last seen, seen_after="YYYY-MM-DD" filter),
+        then ViewDNS; SecurityTrails only when listed in `sources` (scarce quota). Registrar-default
+        and big-provider NS/MX are flagged as noise; privacy-service addresses (Withheld for Privacy,
+        Domains By Proxy, ...) are refused because they are per domain. Results are domain entities,
+        newest first, paged with offset/limit."""
+        return await call(service.reverse_lookup, kind, query, limit=limit, offset=offset, sources=sources,
+                          seen_after=seen_after, max_results=max_results, defang=defang, fresh=fresh)
+
+    @server.tool(annotations=passive)
+    async def record_search(type: str, value: str, limit: int = 50, offset: int = 0,  # noqa: A002
+                            sources: list[str] | None = None, seen_after: str | None = None,
+                            variants: bool = True, max_results: int = 2000, defang: bool = False,
+                            fresh: bool = False) -> dict[str, Any]:
+        """Domains whose DNS records carry a value (passive, passive-DNS data). type="txt": an
+        exact, case-sensitive TXT value such as google-site-verification=..., MS=ms..., or a
+        facebook-domain-verification token (DNSDB; first/last seen per domain). variants=true also
+        finds case variants and longer strings containing it, marked match="variant". type="ns" /
+        "mx" behave like reverse_lookup. A shared verification token is a strong link; SPF/DMARC
+        strings are weak boilerplate."""
+        return await call(service.record_search, type, value, limit=limit, offset=offset, sources=sources,
+                          seen_after=seen_after, variants=variants, max_results=max_results, defang=defang,
+                          fresh=fresh)
 
     @server.tool(annotations=passive)
     async def evidence_list(query: str | None = None, since: str | None = None, limit: int = 50,

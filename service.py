@@ -38,6 +38,7 @@ import cache
 import entities as ent
 import evidence
 import noise
+import pivots
 from extract import TRACKER_SHAPED, find_contacts, find_trackers, page_flags, urlscan_tracker_query
 from core_ops import COLLECTOR_TRAFFIC_CLASSES, TOR_CATEGORIES, QueryConfig, StealthQueryEngine, normalize_route_mode
 from enrichment.manager import (
@@ -539,7 +540,7 @@ class StealthService:
             if reason:
                 return self._envelope("urlscan_search", q, error=reason)
             size = max(1, min(int(limit or 25), 100))
-            cache_key = f"{q}\x1f{size}\x1f{cursor or ''}"
+            cache_key = f"{q.encode('utf-8').hex()}\x1f{size}\x1f{cursor or ''}"  # hex: cache.py lower-cases keys
             hit = None if fresh else cache.get(cache_key, "urlscan:search")
             cached_at = None
             if hit:
@@ -679,23 +680,285 @@ class StealthService:
                                   cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP)
         return self._safe("evidence_get", record_id, run)
 
+    # ------------------------------------------------------------ pivots
+
+    _PIVOT_SOURCES = {"ns": ("dnsdb", "viewdns", "securitytrails"), "mx": ("dnsdb", "viewdns", "securitytrails"),
+                      "whois": ("viewdns", "securitytrails"), "txt": ("dnsdb", "securitytrails")}
+
+    def _pivot_sources(self, kind: str, sources: list[str] | str | None,
+                       warnings: list[str]) -> tuple[list[str], list[dict[str, Any]]]:
+        """Sources to query and the ones skipped.  Default: DNSDB for DNS values (dated,
+        usually unmetered), else ViewDNS; SecurityTrails only when named (scarce quota)."""
+        allowed = self._PIVOT_SOURCES[kind]
+        if isinstance(sources, str):
+            sources = [s for s in re.split(r"[\s,]+", sources) if s]
+        named = [str(s).strip().lower() for s in sources or [] if str(s).strip()]
+        named = [PROVIDER_ALIASES.get(s, s) for s in named]
+        skipped: list[dict[str, Any]] = []
+        for name in named:
+            if name not in allowed:
+                skipped.append({"provider": name, "reason": f"unsupported_for:{kind}"})
+        ready = [p for p in allowed if not self._skip_reason(p, "domain")]
+        for p in allowed:
+            reason = self._skip_reason(p, "domain")
+            if reason and (not named or p in named):
+                skipped.append({"provider": p, "reason": reason})
+        if named:
+            chosen = [p for p in named if p in ready]
+        else:
+            chosen = [p for p in ready if p != "securitytrails"][:1]
+        if not chosen and "securitytrails" in ready and not named:
+            chosen = ["securitytrails"]
+        if not named and "securitytrails" in ready and "securitytrails" not in chosen:
+            warnings.append("SecurityTrails is configured but not used by default (scarce quota): "
+                            "pass sources=[\"securitytrails\"] to add it")
+        return chosen, skipped
+
+    @staticmethod
+    def _since_epoch(seen_after: str | None) -> int | None:
+        if not seen_after:
+            return None
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", str(seen_after).strip())
+        if not m:
+            raise ValueError("seen_after must be an ISO date (YYYY-MM-DD)")
+        return int(datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc).timestamp())
+
+    def _pivot_fetch(self, source: str, kind: str, value: str, max_results: int, since: int | None,
+                     fresh: bool, call: Callable[[str], dict[str, Any]]) -> tuple[dict[str, Any], str | None]:
+        # cache.py lower-cases keys; hex keeps case-sensitive values (TXT tokens) distinct
+        cache_key = f"{source}\x1f{kind}\x1f{value.encode('utf-8').hex()}\x1f{max_results}\x1f{since or ''}"
+        hit = None if fresh else cache.get(cache_key, "pivot:search")
+        if hit:
+            payload, fetched = hit
+            return payload, _iso(fetched)
+        payload = self._keyed_call(source, call)
+        if not payload.get("error"):
+            cache.put(cache_key, "pivot:search", payload)
+        return payload, None
+
+    def _pivot_one(self, source: str, kind: str, value: str, max_results: int, since: int | None,
+                   fresh: bool) -> tuple[dict[str, Any], str | None]:
+        from enrichment.providers import dnsdb, securitytrails, viewdns
+        if source == "dnsdb":
+            return self._pivot_fetch(source, kind, value, max_results, since, fresh,
+                                     lambda key: dnsdb.value_search(kind, value, key, max_results, since))
+        if source == "viewdns":
+            return self._pivot_fetch(source, kind, value, max_results, None, fresh,
+                                     lambda key: viewdns.reverse(kind, value, key))
+        return self._pivot_fetch(source, kind, value, max_results, None, fresh,
+                                 lambda key: securitytrails.domain_search(kind, value, key))
+
+    def _pivot_envelope(self, tool: str, kind: str, query: str, results: dict[str, Any],
+                        per_value: dict[str, dict[str, dict[str, Any]]], relation: str, warnings: list[str],
+                        skipped: list[dict[str, Any]], limit: int, offset: int, defang: bool,
+                        intersect: bool, extra: dict[str, Any]) -> dict[str, Any]:
+        """Merge per-value domain sets (intersection for NS/MX pairs) into domain entities."""
+        sets = [set(v) for v in per_value.values()]
+        names = set.intersection(*sets) if intersect and sets else set().union(*sets) if sets else set()
+        found: list[dict[str, Any]] = []
+        for name in sorted(names):
+            for value, rows in per_value.items():
+                row = rows.get(name)
+                if not row:
+                    continue
+                item = ent._entity("domain", name, row["_source"], relation,
+                                   first_seen=row.get("first_seen"), last_seen=row.get("last_seen"))
+                item["matched"] = value
+                if intersect:
+                    item["weak_alone"] = True
+                found.append(item)
+        entities = ent.dedupe(found)
+        noise.tag_known_noise(entities)
+        entities.sort(key=lambda e: str(e.get("last_seen") or ""), reverse=True)  # most recent first
+        entities.sort(key=lambda e: 1 if e.get("noise") else 0)  # stable: noise last
+        extra = {**extra, "domain_count": len(names)}
+        return self._envelope(tool, query, target_type=kind, results=results, entities=entities,
+                              warnings=warnings, offset=offset, cap=limit, defang=defang, skipped=skipped,
+                              quota={p: budget.snapshot(p) for p in results}, **extra)
+
+    def reverse_lookup(self, kind: str, query: str | list[str], limit: int = 50, offset: int = 0,
+                       sources: list[str] | str | None = None, seen_after: str | None = None,
+                       max_results: int = 2000, defang: bool = False, fresh: bool = False,
+                       _tool: str = "reverse_lookup") -> dict[str, Any]:
+        """Domains sharing a nameserver (or NS pair/set), MX host, or registrant value."""
+        def run() -> dict[str, Any]:
+            k = str(kind or "").strip().lower()
+            if k not in ("ns", "mx", "whois"):
+                return self._envelope(_tool, str(query), error="kind must be 'ns', 'mx' or 'whois'")
+            self._refresh_keys()
+            warnings: list[str] = []
+            try:
+                since = self._since_epoch(seen_after)
+            except ValueError as exc:
+                return self._envelope(_tool, str(query), error=str(exc))
+            if k == "whois":
+                values = [refang(str(query if not isinstance(query, list) else query[0]).strip())]
+                refusal = pivots.whois_refusal(values[0])
+                if refusal:
+                    return self._envelope(_tool, values[0], target_type=k, error="pivot_refused",
+                                          reason=refusal, sent=False)
+            else:
+                values = pivots.split_hosts(refang(query) if isinstance(query, str) else [refang(str(q)) for q in query])
+                if not values or len(values) > 4:
+                    return self._envelope(_tool, str(query), error="give 1-4 host names (an NS pair or set)")
+                for host in values:
+                    if ent.classify(host) != "domain":
+                        return self._envelope(_tool, host, error=f"not a host name: {host}")
+                    why = pivots.shared_host_warning(k, host)
+                    if why:
+                        warnings.append(f"{host}: {why}")
+            chosen, skipped = self._pivot_sources(k, sources, warnings)
+            label = ", ".join(values)
+            if not chosen:
+                return self._envelope(_tool, label, target_type=k, error="no_source_available", skipped=skipped)
+            cap_rows = max(1, min(int(max_results or 2000), 10000))
+            results: dict[str, Any] = {}
+            per_value: dict[str, dict[str, dict[str, Any]]] = {v: {} for v in values}
+            for source in chosen:
+                per_source: list[dict[str, Any]] = []
+                errors = []
+                cached_at = None
+                for value in values:
+                    payload, cached_at = self._pivot_one(source, k, value, cap_rows, since, fresh)
+                    if payload.get("error"):
+                        errors.append(f"{value}: {payload['error']}")
+                        if payload["error"] == "budget_exhausted":
+                            break
+                        continue
+                    for row in payload.get("domains") or []:
+                        prev = per_value[value].get(row["domain"])
+                        if prev is None or (row.get("last_seen") or "") > (prev.get("last_seen") or ""):
+                            per_value[value][row["domain"]] = {**row, "_source": source}
+                    meta = {kk: payload.get(kk) for kk in ("total", "total_pages", "rows_returned", "limit_hit")
+                            if payload.get(kk) is not None}
+                    per_source.append({"value": value, "domains_returned": len(payload.get("domains") or []), **meta})
+                    if payload.get("limit_hit"):
+                        warnings.append(f"{source} {value}: stopped at {cap_rows} rows; raise max_results (up to 10000) "
+                                        "or set seen_after" + ("; the intersection may be incomplete"
+                                                               if len(values) > 1 else ""))
+                    if (payload.get("total_pages") or 0) > 1:
+                        warnings.append(f"{source} {value}: page 1 of {payload['total_pages']} "
+                                        f"({payload.get('total')} domains); this value is very common")
+                if since and source != "dnsdb":
+                    warnings.append(f"{source}: seen_after is not supported by this source (unfiltered)")
+                error = "; ".join(errors) or None
+                results[source] = {"ok": not error or bool(per_source), "class": "passive-third-party",
+                                   "cached_at": cached_at, "data": {"queries": per_source}, "error": error}
+                if error:
+                    warnings.append(f"{source}: {error}")
+            intersect = len(values) > 1
+            relation = {"ns": "shares nameserver" + ("s " if intersect else " ") + label,
+                        "mx": "shares MX host" + ("s " if intersect else " ") + label,
+                        "whois": f"same registrant value: {label}"}[k]
+            extra: dict[str, Any] = {"kind": k, "values": values}
+            if intersect:
+                extra["intersection"] = True
+                warnings.append("domains matching ALL given hosts; a shared NS/MX pair is weak alone (providers "
+                                "reuse pairs across customers): corroborate with registration, hosting or content")
+            return self._pivot_envelope(_tool, label, k, results, per_value, relation, warnings, skipped,
+                                        limit, offset, defang, intersect, extra)
+        return self._safe(_tool, str(query), run)
+
+    def record_search(self, rtype: str, value: str, limit: int = 50, offset: int = 0,
+                      sources: list[str] | str | None = None, seen_after: str | None = None,
+                      variants: bool = True, max_results: int = 2000, defang: bool = False,
+                      fresh: bool = False) -> dict[str, Any]:
+        """Domains whose DNS records carry a value: a TXT token (exact, case-sensitive, plus
+        case/containing variants), or an NS / MX host (same as reverse_lookup)."""
+        def run() -> dict[str, Any]:
+            t = str(rtype or "").strip().lower()
+            if t in ("ns", "mx"):
+                return self.reverse_lookup(t, value, limit=limit, offset=offset, sources=sources,
+                                           seen_after=seen_after, max_results=max_results, defang=defang,
+                                           fresh=fresh, _tool="record_search")
+            if t != "txt":
+                return self._envelope("record_search", value, error="type must be 'txt', 'ns' or 'mx'")
+            self._refresh_keys()
+            from enrichment.providers import dnsdb
+            clean = str(value or "").strip().strip('"')
+            if len(clean) < 8:
+                return self._envelope("record_search", clean, error="value too short: give the full token (8+ characters)")
+            try:
+                since = self._since_epoch(seen_after)
+            except ValueError as exc:
+                return self._envelope("record_search", clean, error=str(exc))
+            warnings: list[str] = []
+            if clean.lower().startswith("v=spf1") or clean.lower().startswith("v=dmarc1"):
+                warnings.append("SPF/DMARC strings are usually provider boilerplate shared by many domains: weak")
+            chosen, skipped = self._pivot_sources("txt", sources, warnings)
+            if not chosen:
+                return self._envelope("record_search", clean, target_type="txt", error="no_source_available",
+                                      skipped=skipped)
+            cap_rows = max(1, min(int(max_results or 2000), 10000))
+            results: dict[str, Any] = {}
+            per_value: dict[str, dict[str, dict[str, Any]]] = {}
+            variant_values: list[str] = []
+            for source in chosen:
+                if source == "dnsdb":
+                    exact, cached_at = self._pivot_one("dnsdb", "txt", clean, cap_rows, since, fresh)
+                    per_value[clean] = {r["domain"]: {**r, "_source": "dnsdb"} for r in exact.get("domains") or []}
+                    data: dict[str, Any] = {"exact": {kk: exact.get(kk) for kk in ("rows_returned", "limit_hit")}}
+                    errors = [f"exact: {exact['error']}"] if exact.get("error") else []
+                    if variants and not exact.get("error"):
+                        found, _ = self._pivot_fetch("dnsdb", "txt-variants", clean, 20, None, fresh,
+                                                     lambda key: dnsdb.txt_variants(clean, key, 20))
+                        if found.get("error"):
+                            errors.append(f"variants: {found['error']}")
+                        others = [v for v in found.get("values") or [] if v.get("rdata") != clean][:10]
+                        for v in others:
+                            rows, _ = self._pivot_fetch("dnsdb", "txt-raw", v["raw_rdata"], cap_rows, since, fresh,
+                                                        lambda key, raw=v["raw_rdata"]: dnsdb.raw_search(raw, key, cap_rows, since))
+                            per_value[v["rdata"]] = {r["domain"]: {**r, "_source": "dnsdb"} for r in rows.get("domains") or []}
+                            variant_values.append(v["rdata"])
+                        data["variants"] = [{"value": v, "domains": len(per_value.get(v, {}))} for v in variant_values]
+                    if exact.get("limit_hit"):
+                        warnings.append(f"dnsdb: stopped at {cap_rows} rows; raise max_results or set seen_after")
+                    error = "; ".join(errors) or None
+                    results["dnsdb"] = {"ok": not exact.get("error"), "class": "passive-third-party",
+                                        "cached_at": cached_at, "data": data, "error": error}
+                else:
+                    payload, cached_at = self._pivot_one(source, "txt", clean, cap_rows, None, fresh)
+                    rows = {r["domain"]: {**r, "_source": source} for r in payload.get("domains") or []}
+                    per_value.setdefault(clean, {}).update({kk: vv for kk, vv in rows.items()
+                                                            if kk not in per_value.get(clean, {})})
+                    results[source] = {"ok": not payload.get("error"), "class": "passive-third-party",
+                                       "cached_at": cached_at, "data": {"total": payload.get("total")},
+                                       "error": payload.get("error")}
+                if results[source].get("error"):
+                    warnings.append(f"{source}: {results[source]['error']}")
+            if variant_values:
+                warnings.append(f"{len(variant_values)} variant value(s) (different case or a longer string containing "
+                                "the token) found; their domains carry matched=<variant>: verification tokens are "
+                                "case-sensitive, so a case variant is a different token")
+            entities_input = {v: rows for v, rows in per_value.items() if rows}
+            out = self._pivot_envelope("record_search", clean, "txt", results, entities_input or {clean: {}},
+                                       f"TXT record value {clean[:80]}", warnings, skipped, limit, offset, defang,
+                                       False, {"type": "txt", "value": clean, "variants": variant_values})
+            for item in out.get("entities") or []:
+                item["match"] = "exact" if item.get("matched") == clean else "variant"
+            return out
+        return self._safe("record_search", value, run)
+
     # ------------------------------------------------------------ VirusTotal
 
-    def _vt_call(self, fn: Callable[[str], dict[str, Any]]) -> dict[str, Any]:
-        """One VirusTotal API call with budget + key rotation; errors as payloads."""
+    def _keyed_call(self, provider: str, fn: Callable[[str], dict[str, Any]]) -> dict[str, Any]:
+        """One provider API call with budget + key rotation; errors come back as payloads."""
         if self.enforce_budgets:
-            self._wait_for_minute_budget("virustotal")
-            verdict = budget.check("virustotal")
+            self._wait_for_minute_budget(provider)
+            verdict = budget.check(provider)
             if not verdict.allowed:
                 return {"error": "budget_exhausted", "window": verdict.window, "resets_at": verdict.resets_at}
         payload: dict[str, Any] = {"error": "missing_api_key"}
-        for key in self.manager._keys.get("virustotal", []):
+        for key in self.manager._keys.get(provider, []):
             payload = fn(key)
-            budget.record("virustotal")
+            budget.record(provider)
             err = str(payload.get("error") or "")
             if not any(code in err for code in ("http 401", "http 429")):
                 break
-        return payload
+        return redact_obj(payload, self._secrets())
+
+    def _vt_call(self, fn: Callable[[str], dict[str, Any]]) -> dict[str, Any]:
+        return self._keyed_call("virustotal", fn)
 
     def vt_relations(self, target: str, relationships: list[str] | str | None = None, limit: int = 10,
                      cursor: str | None = None, defang: bool = False, fresh: bool = False) -> dict[str, Any]:

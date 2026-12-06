@@ -123,3 +123,42 @@ def summary(payload: dict[str, Any]) -> str:
     domain = payload.get("domain") or "-"
     sub_count = payload.get("subdomain_count") or 0
     return f"securitytrails domain={domain} subdomains={sub_count}"
+
+
+# ---------------------------------------------------------------------------
+# Domain search for reverse_lookup / record_search (v1.1.31).  /v1/domains/list
+# needs a plan that includes the search API; the free tier is 50 calls/month.
+# ---------------------------------------------------------------------------
+SEARCH_FILTERS = {"ns": "ns", "mx": "mx", "txt": "txt", "whois": "whois_email"}
+
+
+def domain_search(kind: str, value: str, key: str, page: int = 1) -> dict[str, Any]:
+    field = SEARCH_FILTERS.get(kind)
+    if not field:
+        return {"source": "securitytrails", "error": f"unsupported_kind:{kind}"}
+    if kind == "whois" and "@" not in value:
+        field = "whois_organization"
+    try:
+        response = requests.post("https://api.securitytrails.com/v1/domains/list",
+                                 params={"page": max(1, int(page or 1))}, json={"filter": {field: value}},
+                                 headers={"accept": "application/json", "APIKEY": key}, timeout=(6, 30))
+    except requests.RequestException as exc:
+        return {"source": "securitytrails", "error": f"securitytrails: {type(exc).__name__}"}
+    if response.status_code >= 400:
+        err = short_http_error(response)
+        if response.status_code in (402, 403):
+            err += " (domain search may need a SecurityTrails plan that includes the search API)"
+        return {"source": "securitytrails", "error": err}
+    body = response.json() if "json" in response.headers.get("content-type", "") else {}
+    records = body.get("records") if isinstance(body.get("records"), list) else []
+    domains = []
+    for rec in records:
+        name = str((rec or {}).get("hostname") or "").strip().rstrip(".").lower()
+        if name:
+            item: dict[str, Any] = {"domain": name}
+            if (rec.get("whois") or {}).get("createdDate"):
+                item["created"] = rec["whois"]["createdDate"]
+            domains.append(item)
+    meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+    return {"source": "securitytrails", "kind": kind, "filter": {field: value}, "domains": domains,
+            "total": body.get("record_count"), "total_pages": meta.get("total_pages"), "page": meta.get("page")}

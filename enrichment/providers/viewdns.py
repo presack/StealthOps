@@ -457,3 +457,47 @@ def _domain_dnsrecord_fallback(domain: str, api_key: str, target_type: str) -> d
     out = {"source": "viewdns", "target_type": target_type, "domain": domain, "fallback_used": "dnsrecord"}
     out.update(_extract_dns_records(payload))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Standalone reverse lookups for reverse_lookup (v1.1.31).  Responses carry
+# domain_count / result_count, total_pages, current_page; pages hold up to
+# 10,000 rows.  Each call spends ViewDNS credits.
+# ---------------------------------------------------------------------------
+_REVERSE = {"ns": ("reversens", "ns"), "mx": ("reversemx", "mx"), "whois": ("reversewhois", "q")}
+
+
+def reverse(kind: str, query: str, key: str, page: int = 1) -> dict[str, Any]:
+    endpoint, param = _REVERSE.get(kind, (None, None))
+    if not endpoint:
+        return {"source": "viewdns", "error": f"unsupported_kind:{kind}"}
+    payload, error = _get(endpoint, {param: query, "page": max(1, int(page or 1))}, key)
+    response = payload.get("response") if isinstance(payload.get("response"), dict) else {}
+    rows = response.get("domains") or response.get("matches") or []
+    domains = []
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict):
+            name = str(row.get("domain") or row.get("name") or "").strip().rstrip(".").lower()
+            item = {"domain": name}
+            if row.get("created_date"):
+                item["created"] = row["created_date"]
+            if row.get("registrar"):
+                item["registrar"] = row["registrar"]
+        else:
+            name = str(row).strip().rstrip(".").lower()
+            item = {"domain": name}
+        if name:
+            domains.append(item)
+
+    def as_int(value: Any) -> int | None:
+        try:
+            return int(str(value).replace(",", ""))
+        except (TypeError, ValueError):
+            return None
+
+    out: dict[str, Any] = {"source": "viewdns", "kind": kind, "query": query, "domains": domains,
+                           "total": as_int(response.get("domain_count") or response.get("result_count")),
+                           "total_pages": as_int(response.get("total_pages")), "page": as_int(response.get("current_page"))}
+    if error and not domains:
+        out["error"] = error
+    return out

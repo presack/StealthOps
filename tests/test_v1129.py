@@ -54,7 +54,7 @@ class TestRelations:
         hashes = {e["value"]: e for e in out["entities"] if e["type"] == "hash"}
         assert hashes["a" * 64]["source"] == "virustotal" and len(netjail.calls) == 3
         assert any("call with relationships=" in w for w in out["warnings"])
-        assert_no_secrets(out)
+        assert_no_secrets(json.dumps(out))
 
     def test_hash_pivots_to_infrastructure(self, netjail, svc) -> None:  # noqa: ANN001
         def responder(m, url, kw):  # noqa: ANN001
@@ -111,7 +111,7 @@ class TestDownload:
         assert "TOP-SECRET-SIGNATURE" not in text and "example-storage" not in text and "body" not in data
         assert any("never execute" in w for w in out["warnings"])
         assert budget.usage("virustotal_download")["day"] == 1
-        assert_no_secrets(out)
+        assert_no_secrets(json.dumps(out))
 
     def test_hash_mismatch_saves_nothing(self, netjail, svc) -> None:  # noqa: ANN001
         netjail.responder = self._responder(body=b"different bytes")
