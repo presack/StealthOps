@@ -34,7 +34,7 @@ class TestExtraction:
     def test_active_fetch_reports_trackers(self, netjail, svc, monkeypatch) -> None:  # noqa: ANN001
         body = self.PAGE.encode()
         resp = make_response(f"https://{TARGET_DOMAIN}/", 200, body, content_type="text/html")
-        monkeypatch.setattr(svc, "_tor_fetch", lambda url, cap: {
+        monkeypatch.setattr(svc, "_tor_fetch", lambda url, cap, **kw: {
             "response": resp, "body": body, "sha256": "0" * 64, "size": len(body), "truncated": False})
         out = svc.active_fetch(f"https://{TARGET_DOMAIN}/")
         data = out["results"]["fetch"]["data"]

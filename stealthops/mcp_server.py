@@ -145,12 +145,16 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
 
     @server.tool(annotations=passive)
     async def dns_history(name: str, providers: list[str] | None = None, rrtype: str | None = None,
-                          limit: int = 50, offset: int = 0, defang: bool = False) -> dict[str, Any]:
+                          limit: int = 50, offset: int = 0, defang: bool = False, scope: str = "both",
+                          rrset_limit: int | None = None) -> dict[str, Any]:
         """Passive DNS history with first/last seen. For a domain, includes subdomains and their
         IP history; for an IP, the names that resolved to it. providers: "dnsdb" (default) and/or
-        "validin" (10 lookups/day; name it explicitly). rrtype filters entities (e.g. "A", "NS")."""
+        "validin" (10 lookups/day; name it explicitly). scope: "name" (the exact name only, e.g. NS/MX
+        history), "subdomains" or "both". rrtype ("NS" or "A,AAAA") queries only those types.
+        rrset_limit: exact-name rrsets returned (default 25, up to 10000); SOA rows are dropped
+        (counted in `dropped`) and never use it up. A warning says when the limit cut rows."""
         return await call(service.dns_history, name, providers, rrtype=rrtype, limit=limit, offset=offset,
-                          defang=defang)
+                          defang=defang, scope=scope, rrset_limit=rrset_limit)
 
     @server.tool(annotations=passive)
     async def urlscan_search(query: str, limit: int = 25, cursor: str | None = None, defang: bool = False,
@@ -370,11 +374,12 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
 
     @server.tool(annotations=passive)
     async def evidence_list(query: str | None = None, since: str | None = None, limit: int = 50,
-                            offset: int = 0) -> dict[str, Any]:
+                            offset: int = 0, tag: str | None = None) -> dict[str, Any]:
         """List records in the local evidence store (saved by active_fetch, asset_hash and
         vt_download), newest first. No network. query matches a URL/host substring or a SHA-256
-        prefix; since is an ISO date (e.g. 2026-12-01). Use record_id with evidence_get."""
-        return await call(service.evidence_list, query, since, limit=limit, offset=offset)
+        prefix; since is an ISO date (e.g. 2026-12-01); tag = an active_fetch evidence_tag. Use
+        record_id with evidence_get."""
+        return await call(service.evidence_list, query, since, limit=limit, offset=offset, tag=tag)
 
     @server.tool(annotations=passive)
     async def evidence_get(record_id: str, include_body: bool = False, max_chars: int = 65536) -> dict[str, Any]:
@@ -401,17 +406,24 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
     if allow_active:
         @server.tool(annotations=active)
         async def active_fetch(url: str, max_bytes: int = 524288, include_body: bool = False,
-                               save_evidence: bool = True) -> dict[str, Any]:
+                               save_evidence: bool = True, follow_redirects: bool = True,
+                               verify_tls: bool = True, evidence_tag: str | None = None) -> dict[str, Any]:
             """CONTACTS THE TARGET. One HTTP GET to the URL through a verified Tor circuit (no
             fallback, no cookies, no forms). Ask the user first. Returns status, redirects,
             headers, page title, SHA-256 of the body, asset URLs, analytics/ad IDs and contact
             handles, and flags (obfuscated_inline_script, noscript_decoy_suspected,
             tor_challenge_suspected). The body and metadata are saved to the local evidence store
             (read-only, never executed; paths in `evidence`) unless save_evidence=false.
-            include_body returns the body only if it is small (64 KB). The operator can still see
-            that the URL was visited."""
+            include_body returns the body only if it is small (64 KB). follow_redirects=false
+            returns the first answer (a 30x and its `location`). verify_tls=false accepts a
+            self-signed certificate (bare IPs); the certificate (subject, issuer, SHA-256) is
+            reported either way. Failures carry error_class (tor_unavailable with sent=false,
+            connection_refused, timeout, tls_error, unreachable; http_error for 4xx/5xx).
+            evidence_tag labels the saved record (evidence_list tag=...). The operator can still
+            see that the URL was visited."""
             return await call(service.active_fetch, url, max_bytes=max_bytes, include_body=include_body,
-                              save_evidence=save_evidence)
+                              save_evidence=save_evidence, follow_redirects=follow_redirects,
+                              verify_tls=verify_tls, evidence_tag=evidence_tag)
 
         @server.tool(annotations=active)
         async def asset_hash(url: str, save_evidence: bool = False) -> dict[str, Any]:

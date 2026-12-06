@@ -152,14 +152,14 @@ class TestActiveFingerprints:
     def test_active_fetch_and_asset_hash_add_hashes(self, netjail, svc_keyed, monkeypatch) -> None:  # noqa: ANN001
         page = b"<html><title>Kit</title><body>x</body></html>"
         resp = make_response(f"https://{TARGET_DOMAIN}/", 200, page, content_type="text/html")
-        monkeypatch.setattr(svc_keyed, "_tor_fetch", lambda url, cap: {
+        monkeypatch.setattr(svc_keyed, "_tor_fetch", lambda url, cap, **kw: {
             "response": resp, "body": page, "sha256": hashlib.sha256(page).hexdigest(), "size": len(page), "truncated": False})
         data = svc_keyed.active_fetch(f"https://{TARGET_DOMAIN}/", save_evidence=False)["results"]["fetch"]["data"]
         assert data["fingerprints"]["title_hash"] == fp.mmh3_32("Kit")
         assert data["fingerprints"]["shodan_queries"][0] == f"http.title_hash:{fp.mmh3_32('Kit')}"
         icon = b"\x00\x00\x01\x00" + b"ICONDATA" * 20  # ICO magic: only real images get a favicon hash
         resp2 = make_response(f"https://{TARGET_DOMAIN}/favicon.ico", 200, icon, content_type="image/x-icon")
-        monkeypatch.setattr(svc_keyed, "_tor_fetch", lambda url, cap: {
+        monkeypatch.setattr(svc_keyed, "_tor_fetch", lambda url, cap, **kw: {
             "response": resp2, "body": icon, "sha256": hashlib.sha256(icon).hexdigest(), "size": len(icon), "truncated": False})
         data2 = svc_keyed.asset_hash(f"https://{TARGET_DOMAIN}/favicon.ico")["results"]["asset"]["data"]
         assert data2["favicon_hash"] == fp.favicon_hash(icon) and data2["shodan_query"].startswith("http.favicon.hash:")

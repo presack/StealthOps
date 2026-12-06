@@ -26,7 +26,7 @@ NORMAL = "<html><body><h1>Normal</h1><p>" + "text " * 100 + "</p><script src=a.j
 def _fake_fetch(svc, monkeypatch, body: bytes, ctype: str = "text/html"):  # noqa: ANN001
     resp = make_response(f"https://{TARGET_DOMAIN}/", 200, body, content_type=ctype)
     resp.headers["set-cookie"] = "session=SECRETVALUE"
-    monkeypatch.setattr(svc, "_tor_fetch", lambda url, cap: {
+    monkeypatch.setattr(svc, "_tor_fetch", lambda url, cap, **kw: {
         "response": resp, "body": body, "sha256": hashlib.sha256(body).hexdigest(), "size": len(body),
         "truncated": False})
 

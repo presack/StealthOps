@@ -314,7 +314,8 @@ def history(ip: str, key: str) -> dict[str, Any]:
                 if info.get("html_truncated"):
                     spans[-1]["html_truncated"] = True
             continue
-        span = {"first_seen": info.get("timestamp"), "last_seen": info.get("timestamp"), "observations": 1,
+        span = {"port": info.get("port"), "transport": info.get("transport") or "tcp",  # same fields as search
+                "first_seen": info.get("timestamp"), "last_seen": info.get("timestamp"), "observations": 1,
                 **{f: info[f] for f in _SPAN_FIELDS if f in info},
                 **{f: info[f] for f in ("html", "html_truncated") if f in info}, "_sig": sig}
         spans.append(span)

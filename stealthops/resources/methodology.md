@@ -102,7 +102,10 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
      a warning says so.
 3. `dns_history(name)`: what the name resolved to over time, plus subdomains and their
    IPs. Note first/last seen windows: infrastructure is usually reused within a
-   bounded period.
+   bounded period. For when a domain moved (to Cloudflare, a new registrar's
+   nameservers, new mail), ask for the exact name only: `scope="name"`, or
+   `rrtype="NS,MX"`. If a warning says rows were cut, raise `rrset_limit` before
+   concluding a record type never existed.
 
 ## 2. Pivot techniques
 

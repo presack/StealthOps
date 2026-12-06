@@ -84,8 +84,11 @@ def save(tool: str, url: str, body: bytes, sha256: str, truncated: bool, metadat
         }
         record.write_text(json.dumps(doc, indent=2, default=str), encoding="utf-8")
         with open(base / "index.jsonl", "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"fetched_at": doc["fetched_at"], "tool": tool, "url": url, "sha256": sha256,
-                                 "record": str(record.relative_to(base)).replace("\\", "/")}) + "\n")
+            line = {"fetched_at": doc["fetched_at"], "tool": tool, "url": url, "sha256": sha256,
+                    "record": str(record.relative_to(base)).replace("\\", "/")}
+            if metadata.get("tag"):
+                line["tag"] = metadata["tag"]
+            fh.write(json.dumps(line) + "\n")
     return {"sha256": sha256, "body_path": str(blob), "record_path": str(record), "root": str(base)}
 
 
@@ -106,9 +109,10 @@ def _inside(base: Path, rel: str) -> Path | None:
     return path
 
 
-def list_records(query: str | None = None, since: str | None = None) -> list[dict[str, Any]]:
+def list_records(query: str | None = None, since: str | None = None,
+                 tag: str | None = None) -> list[dict[str, Any]]:
     """Index entries, newest first.  query matches URL/host substring or a SHA-256 prefix;
-    since is an ISO date or datetime (UTC)."""
+    since is an ISO date or datetime (UTC); tag matches a record's tag exactly."""
     index = root() / "index.jsonl"
     try:
         lines = index.read_text(encoding="utf-8").splitlines()
@@ -126,11 +130,14 @@ def list_records(query: str | None = None, since: str | None = None) -> list[dic
             continue
         if after and str(row.get("fetched_at") or "") < after:
             continue
+        if tag and row.get("tag") != tag:
+            continue
         if needle and needle not in str(row.get("url") or "").lower() \
                 and not str(row.get("sha256") or "").startswith(needle):
             continue
         out.append({"record_id": row.get("record"), "fetched_at": row.get("fetched_at"), "tool": row.get("tool"),
-                    "url": row.get("url"), "sha256": row.get("sha256")})
+                    "url": row.get("url"), "sha256": row.get("sha256"),
+                    **({"tag": row["tag"]} if row.get("tag") else {})})
     out.sort(key=lambda r: str(r.get("fetched_at") or ""), reverse=True)
     return out
 

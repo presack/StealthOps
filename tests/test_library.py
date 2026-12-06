@@ -97,6 +97,7 @@ class TestShodanHtml:
         spans = svc.shodan_history(TARGET_IP)["results"]["shodan"]["data"]["ports"]["443/tcp"]
         assert [s["html_assets"][0].rsplit("=", 1)[1] for s in spans] == [STAMP, "1769904000"]
         assert spans[0]["observations"] == 2 and "html" not in spans[0]
+        assert (spans[0]["port"], spans[0]["transport"]) == (443, "tcp")  # same fields as search matches
         full = svc.shodan_history(TARGET_IP, include_html=True)["results"]["shodan"]["data"]["ports"]["443/tcp"]
         assert full[1]["html"] == later
 
@@ -306,3 +307,33 @@ class TestBulkRowsFit:
         first = svc_keyed.bulk_status(job_id, offset=0, limit=50)
         assert len(first["rows"]) < 50 and first["next_rows_offset"] == len(first["rows"])
         assert any("rows page cut" in w for w in first["warnings"])
+
+
+class TestBulkEntitiesPerTarget:
+    def _run(self, svc, monkeypatch):  # noqa: ANN001
+        from helpers import _wait
+        shared = f"shared.{TARGET_DOMAIN}"
+        monkeypatch.setattr(svc.manager, "run_one", lambda t, p, passive_only=True: {
+            "source": "dnsdb", "target_type": "ip", "ip": t,
+            "rdata_records": [{"rrname": shared, "rrtype": "A", "rdata": [t]},
+                              {"rrname": f"own-{t.replace('.', '-')}.{TARGET_DOMAIN}", "rrtype": "A", "rdata": [t]}]})
+        targets = [f"198.51.100.{i}" for i in range(1, 13)]
+        _wait(svc, svc.bulk_lookup(targets, providers=["dnsdb"]))
+        job = next(iter(svc._bulk_jobs))
+        return shared, targets, svc.bulk_status(job, limit=50)
+
+    def test_library_mode_keeps_every_target(self, netjail, svc_keyed, monkeypatch) -> None:  # noqa: ANN001
+        svc_keyed.max_result_bytes = None
+        shared, targets, out = self._run(svc_keyed, monkeypatch)
+        m = next(e for e in out["entities"] if e["value"] == shared)
+        assert m["target_count"] == 12 and sorted(m["targets"]) == sorted(targets)
+        row = out["rows"][0]
+        own = f"own-{row['target'].replace('.', '-')}.{TARGET_DOMAIN}"
+        assert {(e["type"], e["value"]) for e in row["entities"]} == {("domain", shared), ("domain", own)}
+        assert all(e["sources"] == ["dnsdb"] for e in row["entities"])
+
+    def test_default_mode_shape_unchanged(self, netjail, svc_keyed, monkeypatch) -> None:  # noqa: ANN001
+        shared, _, out = self._run(svc_keyed, monkeypatch)
+        m = next(e for e in out["entities"] if e["value"] == shared)
+        assert m["target_count"] == 12 and len(m["targets"]) == 10
+        assert "entities" not in out["rows"][0]

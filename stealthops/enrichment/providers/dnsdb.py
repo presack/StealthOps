@@ -14,13 +14,36 @@ import requests
 from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, extract_domain_from_url, short_http_error
 
 
-def run(target: str, key: str) -> dict[str, Any]:
+LOW_VALUE_RRTYPES = ("SOA", "HINFO")  # SOA serial churn, RFC 8482 HINFO answers
+NAME_FETCH_MIN = 1000  # DNSDB bills per query, not per row: ask for plenty so SOA can't crowd rows out
+MAX_QUERY_LIMIT = 10000
+SCOPES = ("both", "name", "subdomains")
+
+
+def run(target: str, key: str, scope: str = "both", limit: int | None = None,
+        rrtypes: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
+    """Passive DNS for an IP (names pointing at it) or a domain.
+
+    Domain: scope "name" = the exact name's rrsets, "subdomains" = names under it with their
+    A/AAAA/CNAME history, "both" (default).  limit = rrsets kept for the exact name (default
+    DNSDB_RRSET_LIMIT, 25).  SOA/HINFO rows are dropped and counted in `dropped_rrtypes`; the query
+    asks for far more rows than `limit` (one query either way) so they don't eat the limit.
+    rrtypes = typed queries (one per type) instead of ANY.  `calls_made` = HTTP queries sent."""
+    calls: list[int] = []
+    out = _run(target, key, scope, limit, rrtypes, calls)
+    out["calls_made"] = max(1, len(calls))
+    return out
+
+
+def _run(target: str, key: str, scope: str, limit: int | None, rrtypes: Any, calls: list[int]) -> dict[str, Any]:
     target_type, normalized = classify_target(target)
-    rr_limit = _limit("DNSDB_RRSET_LIMIT", 25)
+    rr_limit = (max(1, min(int(limit), MAX_QUERY_LIMIT)) if limit else _limit("DNSDB_RRSET_LIMIT", 25))
     sub_limit = _limit("DNSDB_SUBDOMAIN_LIMIT", 60)
+    scope = scope if scope in SCOPES else "both"
+    types = [t for t in dict.fromkeys(str(t).strip().upper() for t in (rrtypes or ())) if t.isalnum()]
 
     if target_type == "ip":
-        rows, error, api_mode = _lookup("rdata", "ip", normalized, key, limit=sub_limit)
+        rows, error, api_mode = _lookup("rdata", "ip", normalized, key, limit=sub_limit, calls=calls)
         out: dict[str, Any] = {
             "source": "dnsdb",
             "target_type": target_type,
@@ -40,31 +63,53 @@ def run(target: str, key: str) -> dict[str, Any]:
     if not domain:
         return {"source": "dnsdb", "target_type": target_type, "error": "unable_to_extract_domain"}
 
-    apex_rows, apex_error, api_mode = _lookup("rrset", "name", domain, key, limit=rr_limit)
-    record_rows: list[dict[str, Any]] = []
-    if api_mode == "v2":
-        # Flex regex excludes the apex itself; the "*.domain" wildcard matches the
-        # apex too, whose rrsets sort first and exhaust the limit.
-        wildcard_rows, sub_error = _flex_subdomains(domain, key, limit=sub_limit)
-        record_rows = _subdomain_records(domain, key, limit=sub_limit)
-    else:
-        wildcard_rows, sub_error, _ = _lookup("rrset", "name", f"*.{domain}", key, limit=sub_limit)
+    _, api_mode = _root_config()
     out = {
         "source": "dnsdb",
         "target_type": target_type,
         "domain": domain,
         "api_mode": api_mode,
+        "scope": scope,
     }
-    if apex_error:
-        out["error"] = apex_error
-        return out
+    if types:
+        out["rrtype_filter"] = types
+    wildcard_rows: list[dict[str, Any]] = []
+    record_rows: list[dict[str, Any]] = []
+    sub_error = ""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        apex_future = pool.submit(_name_rrsets, domain, key, rr_limit, types, calls) if scope != "subdomains" else None
+        if scope != "name":
+            if api_mode == "v2":
+                # Flex regex excludes the apex itself; the "*.domain" wildcard matches the
+                # apex too, whose rrsets sort first and exhaust the limit.
+                wildcard_rows, sub_error = _flex_subdomains(domain, key, limit=sub_limit, calls=calls)
+                record_rows = _subdomain_records(domain, key, limit=sub_limit, calls=calls,
+                                                 rrtypes=tuple(t for t in types if t not in LOW_VALUE_RRTYPES)
+                                                 or ("A", "AAAA", "CNAME"))
+            else:
+                wildcard_rows, sub_error, _ = _lookup("rrset", "name", f"*.{domain}", key, limit=sub_limit, calls=calls)
+        apex = apex_future.result() if apex_future else None
 
-    out.update(_extract_record_sets(apex_rows))
-    out["rrset_count"] = len(apex_rows)
-    rrtypes = sorted({str(row.get("rrtype") or row.get("type") or "").strip().upper() for row in apex_rows if isinstance(row, dict)})
-    if rrtypes:
-        out["rrtypes"] = rrtypes
-    out["rrsets"] = [_row_preview(row) for row in apex_rows[:30] if isinstance(row, dict)]
+    if apex is not None:
+        apex_rows, apex_error, dropped, fetched, fetch_limit = apex
+        if apex_error:
+            out["error"] = apex_error
+            return out
+        kept = apex_rows[:rr_limit]
+        out.update(_extract_record_sets(kept))
+        out["rrset_count"] = len(kept)
+        out["rrset_limit"] = rr_limit
+        if dropped:
+            out["dropped_rrtypes"] = dropped
+        if len(apex_rows) > rr_limit:
+            out["rrsets_not_returned"] = len(apex_rows) - rr_limit
+            out["rrset_limit_hit"] = True
+        if fetched >= fetch_limit:
+            out["fetch_limit_hit"] = fetch_limit  # DNSDB had more rows than one query returns
+        rrtypes_seen = sorted({str(row.get("rrtype") or row.get("type") or "").strip().upper() for row in kept if isinstance(row, dict)})
+        if rrtypes_seen:
+            out["rrtypes"] = rrtypes_seen
+        out["rrsets"] = [_row_preview(row) for row in kept if isinstance(row, dict)]
 
     subdomains = _extract_subdomains(wildcard_rows, domain)
     for name in _extract_subdomains(record_rows, domain):
@@ -183,8 +228,61 @@ def _parse_response(response: requests.Response) -> tuple[list[dict[str, Any]], 
     return rows, ""
 
 
-def _lookup(section: str, mode_key: str, value: str, api_key: str, limit: int) -> tuple[list[dict[str, Any]], str, str]:
+def _name_rrsets(domain: str, key: str, limit: int, types: list[str],
+                 calls: list[int]) -> tuple[list[dict[str, Any]], str, dict[str, int], int, int]:
+    """Exact-name rrsets without SOA/HINFO: (rows, error, dropped counts, rows fetched, fetch limit).
+
+    ANY with a generous limit (one query); typed queries (one each, in parallel) when types are given."""
+    fetch_limit = min(MAX_QUERY_LIMIT, max(NAME_FETCH_MIN, limit * 4))
+    wanted = [t for t in types if t not in LOW_VALUE_RRTYPES]
+    error = ""
+    if types:
+        if not wanted:
+            return [], "", {}, 0, fetch_limit
+        per_type = min(MAX_QUERY_LIMIT, max(limit, 1))
+        with ThreadPoolExecutor(max_workers=min(4, len(wanted))) as pool:
+            batches = list(pool.map(lambda t: _lookup("rrset", "name", domain, key, limit=per_type, calls=calls,
+                                                      rrtype=t), wanted))
+        rows = [row for batch in batches for row in batch[0]]
+        errors = [b[1] for b in batches if b[1]]
+        if errors and not rows:
+            error = errors[0]
+        fetched, fetch_limit = max((len(b[0]) for b in batches), default=0), per_type
+    else:
+        rows, error, _ = _lookup("rrset", "name", domain, key, limit=fetch_limit, calls=calls)
+        if not error and len(rows) >= fetch_limit and fetch_limit < MAX_QUERY_LIMIT:
+            # Full answer: SOA churn can run to thousands of rrsets.  Once more at the maximum
+            # (one more query) so older NS/MX/TXT rows past the first page aren't silently lost.
+            more, more_error, _ = _lookup("rrset", "name", domain, key, limit=MAX_QUERY_LIMIT, calls=calls)
+            if not more_error:
+                rows, fetch_limit = more, MAX_QUERY_LIMIT
+        fetched = len(rows)
+    dropped: dict[str, int] = {}
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        rtype = str(row.get("rrtype") or row.get("type") or "").strip().upper()
+        if rtype in LOW_VALUE_RRTYPES:
+            dropped[rtype] = dropped.get(rtype, 0) + 1
+        else:
+            kept.append(row)
+    kept.sort(key=lambda r: -_int(r.get("time_last")))
+    return kept, error, dropped, fetched, fetch_limit
+
+
+def _int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except Exception:
+        return 0
+
+
+def _lookup(section: str, mode_key: str, value: str, api_key: str, limit: int, calls: list[int] | None = None,
+            rrtype: str = "ANY") -> tuple[list[dict[str, Any]], str, str]:
     url, api_mode = _lookup_url(section, mode_key, value)
+    if rrtype != "ANY":
+        url = url[: -len("/ANY")] + f"/{rrtype}"
+    if calls is not None:
+        calls.append(1)
     try:
         response = requests.get(
             url,
@@ -203,8 +301,11 @@ def _lookup(section: str, mode_key: str, value: str, api_key: str, limit: int) -
     return rows, parse_error, api_mode
 
 
-def _flex_subdomains(domain: str, api_key: str, limit: int) -> tuple[list[dict[str, Any]], str]:
+def _flex_subdomains(domain: str, api_key: str, limit: int,
+                     calls: list[int] | None = None) -> tuple[list[dict[str, Any]], str]:
     root, _ = _root_config()
+    if calls is not None:
+        calls.append(1)
     pattern = r"\." + domain.strip(".").replace(".", r"\.") + r"\.$"
     url = f"{root}/regex/rrnames/{quote(pattern, safe='')}"
     try:
@@ -221,7 +322,8 @@ def _flex_subdomains(domain: str, api_key: str, limit: int) -> tuple[list[dict[s
     return _parse_response(response)
 
 
-def _subdomain_records(domain: str, api_key: str, limit: int) -> list[dict[str, Any]]:
+def _subdomain_records(domain: str, api_key: str, limit: int, calls: list[int] | None = None,
+                       rrtypes: tuple[str, ...] = ("A", "AAAA", "CNAME")) -> list[dict[str, Any]]:
     """A/AAAA/CNAME rrsets for names under *domain*, apex excluded.
 
     One typed wildcard query per rrtype, run in parallel. Typed queries keep the
@@ -235,6 +337,8 @@ def _subdomain_records(domain: str, api_key: str, limit: int) -> list[dict[str, 
     def fetch(rrtype: str) -> list[dict[str, Any]]:
         url, _ = _lookup_url("rrset", "name", f"*.{apex}")
         url = url[: -len("/ANY")] + f"/{rrtype}"
+        if calls is not None:
+            calls.append(1)
         try:
             response = requests.get(
                 url,
@@ -250,7 +354,7 @@ def _subdomain_records(domain: str, api_key: str, limit: int) -> list[dict[str, 
         return rows
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        batches = list(pool.map(fetch, ("A", "AAAA", "CNAME")))
+        batches = list(pool.map(fetch, rrtypes))
 
     rows: list[dict[str, Any]] = []
     for batch in batches:
@@ -274,14 +378,15 @@ def _row_preview(row: dict[str, Any]) -> dict[str, Any]:
     rdata_values = row.get("rdata", [])
     if not isinstance(rdata_values, list):
         rdata_values = [rdata_values] if rdata_values not in (None, "") else []
-    preview_values = [str(v).strip() for v in rdata_values if str(v).strip()]
-    rdata_preview = ", ".join(preview_values[:3])
-    if len(preview_values) > 3:
-        rdata_preview += f" ... (+{len(preview_values)-3} more)"
+    values = [str(v).strip() for v in rdata_values if str(v).strip()]
+    text = ", ".join(values[:3])
+    if len(values) > 3:
+        text += f" ... (+{len(values)-3} more)"
     out: dict[str, Any] = {
         "rrname": str(row.get("rrname") or row.get("owner") or "").strip(),
         "rrtype": str(row.get("rrtype") or row.get("type") or "").strip(),
-        "rdata": rdata_preview,
+        "rdata": values,           # the provider's values, one per record (TXT may contain ", ")
+        "rdata_text": text,        # joined for display only
     }
     count = row.get("count")
     if count not in (None, ""):

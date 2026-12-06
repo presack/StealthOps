@@ -600,12 +600,12 @@ class EnrichmentManager:
         out["providers"] = {**cached, **(out.get("providers") or {})}
         return out
 
-    def _record_usage(self, provider: str, error: bool) -> None:
-        # Shared, persistent ledger (all processes/modes); limits are only
-        # enforced by callers that ask (the MCP service layer).
+    def _record_usage(self, provider: str, error: bool, calls: Any = 1) -> None:
+        # Shared, persistent ledger (all processes/modes).  Providers that send several HTTP
+        # queries per lookup (DNSDB) report `calls_made`: quotas count queries, not lookups.
         try:
             from stealthops import budget
-            budget.record(provider)
+            budget.record(provider, calls if isinstance(calls, int) and calls > 0 else 1)
         except Exception:
             pass
         with self._usage_lock:
@@ -617,17 +617,19 @@ class EnrichmentManager:
             else:
                 self._usage[provider]["success"] += 1
 
-    def _run_provider(self, provider: str, target: str, key: str) -> dict[str, Any]:
+    def _run_provider(self, provider: str, target: str, key: str,
+                      options: dict[str, Any] | None = None) -> dict[str, Any]:
         adapter = _PROVIDER_ADAPTERS.get(provider)
         if not adapter:
             return {"error": "adapter_not_implemented"}
         semaphore = _PROVIDER_SEMAPHORES.get(provider)
+        opts = options or {}
         for attempt in range(len(RATE_LIMIT_RETRY_DELAYS) + 1):
             if semaphore:
                 with semaphore:
-                    payload = adapter.run(target, key)
+                    payload = adapter.run(target, key, **opts)
             else:
-                payload = adapter.run(target, key)
+                payload = adapter.run(target, key, **opts)
             error = str(payload.get("error") or "").lower() if isinstance(payload, dict) else ""
             if not (error and any(m in error for m in _TRANSIENT_429_MARKERS) and "429" in error):
                 return payload
@@ -649,17 +651,19 @@ class EnrichmentManager:
         )
         return any(marker in text for marker in retry_markers)
 
-    def run_one(self, target: str, provider: str, passive_only: bool = False) -> dict[str, Any]:
-        """Run a single named provider and return its payload dict (keys redacted)."""
+    def run_one(self, target: str, provider: str, passive_only: bool = False,
+                options: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Run a single named provider and return its payload dict (keys redacted).
+        options: extra keyword arguments for the adapter's run() (e.g. DNSDB scope/limit/rrtypes)."""
         if passive_only and not self.passive_allowed(provider):
             return {"error": "not_passive: provider queries target-controlled nameservers"}
         token = _PASSIVE_ONLY.set(bool(passive_only))
         try:
-            return self._run_one(target, provider)
+            return self._run_one(target, provider, options or {})
         finally:
             _PASSIVE_ONLY.reset(token)
 
-    def _run_one(self, target: str, provider: str) -> dict[str, Any]:
+    def _run_one(self, target: str, provider: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
         keys = self._keys.get(provider, [])
         target_type, _ = classify_target(target)
         if not provider_available_in_mode(provider):
@@ -672,22 +676,27 @@ class EnrichmentManager:
         if blocked:
             return blocked
         try:
-            payload = self._run_provider_with_fallback(provider, target, keys)
+            payload = self._run_provider_with_fallback(provider, target, keys, options or {})
             payload = self._redacted(self._with_summary(provider, payload))
-            self._record_usage(provider, error=bool(payload.get("error")))
+            self._record_usage(provider, error=bool(payload.get("error")), calls=payload.get("calls_made", 1))
             return payload
         except Exception as exc:
             self._record_usage(provider, error=True)
             return self._error_payload(exc)
 
-    def _run_provider_with_fallback(self, provider: str, target: str, keys: list[str]) -> dict[str, Any]:
+    def _run_provider_with_fallback(self, provider: str, target: str, keys: list[str],
+                                    options: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self._provider_requires_key(provider):
-            return self._run_provider(provider, target, "")
+            return self._run_provider(provider, target, "", options)
 
         candidates = keys or [""]
         errors: list[str] = []
+        calls = 0
         for index, key in enumerate(candidates):
-            payload = self._run_provider(provider, target, key)
+            payload = self._run_provider(provider, target, key, options)
+            if isinstance(payload, dict) and isinstance(payload.get("calls_made"), int):
+                calls += payload["calls_made"]
+                payload["calls_made"] = calls  # queries sent with every key tried
             error_text = str(payload.get("error") or "").strip()
             if not error_text:
                 if index > 0:

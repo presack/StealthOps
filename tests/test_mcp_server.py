@@ -89,7 +89,9 @@ class TestTorDown:
         import inspect
         for name in ("active_fetch", "asset_hash", "ns_lookup"):
             params = inspect.signature(getattr(StealthService, name)).parameters
-            assert not any("fallback" in p or "proxy" in p or "direct" in p for p in params), name
+            # follow_redirects is about HTTP 30x, not routing: the only name allowed to contain "direct"
+            assert not any("fallback" in p or "proxy" in p or ("direct" in p and p != "follow_redirects")
+                           for p in params), name
 
     def test_engines_always_block_non_tor(self, svc_up) -> None:  # noqa: ANN001
         for passive in (True, False):
