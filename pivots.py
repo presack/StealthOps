@@ -103,6 +103,16 @@ def shared_host_warning(kind: str, host: str) -> str | None:
     return None
 
 
+def shared_host_is_noise(kind: str, hosts: list[str]) -> bool:
+    """True when reverse results on these hosts are noise, not just weak: any registrar-default /
+    big-provider host, or a single Cloudflare / Route 53 name (a Cloudflare pair is only weak)."""
+    hosts = [str(h or "").strip().rstrip(".").lower() for h in hosts]
+    table = SHARED_NS if kind == "ns" else SHARED_MX if kind == "mx" else ()
+    if any(_suffix_match(h, table) for h in hosts):
+        return True
+    return kind == "ns" and len(hosts) == 1 and bool(_CLOUDFLARE_RE.match(hosts[0]) or _AWSDNS_RE.match(hosts[0]))
+
+
 def whois_refusal(query: str) -> str | None:
     """Why a reverse-WHOIS on query is pointless (so no credits are spent), else None."""
     text = str(query or "").strip()

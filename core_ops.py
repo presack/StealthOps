@@ -179,6 +179,11 @@ class StealthQueryEngine:
         if self.tor_engine.verify_circuit(cached=True):
             proxy = self.tor_engine.proxy_url
             return {"http": proxy, "https": proxy}
+        if category == "target":
+            # Contacting the target is the one step Tor exists to hide (v1.1.36): when the
+            # mode routes it through Tor, a dead Tor means "not sent", never direct.
+            raise RuntimeError("Tor unavailable: header fetch not sent (target contact never falls back to "
+                               "direct; 'tor status' to check, or 'mode public' to fetch directly)")
         if not self._fallback_allowed():
             raise RuntimeError("Tor routing required but unavailable (Block Non-Tor Traffic enabled)")
         return None

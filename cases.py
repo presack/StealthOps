@@ -31,6 +31,8 @@ TIERS = ("pivot", "detect", "review", "context")
 _PIVOT_TYPES = {"tracker", "contact", "email", "hash"}
 _CONTEXT_TYPES = {"asn", "pulse"}
 _LOCK = threading.Lock()
+# URLs, host names and IPv4 addresses inside free text (relations, notes), for defanging.
+_INDICATOR_RE = re.compile(r"(?i)\bhttps?://[^\s,;)\]]+|\b(?:[a-z0-9-]+\.)+[a-z]{2,63}\b|\b\d{1,3}(?:\.\d{1,3}){3}\b")
 MAX_NAME = 80
 EXPORT_COLUMNS = ["tier", "type", "value", "sources", "relations", "first_seen", "last_seen", "link", "noise",
                   "extracted_from", "note", "tier_source", "tools", "targets", "added_at", "updated_at"]
@@ -234,18 +236,25 @@ def export(name: str, fmt: str = "json", tiers: Iterable[str] | None = None, inc
            defang_fn: Callable[[str], str] | None = None, directory: Path | None = None) -> dict[str, Any]:
     rows = get_entities(name, tiers, include_noise=include_noise)
     if defang_fn:
+        def text(value: str) -> str:
+            return _INDICATOR_RE.sub(lambda m: defang_fn(m.group(0)), value)
         for r in rows:
             r["value"] = defang_fn(r["value"])
             if r.get("link") and r["type"] in ("url", "domain", "ip"):
                 r.pop("link")  # a link would re-fang the value
+            for key in ("relations", "targets"):
+                r[key] = [text(str(v)) for v in r.get(key) or []]
+            if r.get("note"):
+                r["note"] = text(r["note"])
     info = case_info(name) or {}
     meta = {"case": name, "description": info.get("description"), "exported_at": _now(),
             "defanged": bool(defang_fn), "tiers": list(tiers or TIERS), "include_noise": include_noise,
             "entity_count": len(rows)}
-    text = render(rows, fmt, meta)
+    rendered = render(rows, fmt, meta)
     folder = directory or export_dir()
     folder.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^\w.-]+", "-", name).strip("-")[:50] or "case"
-    path = folder / f"stealthops-case-{slug}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.{fmt}"
-    path.write_text(text, encoding="utf-8-sig" if fmt == "csv" else "utf-8", newline="")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")  # UTC, like exported_at
+    path = folder / f"stealthops-case-{slug}-{stamp}.{fmt}"
+    path.write_text(rendered, encoding="utf-8", newline="")  # no BOM: report scripts read it
     return {**meta, "path": str(path), "bytes": path.stat().st_size}

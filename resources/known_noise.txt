@@ -1,7 +1,7 @@
 # StealthOps known-noise list: names that show up in passive DNS / scan data
 # around unrelated infrastructure and are not evidence of a relationship.
 #
-# Format: one entry per line, "<kind> <value>  # reason"
+# Format: one entry per line, "<kind> <value>  # reason" (a bare name = "domain <name>")
 #   domain  <registrable domain or suffix>   matches it and every subdomain
 #   label   <regex>                          matches the first label of any name
 #

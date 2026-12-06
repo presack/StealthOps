@@ -58,6 +58,18 @@ def mmh3_32(data: bytes | str, seed: int = 0) -> int:
     return h - 0x100000000 if h & 0x80000000 else h
 
 
+_IMAGE_MAGIC = (b"\x00\x00\x01\x00", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"\xff\xd8\xff", b"BM")
+
+
+def is_image(data: bytes) -> bool:
+    """ICO / PNG / GIF / JPEG / BMP / WebP magic, or an SVG document (not an HTML error page)."""
+    head = bytes(data or b"")[:512]
+    if head.startswith(_IMAGE_MAGIC) or (head[:4] == b"RIFF" and head[8:12] == b"WEBP"):
+        return True
+    text = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    return text.startswith((b"<svg", b"<?xml")) and b"<svg" in text and b"<html" not in text
+
+
 def favicon_hash(icon: bytes) -> int:
     """Shodan http.favicon.hash for raw favicon bytes."""
     return mmh3_32(base64.encodebytes(icon))
@@ -88,6 +100,47 @@ def page_fingerprints(body: bytes) -> dict[str, object]:
         out["title"] = title
         out["title_hash"] = title_hash(title)
     return out
+
+
+# Titles shared by huge numbers of unrelated hosts: stock pages, error pages, and generic
+# panel / login words.  A title_hash pivot on one of these finds everyone, not the actor.
+GENERIC_TITLES = {
+    "panel", "admin", "admin panel", "login", "log in", "sign in", "signin", "dashboard", "home", "index", "welcome",
+    "document", "untitled", "untitled document", "loading", "loading...", "error", "not found", "404", "403",
+    "404 not found", "403 forbidden", "401 unauthorized", "400 bad request", "500 internal server error",
+    "502 bad gateway", "503 service unavailable", "504 gateway time-out", "301 moved permanently", "302 found",
+    "welcome to nginx!", "it works!", "apache2 ubuntu default page: it works", "apache2 debian default page: it works",
+    "iis windows server", "iis windows", "test page for the apache http server", "index of /",
+    "just a moment...", "attention required! | cloudflare", "access denied", "web server's default page",
+    "default web site page", "site not found", "domain parked", "coming soon", "under construction",
+    "react app", "vite app", "vite + react", "vite + vue", "nuxt", "next.js", "swagger ui", "grafana", "jenkins",
+    "phpmyadmin", "roundcube webmail", "outlook", "rocket.chat", "gitlab", "portainer", "cpanel login",
+}
+_GENERIC_HASHES = {None: None}
+
+
+def generic_title(title: str | None) -> str | None:
+    """Why a page title is too common to pivot on, or None."""
+    text = " ".join(str(title or "").split()).lower()
+    if not text:
+        return "empty title"
+    if text in GENERIC_TITLES:
+        return f"generic title '{title}' (shared by many unrelated hosts)"
+    if len(text) <= 3:
+        return f"very short title '{title}'"
+    return None
+
+
+def generic_title_for_hash(value: str | int) -> str | None:
+    """The generic title whose Shodan title_hash this is, or None."""
+    if len(_GENERIC_HASHES) == 1:
+        for title in GENERIC_TITLES:
+            for variant in {title, title.title(), title.capitalize(), title.upper()}:
+                _GENERIC_HASHES[mmh3_32(variant)] = variant
+    try:
+        return _GENERIC_HASHES.get(int(str(value).strip()))
+    except ValueError:
+        return None
 
 
 SHODAN_FILTERS = {

@@ -415,15 +415,17 @@ def _owners(rows: list[dict[str, Any]], limit: int, error: str, **extra: Any) ->
     return out
 
 
-def _params(limit: int, time_last_after: int | None) -> dict[str, Any]:
+def _params(limit: int, time_last_after: int | None, time_first_after: int | None = None) -> dict[str, Any]:
     params: dict[str, Any] = {"limit": max(1, min(int(limit or 1000), 10000))}
     if time_last_after:
         params["time_last_after"] = int(time_last_after)
+    if time_first_after:
+        params["time_first_after"] = int(time_first_after)
     return params
 
 
 def value_search(kind: str, value: str, key: str, limit: int = 1000,
-                 time_last_after: int | None = None) -> dict[str, Any]:
+                 time_last_after: int | None = None, time_first_after: int | None = None) -> dict[str, Any]:
     """Names whose NS / MX points at a host, or whose TXT equals a value exactly (case-sensitive)."""
     kind = kind.lower()
     clean = str(value or "").strip()
@@ -434,7 +436,7 @@ def value_search(kind: str, value: str, key: str, limit: int = 1000,
         path = f"lookup/rdata/raw/{txt_raw_hex(clean)}/TXT"
     else:
         return {"source": "dnsdb", "error": f"unsupported_kind:{kind}"}
-    params = _params(limit, time_last_after)
+    params = _params(limit, time_last_after, time_first_after)
     rows, error = _v2_get(path, key, params)
     return _owners(rows, params["limit"], error, kind=kind, value=clean)
 

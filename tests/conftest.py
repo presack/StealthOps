@@ -141,8 +141,21 @@ class FakeTor:
     def verification_age(self) -> float | None:
         return 1.0
 
-    def warm_up_async(self) -> bool:
+    phase = None
+    on_ready = None
+
+    def warm_up_async(self, install_missing: bool = False, force_update: bool = False) -> bool:
+        self.warm_calls = getattr(self, "warm_calls", []) + [(install_missing, force_update)]
         return False
+
+    def has_tor_binary(self) -> bool:
+        return True
+
+    def status_text(self) -> str:
+        return "available" if self.up else "unavailable"
+
+    def wait_for_warm_up(self, timeout: float | None = None) -> None:
+        pass
 
     def invalidate_verification(self) -> None:
         pass

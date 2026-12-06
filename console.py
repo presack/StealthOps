@@ -86,7 +86,9 @@ def render_status_lines(
     elif tor_ok:
         tor_status = f"Socks Proxy {tor_engine.socks_host}:{tor_engine.socks_port}"
     elif tor_engine.is_warming():
-        tor_status = "Starting in background..."
+        tor_status = tor_engine.status_text()
+    elif not tor_engine.has_tor_binary():
+        tor_status = "Not installed ('tor install' downloads it)"
     elif mode == "stealth" and not tor_engine.last_error:
         tor_status = "Standby (starts when headers are on)"
     else:
@@ -147,22 +149,14 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
     enrich_selection = str(args.enrich or "off")
     use_color = color_enabled(args.no_color)
 
-    if args.install_tor:
-        print("[privacy] starting managed Tor install/update")
-        message = tor_engine.manage_tor_runtime(force_update=True)
-        print(f"[privacy] tor_runtime={message}")
-
-    # Tor is only started when something will use it: strict always; stealth only
-    # once headers (the sole target-contact step) are on.
-    # Strict routes DNS through Tor, so it must be up before the first query
-    # (blocking).  Stealth only needs Tor for headers: warm it up in the
-    # background so it is ready by the time it's used — never prompts/downloads.
-    needs_tor = route_mode == "strict" or (route_mode == "stealth" and include_headers)
-    tor_ok = tor_engine.ensure_tor() if needs_tor else False
-    if needs_tor and not tor_ok and not args.install_tor and not block_non_tor:
-        tor_ok = _maybe_prompt_install_tor(tor_engine)
-    elif route_mode == "stealth" and not needs_tor:
-        tor_engine.warm_up_async()
+    # The console never waits for Tor (v1.1.36): the daily update check, a first-time
+    # download (managed runtime, SHA-256 verified) and starting Tor all run on a
+    # background thread.  The banner shows what Tor is doing ("Downloading Tor (40%)",
+    # "Starting", "Socks Proxy ..."), and a notice at the prompt says when it's ready.
+    # Steps that need Tor (headers; DNS/RDAP in strict) wait for the warm-up.
+    tor_ok = False
+    if route_mode != "public" or args.install_tor:
+        tor_engine.warm_up_async(install_missing=True, force_update=bool(args.install_tor))
 
     query_engine = StealthQueryEngine(
         tor_engine,
@@ -187,6 +181,22 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
     bg_pending: set[str] = set()
     bg_notices: list[str] = []
     at_prompt = False
+
+    def _post_notice(notice: str) -> None:
+        """Print now if idle at the prompt, else before the next prompt."""
+        with bg_lock:
+            if at_prompt:
+                sys.stdout.write(f"\n{notice}\nstealthops> ")
+                sys.stdout.flush()
+            else:
+                bg_notices.append(notice)
+
+    def _on_tor_ready(ok: bool, message: str) -> None:
+        if query_engine.config.route_mode == "public":
+            return
+        _post_notice(f"[privacy] Tor {'ready' if ok else 'unavailable'}: {message}")
+
+    tor_engine.on_ready = _on_tor_ready
 
     def _core_scope() -> str:
         # Passive-only results have no live DNS/headers: never let them stand in
@@ -220,11 +230,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                     _cache_module.put(target_value, _core_scope(), cached_payload)
                 state = "error" if fetched.get("header_error") else f"HTTP {fetched.get('status_code', '-')}"
                 notice = f"[headers] {target_value}: ready via Tor ({state}) - type 'headers' to view"
-                if at_prompt:
-                    sys.stdout.write(f"\n{notice}\nstealthops> ")
-                    sys.stdout.flush()
-                else:
-                    bg_notices.append(notice)
+            _post_notice(notice)
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -254,20 +260,21 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
         return cached_data
 
     def _ensure_tor_for_mode() -> bool:
-        mode = query_engine.config.route_mode
-        if mode == "public":
+        """Never blocks: True if Tor is verified now, else make sure a warm-up
+        (download/start) is running in the background and return False."""
+        if query_engine.config.route_mode == "public":
             return False
-        if mode == "stealth" and not include_headers:
-            tor_engine.warm_up_async()
-            return False
-        if mode == "stealth" and (tor_engine.is_warming() or tor_engine.is_verified()):
-            # Don't block the prompt: header fetches already run on a worker
-            # thread and wait for the warm-up themselves.
-            return tor_engine.is_verified()
-        ok = tor_engine.ensure_tor()
-        if not ok and not query_engine.config.block_non_tor:
-            ok = _maybe_prompt_install_tor(tor_engine)
-        return ok
+        if tor_engine.is_verified():
+            return True
+        tor_engine.warm_up_async(install_missing=True)
+        return False
+
+    def _tor_note() -> str:
+        if tor_engine.is_verified():
+            return "Tor available"
+        if tor_engine.is_warming():
+            return f"Tor {tor_engine.status_text().rstrip('.').lower()} - fetches wait for it"
+        return f"Tor unavailable ({tor_engine.last_error or tor_engine.status_text()}) - 'tor status' / 'tor install'"
 
     def _print_interrupted() -> None:
         sys.stderr.write("\r" + " " * 40 + "\r")
@@ -786,17 +793,15 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 continue
             action = parts[1].lower()
             if action == "install":
-                print("[privacy] starting managed Tor install/update")
-                try:
-                    message = tor_engine.manage_tor_runtime(force_update=True)
-                except KeyboardInterrupt:
-                    _print_interrupted()
-                    continue
-                print(f"[privacy] tor_runtime={message}")
-                tor_ok = tor_engine.ensure_tor() if query_engine.config.route_mode != "public" else False
+                if tor_engine.is_warming():
+                    print(f"[privacy] Tor is already busy: {tor_engine.status_text()}")
+                else:
+                    tor_engine.warm_up_async(install_missing=True, force_update=True)
+                    print("[privacy] managed Tor install/update running in the background; a notice follows")
                 print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color))
             else:
-                if query_engine.config.route_mode != "public":
+                if query_engine.config.route_mode != "public" and not tor_engine.is_warming() and (
+                        tor_engine.has_tor_binary() or tor_engine.is_proxy_running()):
                     tor_ok = tor_engine.ensure_tor()
                 print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color))
                 if tor_engine.last_update_message:
@@ -841,14 +846,20 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             arg = parts[1].lower() if len(parts) == 2 else ""
             if arg in {"on", "off"}:
                 include_headers = arg == "on"
-                route_note = " (fetched via Tor in the background)" if _headers_in_background() else ""
-                print(f"http headers: {'on' if include_headers else 'off'}{route_note}")
-                if include_headers and query_engine.config.route_mode != "public" and not tor_ok:
+                if not include_headers:
+                    print("http headers: off")
+                elif query_engine.config.passive_only:
+                    print("http headers: on, but passive mode skips them ('passive off' to fetch)")
+                elif query_engine.config.route_mode == "public":
+                    print("http headers: on - fetched DIRECTLY in public mode (the target sees your IP)")
+                else:
                     tor_ok = _ensure_tor_for_mode()
-                    if not tor_ok and tor_engine.is_warming():
-                        print("[privacy] Tor is starting in the background; header fetches will wait for it")
-                    elif not tor_ok:
-                        print(f"[privacy] notice=Tor unavailable: {tor_engine.last_error or 'unknown'}")
+                    print(f"http headers: on, via Tor in the background ({_tor_note()})")
+                    if not tor_engine.is_verified() and not tor_engine.is_warming():
+                        print("[privacy] headers are never sent direct in stealth/strict: they stay pending "
+                              "until Tor works")
+                if include_headers and last_target:
+                    print(f"        'headers' fetches them for {last_target} now")
                 print("")
                 continue
             if len(parts) > 2:
@@ -864,9 +875,22 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 is_pending = show_target in bg_pending
                 stored_headers = dict((session_history.get(show_target) or {}).get("headers") or {})
             if is_pending:
-                print(f"[headers] {show_target}: still fetching via Tor - try again shortly")
+                print(f"[headers] {show_target}: still fetching via Tor ({_tor_note()}) - try again shortly")
+            elif (not stored_headers or stored_headers.get("skipped")) and not include_headers:
+                print(f"[headers] {show_target}: not fetched - 'headers on' enables them, then 'headers' fetches")
             elif not stored_headers or stored_headers.get("skipped"):
-                print(f"[headers] {show_target}: not fetched - turn on with 'headers on' and re-run the query")
+                # Headers are on but this target was queried before: fetch it now.
+                entry = session_history.setdefault(show_target, {})
+                if query_engine.config.passive_only:
+                    print(f"[headers] {show_target}: passive mode is on - no target contact ('passive off')")
+                elif _headers_in_background():
+                    _ensure_tor_for_mode()
+                    _start_bg_headers(show_target, entry)
+                    print(f"[headers] {show_target}: fetching via Tor in the background ({_tor_note()})")
+                else:
+                    entry["headers"] = query_engine.header_inspect(show_target)
+                    from formatter import format_headers_section, colorize_report
+                    print(colorize_report("\n".join(format_headers_section(entry["headers"])), use_color))
             else:
                 from formatter import format_headers_section, colorize_report
                 if emit_json:

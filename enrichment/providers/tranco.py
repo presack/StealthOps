@@ -44,9 +44,15 @@ def rank(domain: str) -> dict[str, Any]:
     if not ranks:
         return {"source": "tranco", "domain": domain, "ranked": False}
     latest = max(ranks, key=lambda x: str(x.get("date")))
+    try:
+        from datetime import date, timedelta
+        cutoff = (date.fromisoformat(str(latest.get("date"))) - timedelta(days=29)).isoformat()
+        window = [x for x in ranks if str(x.get("date")) >= cutoff]
+    except ValueError:
+        window = ranks[:30]
     return {"source": "tranco", "domain": domain, "ranked": True, "rank": latest.get("rank"),
-            "date": latest.get("date"), "best_rank_30d": min(int(x["rank"]) for x in ranks),
-            "days_ranked_30d": len(ranks)}
+            "date": latest.get("date"), "best_rank_30d": min(int(x["rank"]) for x in window),
+            "days_ranked_30d": len({x.get("date") for x in window})}
 
 
 REAL_RANK = rank  # tests stub `rank`; this keeps the real one reachable

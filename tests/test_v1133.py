@@ -52,7 +52,7 @@ class TestBulk:
         assert out["tool"] == "bulk_lookup" and out["rows_total"] == 3
         assert [r["target"] for r in out["rows"]] == IPS
         row = out["rows"][0]
-        assert row["verdicts"]["virustotal"].startswith("VT 0/90") and row["asn"] == 64500 and row["org"] == "Example Net"
+        assert row["verdicts"]["virustotal"].startswith("VT 0/90") and row["asn"] == "AS64500" and row["org"] == "Example Net"
         assert row["network"] == "192.0.2.0/24" and row["country"] == "NL"
         assert out["networks"] == [{"network": "192.0.2.0/24", "count": 2, "targets": IPS[:2]}]
         assert any("duplicate" in w for w in out["warnings"])

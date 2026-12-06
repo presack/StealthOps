@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -51,6 +52,12 @@ class TorEngine:
         self._ensure_lock = threading.Lock()
         self.last_exit_ip: Optional[str] = None
         self._warm_thread: Optional[threading.Thread] = None
+        # Background warm-up state for status lines: what Tor is doing right now
+        # ("downloading Tor (45%)", "starting Tor", "available", "not installed", ...).
+        self.phase: Optional[str] = None
+        self._tls = threading.local()
+        # Called once a background warm-up finishes: on_ready(ok, message).
+        self.on_ready: Optional[Callable[[bool, str], None]] = None
 
         self.tor_update_mode = tor_update_mode
         self.prefer_system_tor = prefer_system_tor
@@ -62,6 +69,15 @@ class TorEngine:
 
     def _on_status(self, message: str) -> None:
         self.last_update_message = message
+        low = message.lower()
+        if low.startswith("downloading tor bundle"):
+            detail = message.split(":", 1)[1].strip() if ":" in message else ""
+            pct = re.search(r"\((\d+%)\)", detail)
+            self.phase = f"downloading Tor ({pct.group(1)})" if pct else "downloading Tor"
+        elif low.startswith("download complete"):
+            self.phase = "installing Tor"
+        if getattr(self._tls, "background", False):
+            return  # a background warm-up never prints over the console prompt
         if not self.status_callback:
             return
         try:
@@ -316,7 +332,8 @@ class TorEngine:
             # reporting "down" and letting the caller fall back to direct.
             warm = self._warm_thread
             if warm is not None and warm.is_alive() and warm is not threading.current_thread():
-                warm.join(timeout=timeout + 120)
+                # A first-time download can take a while on slow links.
+                warm.join(timeout=timeout + (600 if "download" in str(self.phase or "") else 120))
             with self._verify_lock:
                 state = self._verify_state
             if state is not None:
@@ -367,6 +384,28 @@ class TorEngine:
 
             return self.verify_circuit()
 
+    def has_tor_binary(self) -> bool:
+        """Is any Tor binary available?  Cheap: no update check, no network."""
+        env_tor = os.environ.get("TOR_PATH")
+        if env_tor and Path(env_tor).exists():
+            return True
+        if self.updater.managed_tor_exe.exists() or self._bundled_tor_path():
+            return True
+        return bool(self._system_tor_candidates())
+
+    def status_text(self) -> str:
+        """One-line Tor state for status displays (no network)."""
+        if self.is_warming():
+            return f"{(self.phase or 'starting Tor').capitalize()}..."
+        if self.is_verified():
+            return "available"
+        return self.phase or ("not started" if self.has_tor_binary() else "not installed")
+
+    def wait_for_warm_up(self, timeout: float | None = None) -> None:
+        warm = self._warm_thread
+        if warm is not None and warm.is_alive() and warm is not threading.current_thread():
+            warm.join(timeout=timeout)
+
     def is_warming(self) -> bool:
         warm = self._warm_thread
         return warm is not None and warm.is_alive()
@@ -383,23 +422,54 @@ class TorEngine:
             state = self._verify_state
         return bool(state and state[1] and time.monotonic() - state[0] <= self.VERIFY_TTL_OK)
 
-    def warm_up_async(self) -> bool:
-        """Start/verify Tor on a daemon thread so it is ready before it's needed.
+    def warm_up_async(self, install_missing: bool = False, force_update: bool = False) -> bool:
+        """Bring Tor up on a daemon thread so the caller (the console prompt) never waits.
 
-        Never downloads or prompts: if no Tor binary is available it does nothing
-        (the interactive install prompt stays tied to explicit actions). Returns
-        True if a warm-up was started.
+        Everything slow happens on the thread: the daily update check, a bundle
+        download, starting Tor and verifying the circuit.  The main thread only
+        checks for a running proxy or a Tor binary (no network).  With
+        install_missing=True a missing Tor is downloaded (managed runtime,
+        SHA-256 verified); otherwise phase becomes "not installed" and nothing
+        starts.  Progress is kept in `phase` (never printed from the thread);
+        `on_ready(ok, message)` fires when it finishes.  Returns True if a
+        warm-up is running.
         """
         if self.is_warming():
             return True
-        if not self.is_proxy_running() and not self._select_tor_binary():
+        running = self.is_proxy_running()
+        have_binary = running or self.has_tor_binary()
+        if not have_binary and not install_missing:
+            self.phase = "not installed"
             return False
+        self.phase = ("Tor running, verifying" if running
+                      else "downloading Tor" if (not have_binary or force_update) else "starting Tor")
 
         def work() -> None:
+            self._tls.background = True
+            ok = False
             try:
-                self.ensure_tor()
+                if force_update or not have_binary:
+                    message = self.manage_tor_runtime(force_update=True)
+                    if not self.has_tor_binary():
+                        self.last_error = f"tor install failed: {message}"
+                        self.phase = "install failed"
+                        return
+                if not running:
+                    self.phase = "starting Tor"
+                ok = self.ensure_tor()
+                self.phase = "available" if ok else "unavailable"
             except Exception as exc:  # pragma: no cover - runtime dependent
                 self.last_error = f"tor warm-up failed: {exc}"
+                self.phase = "unavailable"
+            finally:
+                self._tls.background = False
+                callback = self.on_ready
+                if callback:
+                    try:
+                        callback(ok, (f"exit {self.last_exit_ip}" if ok and self.last_exit_ip else
+                                      "ready" if ok else (self.last_error or "unavailable")))
+                    except Exception:
+                        pass
 
         self._warm_thread = threading.Thread(target=work, name="tor-warmup", daemon=True)
         self._warm_thread.start()

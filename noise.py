@@ -274,14 +274,34 @@ def _known_noise_files() -> list[Path]:
     return files
 
 
+_KNOWN_SIGNATURE: tuple | None = None
+
+
+def _files_signature(files: list[Path]) -> tuple:
+    sig = []
+    for path in files:
+        try:
+            st = path.stat()
+            sig.append((str(path), st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append((str(path), None, None))
+    return tuple(sig)
+
+
 def load_known_noise(refresh: bool = False) -> dict[str, Any]:
-    """{"domains": {suffix: reason}, "labels": [(regex, reason)]}."""
-    global _KNOWN
-    if _KNOWN is not None and not refresh:
+    """{"domains": {suffix: reason}, "labels": [(regex, reason)]}.
+
+    Re-read whenever a list file changes (edits to the user's known_noise.txt apply
+    to the next lookup without restarting the MCP server)."""
+    global _KNOWN, _KNOWN_SIGNATURE
+    files = _known_noise_files()
+    signature = _files_signature(files)
+    if _KNOWN is not None and not refresh and signature == _KNOWN_SIGNATURE:
         return _KNOWN
+    _KNOWN_SIGNATURE = signature
     domains: dict[str, str] = {}
     labels: list[tuple[re.Pattern[str], str]] = []
-    for index, path in enumerate(_known_noise_files()):
+    for index, path in enumerate(files):
         origin = "bundled list" if index == 0 else f"local list {path}"
         try:
             text = path.read_text(encoding="utf-8")
@@ -290,6 +310,8 @@ def load_known_noise(refresh: bool = False) -> dict[str, Any]:
         for line in text.splitlines():
             body, _, reason = line.partition("#")
             parts = body.split(None, 1)
+            if len(parts) == 1 and "." in parts[0]:
+                parts = ["domain", parts[0]]  # a bare name means "domain <name>"
             if len(parts) != 2:
                 continue
             kind, value = parts[0].lower(), parts[1].strip()

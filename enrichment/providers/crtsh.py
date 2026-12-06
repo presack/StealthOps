@@ -8,6 +8,7 @@ separated), id, not_before, not_after, serial_number.
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -18,11 +19,15 @@ TIMEOUT = (6, 90)
 MAX_CERTS = 5000
 
 
+_RDN_RE = re.compile(r'(?:^|,)\s*([A-Za-z.]+)=("(?:[^"\\]|\\.)*"|[^,]*)')
+
+
 def _issuer_org(issuer: str) -> str:
-    for part in str(issuer or "").split(","):
-        part = part.strip()
-        if part.startswith("O="):
-            return part[2:]
+    """O= of an issuer DN; handles quoted values with commas (O="Cloudflare, Inc.")."""
+    for key, value in _RDN_RE.findall(str(issuer or "")):
+        if key == "O":
+            value = value.strip()
+            return value[1:-1].replace('\\"', '"') if value.startswith('"') and value.endswith('"') else value
     return str(issuer or "")[:80]
 
 

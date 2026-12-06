@@ -197,7 +197,8 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
     @server.tool(annotations=passive)
     async def reverse_lookup(kind: str, query: str, limit: int = 50, offset: int = 0,
                              sources: list[str] | None = None, seen_after: str | None = None,
-                             max_results: int = 2000, defang: bool = False, fresh: bool = False) -> dict[str, Any]:
+                             max_results: int = 2000, defang: bool = False, fresh: bool = False,
+                             first_seen_after: str | None = None) -> dict[str, Any]:
         """Domains sharing a value (passive, third-party data only). kind="ns": domains delegated to
         a nameserver; give 2-4 names ("ns1.x.net, ns2.x.net") to get domains using ALL of them
         (weak_alone: providers reuse pairs). kind="mx": domains whose MX is a host. kind="whois":
@@ -206,9 +207,14 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         then ViewDNS; SecurityTrails only when listed in `sources` (scarce quota). Registrar-default
         and big-provider NS/MX are flagged as noise; privacy-service addresses (Withheld for Privacy,
         Domains By Proxy, ...) are refused because they are per domain. Results are domain entities,
-        newest first, paged with offset/limit."""
+        newest first, paged with offset/limit. Busy NS pairs (popular Cloudflare pairs) overflow the
+        row limit: `complete: false` then means matches are missing. first_seen_after="YYYY-MM-DD"
+        (DNSDB) returns only domains FIRST delegated after that date, which keeps busy pairs
+        complete for newly set-up domains; it is applied automatically when a pair with seen_after
+        overflows (`strategy` says which ran)."""
         return await call(service.reverse_lookup, kind, query, limit=limit, offset=offset, sources=sources,
-                          seen_after=seen_after, max_results=max_results, defang=defang, fresh=fresh)
+                          seen_after=seen_after, max_results=max_results, defang=defang, fresh=fresh,
+                          first_seen_after=first_seen_after)
 
     @server.tool(annotations=passive)
     async def record_search(type: str, value: str, limit: int = 50, offset: int = 0,  # noqa: A002
@@ -288,16 +294,19 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
 
     @server.tool(annotations=passive)
     async def baseline_check(name_pattern: str, asn: str | None = None, n: int = 20, observed: str | None = None,
-                             seen_after: str | None = None) -> dict[str, Any]:
+                             seen_after: str | None = None, max_queries: int | None = None,
+                             observed_basis: str = "all_ips") -> dict[str, Any]:
         """Is a recurring name just background noise? Samples n random IPs (from an ASN's announced
         prefixes with asn=, else global) and checks reverse passive DNS (DNSDB) for names matching
         name_pattern (a domain suffix like example.com, or a glob like *.example.com / *bank*.com).
         Pass observed="hits/total" (e.g. "21/212": the name appeared on 21 of your 212 IPs) to get a
         verdict: consistent_with_background, above_background or inconclusive. Use the ASN your
         investigation set is hosted in; global samples skew toward unused address space. Never
-        contacts the sampled IPs."""
+        contacts the sampled IPs. Costs one DNSDB query per sampled IP (up to 3n with asn=, 8n
+        global); max_queries caps it. observed_basis says what your total counts: "all_ips"
+        (default) or "ips_with_dns_data"; the matching background rate is used, both are returned."""
         return await call(service.baseline_check, name_pattern, asn=asn, n=n, observed=observed,
-                          seen_after=seen_after)
+                          seen_after=seen_after, max_queries=max_queries, observed_basis=observed_basis)
 
     @server.tool(annotations=local_write)
     async def case_open(name: str, description: str | None = None) -> dict[str, Any]:

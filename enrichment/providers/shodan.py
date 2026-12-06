@@ -222,6 +222,8 @@ def banner(b: dict[str, Any]) -> dict[str, Any]:
         "cert_issuer": ((cert.get("issuer") or {}).get("O") or (cert.get("issuer") or {}).get("CN")
                         if isinstance(cert.get("issuer"), dict) else None),
     }
+    # Some banners carry a trailing "\r\n" in version strings: strip so they don't split spans.
+    out = {k: (v.strip() if isinstance(v, str) else v) for k, v in out.items()}
     return {k: v for k, v in out.items() if v not in (None, "", [])}
 
 

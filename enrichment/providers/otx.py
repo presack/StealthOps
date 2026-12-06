@@ -198,7 +198,8 @@ def run(target: str, key: str) -> dict[str, Any]:
         # OTX's own geolocation; can disagree with other sources.
         out["otx_country_code"] = data.get("country_code")
         out["otx_country_name"] = data.get("country_name")
-        out["otx_asn"] = data.get("asn")
+        asn = str(data.get("asn") or "").strip()
+        out["otx_asn"] = None if not asn or asn.upper().startswith("ASNONE") else asn  # OTX sends "ASNone " for unknown
         out["otx_city"] = data.get("city")
         rep_val = int(reputation) if reputation is not None else 0
 

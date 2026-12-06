@@ -138,6 +138,14 @@ credits: Withheld for Privacy, Domains By Proxy and similar addresses are issued
 domain, and "REDACTED FOR PRIVACY"-style values match millions. A `limit_hit` /
 "stopped at N rows" warning means the list is incomplete: narrow with `seen_after` or
 raise `max_results`. SecurityTrails is used only when named in `sources` (small quotas).
+Results on a shared provider host (a registrar default, a big mail provider, one Cloudflare
+name alone) are tagged `noise: shared_host` (tier context) so they don't flood a case.
+**Busy NS pairs** (popular Cloudflare pairs) overflow the row limit on each name, and the
+intersection of two truncated lists misses real matches: the result then says
+`complete: false`. Use `first_seen_after="YYYY-MM-DD"` (domains first delegated to the pair
+after that date): it is complete for newly set-up domains, which is usually what you want.
+With `seen_after` on a pair that overflows, StealthOps switches to it automatically
+(`strategy` says which ran).
 
 **Cases, tiers and export.** Start an investigation with `case_open(name)`: every following
 result's entities are added to the case, merged per value with sources, relations, tools,
@@ -156,13 +164,19 @@ wildcard domain answering every label, a hoster's reverse-DNS scheme), run
 `baseline_check(name_pattern, asn=<the set's main ASN>, observed="hits/total")`. It samples
 random IPs from that ASN and checks reverse passive DNS. `consistent_with_background` means
 the name shows up on random IPs about as often as on yours: noise, not a link (add it to
-`known_noise.txt`). Prefer an ASN sample; global samples land mostly in unused space.
+`known_noise.txt`; edits apply to the next lookup). Prefer an ASN sample; global samples land
+mostly in unused space. Each sampled IP costs one DNSDB query (`dnsdb_queries` reports it;
+`max_queries` caps it). Say what your total counts with `observed_basis`: `all_ips` (default:
+hits over all your IPs) or `ips_with_dns_data`; the matching background rate is used and both
+are returned.
 
 **Certificates.** `ct_search(domain)` lists names from certificate-transparency logs
 (crt.sh): forgotten subdomains, staging hosts, and names on other domains that share a
 certificate with the target. A shared certificate is a strong link when the operator
 requested it (a few related names); certificates bundling many unrelated customers are
-tagged `shared_certificate`. Certificate dates are validity windows, not DNS sightings.
+tagged `shared_certificate`. Names that look machine-made, or one of more than 50
+single-certificate names under one parent (on-demand TLS answering scanner-chosen labels),
+are tagged `ct_mass_issuance`. Certificate dates are validity windows, not DNS sightings.
 crt.sh is slow (20-60 s) and sometimes overloaded.
 
 **Popularity.** `lookup` on a domain includes its Tranco rank (`popularity`). A domain in the
@@ -197,7 +211,12 @@ of banners into per-port spans: use the first span with a panel's title/hash to 
 went up. Older banners often lack `http.*` hashes, so a span without hashes is not evidence
 the page changed. An `http.html_hash` matches only byte-identical pages: pages embedding
 per-install or per-visit values (`?v=<timestamp>`, CSRF tokens, nonces) hash differently on
-every host, so prefer `title_hash`, the favicon or a static sub-page. Hashes computed locally
+every host, so prefer `title_hash`, the favicon or a static sub-page. `pivot_queries` carry a
+`strength`, and leave out the title and HTML hashes of error pages (status 400 or above). A
+**generic title** ("Panel", "Login", "Dashboard", "404 Not Found", "Welcome to nginx!") matches
+huge numbers of unrelated hosts: its title_hash is weak, and searches on it warn. A favicon
+hash is computed only from an HTTP 200 response that is really an image; hashing an error
+page would give a false pivot. Hashes computed locally
 by StealthOps are Shodan-compatible (MurmurHash3), but the page fetched through Tor can
 differ from what Shodan's crawler saw (a challenge page, a language variant).
 

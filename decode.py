@@ -33,6 +33,9 @@ _FROMCHARCODE_RE = re.compile(r"String\.fromCharCode\s*\(\s*((?:0x[0-9a-fA-F]+|\
 _ESCAPES_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]{1,6}\}){8,}")
 _INT_ARRAY_RE = re.compile(r"\[\s*((?:0x[0-9a-fA-F]+|\d{1,3})(?:\s*,\s*(?:0x[0-9a-fA-F]+|\d{1,3})){7,})\s*\]")
 _XOR_KEY_RE = re.compile(r"\^\s*(0x[0-9a-fA-F]{1,2}|\d{1,3})\b")
+# var k = atob("..."), d = atob("...");  ...  d.charCodeAt(i) ^ k.charCodeAt(i % k.length)
+_ATOB_VAR_RE = re.compile(r"""\b([A-Za-z_$][\w$]*)\s*=\s*(?:window\.)?atob\s*\(\s*(['"`])([A-Za-z0-9+/=_\-]{1,})\2\s*\)""")
+_CHARCODE_XOR_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\.charCodeAt\s*\([^)]*\)\s*\^\s*([A-Za-z_$][\w$]*)\.charCodeAt\s*\(")
 _TEXT_MARKERS = re.compile(r"(?i)https?://|www\.|<(?:html|script|form|iframe|div|a\s)|\.(?:com|net|org|php|js)\b|function|document\.|window\.")
 
 
@@ -93,6 +96,40 @@ def _escapes(run: str) -> str | None:
         return None
 
 
+def _b64_any(value: str) -> bytes | None:
+    """Like _b64 but for short values too (XOR keys are often a few characters)."""
+    padded = value + "=" * (-len(value) % 4)
+    alt = b"-_" if ("-" in value or "_" in value) else None
+    try:
+        return base64.b64decode(padded, altchars=alt, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def _xor_key_vars(text: str) -> list[tuple[re.Match[str], str, str]]:
+    """Repeating-key XOR of two atob()-decoded variables: (data assignment match, decoded, key preview)."""
+    assigned: dict[str, re.Match[str]] = {}
+    for m in _ATOB_VAR_RE.finditer(text):
+        assigned.setdefault(m.group(1), m)
+    found: list[tuple[re.Match[str], str, str]] = []
+    done: set[str] = set()
+    for x in _CHARCODE_XOR_RE.finditer(text):
+        a, b = x.group(1), x.group(2)
+        if a not in assigned or b not in assigned or a == b:
+            continue
+        ra, rb = _b64_any(assigned[a].group(3)), _b64_any(assigned[b].group(3))
+        if not ra or not rb:
+            continue
+        data_name, data, key = (a, ra, rb) if len(ra) >= len(rb) else (b, rb, ra)  # key is the shorter one
+        if data_name in done:
+            continue
+        decoded = _as_text(bytes(v ^ key[i % len(key)] for i, v in enumerate(data)))
+        if decoded:
+            done.add(data_name)
+            found.append((assigned[data_name], decoded, _as_text(key) or key.hex()))
+    return found
+
+
 def _candidates(text: str) -> list[tuple[str, int, int, str, dict]]:
     """(method, offset, length, decoded, extra) for one pass over `text`."""
     out: list[tuple[str, int, int, str, dict]] = []
@@ -106,6 +143,8 @@ def _candidates(text: str) -> list[tuple[str, int, int, str, dict]]:
         spans.append((m.start(), m.end()))
         out.append((method, m.start(), m.end() - m.start(), decoded, dict(extra)))
 
+    for m, decoded, key in _xor_key_vars(text):  # before plain base64: the data alone is noise
+        add("xor_key_var", m, decoded, key=key[:64], json=decoded.lstrip()[:1] in "{[")
     for pattern in (_ATOB_RE, _B64_LITERAL_RE):
         for m in pattern.finditer(text):
             raw = _b64(m.group(2))

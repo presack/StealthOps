@@ -64,6 +64,7 @@ TOR_MAX_AGE = 60.0                 # seconds a circuit check may be reused befor
 DEFAULT_LIST_CAP = 50              # entities per page
 BULK_MAX_TARGETS = 500
 URLSCAN_RESULT_TTL = 7 * 86400    # a stored scan never changes
+CT_MASS_ISSUANCE = 50              # >50 single-certificate names under one parent = on-demand TLS noise
 URLSCAN_SCRIPT_MAX_BYTES = 1_000_000
 URLSCAN_DECODED_CAP = 20           # decoded payloads per analysed body
 URLSCAN_DECODED_CHARS = 1500
@@ -76,10 +77,12 @@ COMMON_SCRIPT_HOSTS = ("googletagmanager.com", "google-analytics.com", "gstatic.
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 BULK_WORKERS = 3                   # targets in parallel (each runs its providers in parallel)
 BULK_KEEP_JOBS = 20
+BULK_GEO_PRIORITY = ["ipinfo", "shodan", "censys", "spur", "greynoise", "abuseipdb", "virustotal", "otx"]
 BULK_DEFAULT_PROVIDERS = "virustotal,abuseipdb,greynoise,otx,ipinfo"  # = bulk.TRIAGE_PRESET_PROVIDERS
 MAX_LIST_CAP = 500
 RESULT_LIST_CAP = 10               # items per list inside provider `data` (full set is in paged entities)
 MAX_RESULT_BYTES = 40_000          # beyond this, provider data is summarized automatically
+SHRINK_EXEMPT_TOOLS = {"evidence_get", "export"}  # return a capped body / a file path on purpose
 LOW_VALUE_RRTYPES = {"SOA", "HINFO"}  # SOA serial churn, RFC 8482 HINFO answers
 DEFAULT_FETCH_BYTES = 512 * 1024
 MAX_FETCH_BYTES = 5 * 1024 * 1024
@@ -133,6 +136,76 @@ def _cap_lists(obj: Any, cap: int, path: str, truncated: dict[str, int]) -> Any:
             return items[:cap]
         return items
     return obj
+
+
+_ENVELOPE_KEYS = {"schema_version", "tool", "target", "target_type", "defanged", "route", "results", "entities",
+                  "entity_count", "warnings", "truncated", "truncated_fields", "next_offset", "quota",
+                  "generated_at", "error", "case", "skipped", "summary"}
+_BODY_KEYS = {"body", "body_text", "text", "dom", "content", "script", "decoded"}  # tools that exist to return text
+SHRINK_STRING_CHARS = 1000
+
+
+def _json_size(obj: Any) -> int:
+    return len(json.dumps(obj, default=str))
+
+
+def _cut_strings(obj: Any, limit: int, path: str, truncated: dict[str, int]) -> Any:
+    if isinstance(obj, dict):
+        return {k: v if k in _BODY_KEYS else _cut_strings(v, limit, f"{path}.{k}", truncated) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_cut_strings(v, limit, f"{path}[]", truncated) for v in obj]
+    if isinstance(obj, str) and len(obj) > limit:
+        truncated[f"{path} (chars)"] = len(obj)
+        return obj[:limit] + "..."
+    return obj
+
+
+def _shrink_to_fit(out: dict[str, Any], offset: int, limit_bytes: int = MAX_RESULT_BYTES) -> dict[str, Any]:
+    """Keep any tool result near limit_bytes: cap tool-specific lists, then long strings, then the
+    entity page (next_offset moves back, nothing is lost: page on).  Each step is reported."""
+    if _json_size(out) <= limit_bytes:
+        return out
+    before = _json_size(out)
+    truncated = out.setdefault("truncated_fields", {})
+    steps: list[str] = []
+    for key in [k for k in out if k not in _ENVELOPE_KEYS] + ["results"]:
+        capped = _cap_lists(out[key], RESULT_LIST_CAP, key, truncated)
+        if capped != out[key]:
+            out[key] = capped
+            steps.append(f"lists in {key} cut to {RESULT_LIST_CAP}")
+    if _json_size(out) > limit_bytes:
+        for key in [k for k in out if k not in _ENVELOPE_KEYS - {"results"}]:
+            out[key] = _cut_strings(out[key], SHRINK_STRING_CHARS, key, truncated)
+        steps.append(f"strings over {SHRINK_STRING_CHARS} characters shortened")
+    page = out.get("entities") or []
+    if _json_size(out) > limit_bytes and len(page) > 5:
+        while len(page) > 5 and _json_size({**out, "entities": page}) > limit_bytes:
+            page = page[: max(5, len(page) // 2)]
+        if len(page) < len(out["entities"]):
+            out["entities"] = page
+            out["next_offset"] = offset + len(page)
+            truncated["entities"] = out.get("entity_count") or len(page)
+            steps.append(f"entity page cut to {len(page)} (continue with offset={offset + len(page)})")
+    if steps:
+        out["truncated"] = True
+        out.setdefault("warnings", []).append(
+            f"result was {before // 1000} KB, shrunk to {_json_size(out) // 1000} KB: " + "; ".join(steps)
+            + ". Use a smaller limit, offset paging, or the tool's summary/fields options for the rest.")
+    return out
+
+
+# Shared customer platforms missing from the PSL's private section (each customer gets <name>.<suffix>).
+EXTRA_PLATFORM_SUFFIXES = ("edgeone.dev", "edgeone.app", "b-cdn.net", "trycloudflare.com", "ngrok-free.app",
+                           "ngrok.app", "ngrok.io", "loca.lt", "serveo.net", "glitch.me", "repl.co", "replit.app")
+
+
+def _platform_registrable(host: str) -> str | None:
+    """Customer-level registrable name on a shared platform (PSL private section + extras), else None."""
+    name = str(host or "").strip().strip(".").lower()
+    for suffix in EXTRA_PLATFORM_SUFFIXES:
+        if name.endswith("." + suffix):
+            return name[: -len(suffix) - 1].rsplit(".", 1)[-1] + "." + suffix
+    return psl.analyze(name).private_registrable
 
 
 def _summarize_payload(payload: Any) -> Any:
@@ -266,7 +339,7 @@ class StealthService:
             "target": target,
             "target_type": target_type,
             "defanged": bool(defang),
-            "route": route or {"mode": self.route_mode, "passive_only": True, "tor_verified": None, "fallback_used": False,
+            "route": dict(route) if route else {"mode": self.route_mode, "passive_only": True, "tor_verified": None, "fallback_used": False,
                                "registry_via_tor": "registry" in TOR_CATEGORIES.get(self.route_mode, frozenset())},
             "results": results,
             "entities": page,
@@ -280,6 +353,9 @@ class StealthService:
         }
         if error:
             out["error"] = error
+        if isinstance(out.get("route"), dict):
+            out["route"].setdefault("registry_via_tor",
+                                    "registry" in TOR_CATEGORIES.get(self.route_mode, frozenset()))
         out.update(extra)
         for item in all_entities:
             if isinstance(item, dict) and "tier" not in item:
@@ -296,6 +372,8 @@ class StealthService:
             out["entities"] = [dict(e, value=ent.defang(e["value"])) for e in out["entities"]]
             if out.get("target"):
                 out["target"] = ent.defang(out["target"])
+        if tool not in SHRINK_EXEMPT_TOOLS:
+            out = _shrink_to_fit(out, offset)
         return self._finish(out)
 
     def _safe(self, tool: str, target: str | None, fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -641,8 +719,17 @@ class StealthService:
                 if not field:
                     return self._envelope("urlscan_search", q, error="distinct must be 'domain', 'apex' or 'ip'")
                 groups: dict[str, dict[str, Any]] = {}
+                platform_split = 0
                 for scan in payload.get("scans") or []:
                     value = scan.get(field)
+                    if field == "apex_domain" and scan.get("domain"):
+                        # urlscan's apex uses ICANN suffixes only, so every customer of a shared
+                        # platform (*.b-cdn.net, *.pages.dev) lands in one group; the PSL's private
+                        # section gives each customer their own registrable name.
+                        own = _platform_registrable(str(scan["domain"]))
+                        if own and own != value:
+                            value = own
+                            platform_split += 1
                     if not value:
                         continue
                     g = groups.setdefault(str(value), {"value": str(value), "scans": 0, "first_scan": scan.get("time"),
@@ -657,6 +744,10 @@ class StealthService:
                 rows = sorted(groups.values(), key=lambda g: (-g["scans"], g["value"]))
                 extra["distinct"] = {"field": field, "values": len(rows), "scans_examined": len(payload.get("scans") or []),
                                      "groups": rows}
+                if platform_split:
+                    extra["distinct"]["platform_subdomains_split"] = platform_split
+                    warnings.append(f"{platform_split} scans on shared platforms (PSL private suffixes such as "
+                                    "pages.dev) were grouped per customer name, not under the platform's apex")
                 warnings.append(f"distinct {field}s over this page only ({len(payload.get('scans') or [])} scans): "
                                 "use limit=100 and page with the cursor to cover more")
             if payload.get("total") == 10000:
@@ -672,7 +763,7 @@ class StealthService:
     # ------------------------------------------------------------ evidence store
 
     _LOCAL_ROUTE = {"mode": "local", "passive_only": True, "tor_verified": None, "fallback_used": False,
-                    "network": "none: reads the local evidence store"}
+                    "network": "none: local store only (evidence / cases)"}
 
     def evidence_list(self, query: str | None = None, since: str | None = None, limit: int = 50,
                       offset: int = 0) -> dict[str, Any]:
@@ -768,9 +859,11 @@ class StealthService:
         return int(datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc).timestamp())
 
     def _pivot_fetch(self, source: str, kind: str, value: str, max_results: int, since: int | None,
-                     fresh: bool, call: Callable[[str], dict[str, Any]]) -> tuple[dict[str, Any], str | None]:
+                     fresh: bool, call: Callable[[str], dict[str, Any]],
+                     first_since: int | None = None) -> tuple[dict[str, Any], str | None]:
         # cache.py lower-cases keys; hex keeps case-sensitive values (TXT tokens) distinct
-        cache_key = f"{source}\x1f{kind}\x1f{value.encode('utf-8').hex()}\x1f{max_results}\x1f{since or ''}"
+        cache_key = (f"{source}\x1f{kind}\x1f{value.encode('utf-8').hex()}\x1f{max_results}\x1f{since or ''}"
+                     f"\x1f{first_since or ''}")
         hit = None if fresh else cache.get(cache_key, "pivot:search")
         if hit:
             payload, fetched = hit
@@ -781,18 +874,19 @@ class StealthService:
         return payload, None
 
     def _pivot_one(self, source: str, kind: str, value: str, max_results: int, since: int | None,
-                   fresh: bool) -> tuple[dict[str, Any], str | None]:
+                   fresh: bool, first_since: int | None = None) -> tuple[dict[str, Any], str | None]:
         from enrichment.providers import dnsdb, securitytrails, viewdns
         if source == "dnsdb":
             return self._pivot_fetch(source, kind, value, max_results, since, fresh,
-                                     lambda key: dnsdb.value_search(kind, value, key, max_results, since))
+                                     lambda key: dnsdb.value_search(kind, value, key, max_results, since, first_since),
+                                     first_since)
         if source == "viewdns":
             return self._pivot_fetch(source, kind, value, max_results, None, fresh,
                                      lambda key: viewdns.reverse(kind, value, key))
         return self._pivot_fetch(source, kind, value, max_results, None, fresh,
                                  lambda key: securitytrails.domain_search(kind, value, key))
 
-    def _pivot_envelope(self, tool: str, kind: str, query: str, results: dict[str, Any],
+    def _pivot_envelope(self, tool: str, query: str, kind: str, results: dict[str, Any],
                         per_value: dict[str, dict[str, dict[str, Any]]], relation: str, warnings: list[str],
                         skipped: list[dict[str, Any]], limit: int, offset: int, defang: bool,
                         intersect: bool, extra: dict[str, Any]) -> dict[str, Any]:
@@ -812,6 +906,11 @@ class StealthService:
                     item["weak_alone"] = True
                 found.append(item)
         entities = ent.dedupe(found)
+        shared_reason = extra.pop("_shared_noise", None)
+        if shared_reason:
+            for item in entities:
+                item.setdefault("noise", "shared_host")
+                item.setdefault("noise_reason", shared_reason)
         noise.tag_known_noise(entities)
         entities.sort(key=lambda e: str(e.get("last_seen") or ""), reverse=True)  # most recent first
         entities.sort(key=lambda e: 1 if e.get("noise") else 0)  # stable: noise last
@@ -823,6 +922,7 @@ class StealthService:
     def reverse_lookup(self, kind: str, query: str | list[str], limit: int = 50, offset: int = 0,
                        sources: list[str] | str | None = None, seen_after: str | None = None,
                        max_results: int = 2000, defang: bool = False, fresh: bool = False,
+                       first_seen_after: str | None = None,
                        _tool: str = "reverse_lookup") -> dict[str, Any]:
         """Domains sharing a nameserver (or NS pair/set), MX host, or registrant value."""
         def run() -> dict[str, Any]:
@@ -833,6 +933,7 @@ class StealthService:
             warnings: list[str] = []
             try:
                 since = self._since_epoch(seen_after)
+                first_since = self._since_epoch(first_seen_after)
             except ValueError as exc:
                 return self._envelope(_tool, str(query), error=str(exc))
             if k == "whois":
@@ -858,12 +959,29 @@ class StealthService:
             cap_rows = max(1, min(int(max_results or 2000), 10000))
             results: dict[str, Any] = {}
             per_value: dict[str, dict[str, dict[str, Any]]] = {v: {} for v in values}
+            limit_hits: dict[str, list[str]] = {}
+
+            def fetch(source: str, value: str, fs: int | None) -> tuple[dict[str, Any], str | None]:
+                return self._pivot_one(source, k, value, cap_rows, since, fresh, fs if source == "dnsdb" else None)
+
+            # A busy NS/MX pair overflows the row limit on each name, so the intersection of two
+            # truncated lists misses real matches.  DNSDB can instead return only names FIRST
+            # delegated after a date (time_first_after): far fewer rows, and new actor domains
+            # are exactly those.  Used when asked, or automatically when a pair overflows.
+            strategy = "first_seen_after" if first_since else "seen_after" if since else "all"
+            if (k in ("ns", "mx") and len(values) > 1 and not first_since and since and "dnsdb" in chosen):
+                probe = [fetch("dnsdb", v, None)[0] for v in values]
+                if any(p.get("limit_hit") for p in probe if not p.get("error")):
+                    first_since, strategy = since, "first_seen_after (auto: the pair overflowed the row limit)"
+                    warnings.append(f"the pair overflowed {cap_rows} rows per name; switched to domains FIRST "
+                                    f"delegated to it after {seen_after} (time_first_after), which finds newly "
+                                    "set-up domains completely but misses older ones that moved onto the pair")
             for source in chosen:
                 per_source: list[dict[str, Any]] = []
                 errors = []
                 cached_at = None
                 for value in values:
-                    payload, cached_at = self._pivot_one(source, k, value, cap_rows, since, fresh)
+                    payload, cached_at = fetch(source, value, first_since)
                     if payload.get("error"):
                         errors.append(f"{value}: {payload['error']}")
                         if payload["error"] == "budget_exhausted":
@@ -877,9 +995,10 @@ class StealthService:
                             if payload.get(kk) is not None}
                     per_source.append({"value": value, "domains_returned": len(payload.get("domains") or []), **meta})
                     if payload.get("limit_hit"):
+                        limit_hits.setdefault(source, []).append(value)
                         warnings.append(f"{source} {value}: stopped at {cap_rows} rows; raise max_results (up to 10000) "
-                                        "or set seen_after" + ("; the intersection may be incomplete"
-                                                               if len(values) > 1 else ""))
+                                        "or set seen_after / first_seen_after" + (
+                                            "; the intersection may be incomplete" if len(values) > 1 else ""))
                     if (payload.get("total_pages") or 0) > 1:
                         warnings.append(f"{source} {value}: page 1 of {payload['total_pages']} "
                                         f"({payload.get('total')} domains); this value is very common")
@@ -894,7 +1013,15 @@ class StealthService:
             relation = {"ns": "shares nameserver" + ("s " if intersect else " ") + label,
                         "mx": "shares MX host" + ("s " if intersect else " ") + label,
                         "whois": f"same registrant value: {label}"}[k]
-            extra: dict[str, Any] = {"kind": k, "values": values}
+            extra: dict[str, Any] = {"kind": k, "values": values, "strategy": strategy,
+                                     "complete": not limit_hits}
+            if limit_hits and intersect:
+                warnings.insert(0, "INCOMPLETE: a name in the set hit the row limit, so domain_count is a lower "
+                                "bound and real matches can be missing. This pair is too busy for a plain "
+                                "intersection: pass first_seen_after=<date> (domains first delegated after it) or a "
+                                "narrower seen_after.")
+            if k in ("ns", "mx") and pivots.shared_host_is_noise(k, values):
+                extra["_shared_noise"] = "results of a reverse lookup on a shared provider host (see warnings)"
             if intersect:
                 extra["intersection"] = True
                 warnings.append("domains matching ALL given hosts; a shared NS/MX pair is weak alone (providers "
@@ -1132,7 +1259,8 @@ class StealthService:
         return out, None
 
     def baseline_check(self, name_pattern: str, asn: str | int | None = None, n: int = 20,
-                       observed: str | float | None = None, seen_after: str | None = None) -> dict[str, Any]:
+                       observed: str | float | None = None, seen_after: str | None = None,
+                       max_queries: int | None = None, observed_basis: str = "all_ips") -> dict[str, Any]:
         """How often does a recurring name appear on random IPs (same ASN or global)?  Reverse passive
         DNS (DNSDB) on a random sample; compares with the rate seen on the investigation set."""
         def run() -> dict[str, Any]:
@@ -1150,6 +1278,11 @@ class StealthService:
             if asn_clean is not None and not asn_clean.isdigit():
                 return self._envelope("baseline_check", name_pattern, error="asn must be a number like 13335 or AS13335")
             size = max(5, min(int(n or 20), 50))
+            basis = str(observed_basis or "all_ips").lower()
+            if basis not in ("all_ips", "ips_with_dns_data"):
+                return self._envelope("baseline_check", name_pattern,
+                                      error="observed_basis: 'all_ips' (your hits / all your IPs) or "
+                                            "'ips_with_dns_data' (your hits / your IPs that had any passive DNS)")
             obs_rate, obs_text = None, None
             if observed not in (None, ""):
                 m = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", str(observed))
@@ -1163,7 +1296,8 @@ class StealthService:
             sampled: list[dict[str, Any]] = []
             errors: list[str] = []
             tries = 0
-            max_tries = size * (8 if not asn_clean else 3)
+            # Each sampled IP is one DNSDB query; global samples need many tries to find IPs with data.
+            max_tries = max(1, min(int(max_queries), 400)) if max_queries else size * (8 if not asn_clean else 3)
             while sum(1 for s in sampled if s["names"]) < size and tries < max_tries:
                 batch, err = self._sample_ips(asn_clean, min(size, max_tries - tries), rng)
                 if err:
@@ -1181,9 +1315,12 @@ class StealthService:
             with_data = [s for s in sampled if s["names"]]
             hits = [{"ip": s["ip"], "names": [x for x in s["names"] if match(x)][:5]} for s in with_data]
             hits = [h for h in hits if h["names"]]
-            bg = len(hits) / len(with_data) if with_data else None
+            bg_data = len(hits) / len(with_data) if with_data else None
+            bg_all = len(hits) / len(sampled) if sampled else None
+            # Compare like with like: the observed rate's denominator decides which background rate.
+            bg = bg_all if basis == "all_ips" else bg_data
             verdict, why = "inconclusive", ""
-            if not with_data:
+            if not with_data or bg is None:
                 why = "no sampled IP had passive-DNS data"
             elif obs_rate is not None:
                 if hits and obs_rate <= 2 * bg:
@@ -1194,11 +1331,11 @@ class StealthService:
                     verdict, why = "above_background", "observed rate is over 3x the random-IP rate"
                 else:
                     why = "rates too close or sample too small: raise n"
-            elif hits and bg >= 0.05:
+            elif hits and (bg_data or 0) >= 0.05:
                 verdict, why = "likely_noise", "the name appears on 5% or more of random IPs"
             elif not hits:
                 verdict, why = "not_seen_on_random_ips", f"0 of {len(with_data)} random IPs with DNS data matched"
-            warnings = []
+            warnings = [f"spent {tries} DNSDB queries (one per sampled IP; cap {max_tries}, set max_queries)"]
             if errors:
                 warnings.append(f"{len(errors)} DNSDB lookups failed (first: {errors[0]})")
             if len(with_data) < size:
@@ -1216,7 +1353,11 @@ class StealthService:
                 baseline={"pattern": name_pattern, "scope": f"AS{asn_clean}" if asn_clean else "global",
                           "ips_tried": tries, "ips_with_dns_data": len(with_data), "matching_ips": len(hits),
                           "background_rate": round(bg, 4) if bg is not None else None,
-                          "observed": obs_text, "observed_rate": round(obs_rate, 4) if obs_rate is not None else None,
+                          "background_rate_all_ips": round(bg_all, 4) if bg_all is not None else None,
+                          "background_rate_ips_with_dns_data": round(bg_data, 4) if bg_data is not None else None,
+                          "observed": obs_text, "observed_basis": basis,
+                          "observed_rate": round(obs_rate, 4) if obs_rate is not None else None,
+                          "dnsdb_queries": tries, "max_queries": max_tries,
                           "verdict": verdict, "reason": why, "examples": hits[:10],
                           "seen_after": seen_after})
         return self._safe("baseline_check", name_pattern, run)
@@ -1249,13 +1390,27 @@ class StealthService:
                 return self._envelope("ct_search", host, target_type="domain", error=error,
                                       warnings=["crt.sh is often slow or overloaded: retry later"])
             found: list[dict[str, Any]] = []
+            children: dict[str, int] = {}
+            for item in payload.get("names") or []:
+                parent = item["name"].lstrip("*.").split(".", 1)[-1]
+                children[parent] = children.get(parent, 0) + 1
+            mass = 0
             for item in payload.get("names") or []:
                 name = item["name"].lstrip("*.")
-                found.append(ent._entity("domain", name, "crtsh",
-                                         "wildcard name in a CT-logged certificate" if item["name"].startswith("*.")
-                                         else "name in a CT-logged certificate", first_seen=item.get("first_seen"),
-                                         last_seen=item.get("last_seen"),
-                                         link=f"https://crt.sh/?id={item.get('last_cert_id')}"))
+                e = ent._entity("domain", name, "crtsh",
+                                "wildcard name in a CT-logged certificate" if item["name"].startswith("*.")
+                                else "name in a CT-logged certificate", first_seen=item.get("first_seen"),
+                                last_seen=item.get("last_seen"), link=f"https://crt.sh/?id={item.get('last_cert_id')}")
+                parent = name.split(".", 1)[-1] if "." in name else name
+                label = name.split(".", 1)[0]
+                if not item["name"].startswith("*.") and name != host and (
+                        (children.get(parent, 0) > CT_MASS_ISSUANCE and (item.get("certificates") or 0) <= 1)
+                        or noise.looks_random(label)):
+                    e["noise"] = "ct_mass_issuance"
+                    e["noise_reason"] = (f"one of {children.get(parent, 0)} names with their own certificate under "
+                                         f"{parent}: on-demand TLS answering scanner-chosen labels, not real hosts")
+                    mass += 1
+                found.append(e)
             shared = 0
             for item in payload.get("co_certificate_names") or []:
                 e = ent._entity("domain", item["name"].lstrip("*."), "crtsh", f"shares a certificate with {host}",
@@ -1269,6 +1424,10 @@ class StealthService:
             entities = noise.tag_entities(ent.dedupe(found), host, {})
             warnings = ["certificate dates are validity windows (not_before..not_after), not DNS observations; "
                         "a name in a certificate may never have resolved"]
+            if mass:
+                warnings.append(f"{mass} names look like on-demand certificates for scanner-chosen or random labels "
+                                "(tagged ct_mass_issuance, tier context, kept out of exports); names on two or more "
+                                "certificates were kept as real hosts")
             if payload.get("co_certificate_names"):
                 warnings.append(f"{len(payload['co_certificate_names'])} names outside {host} share certificates with "
                                 "it: a strong link when the certificate is the operator's own, noise when a CDN or "
@@ -1405,13 +1564,16 @@ class StealthService:
                 cached_at = _iso(fetched)
             else:
                 payload = self._keyed_call("urlscan", lambda key: self._urlscan_collect(u, key, dom, scripts, n_scripts))
-                if not payload.get("error"):
-                    cache.put(cache_key, "urlscan:result", payload)
+                cache_failed = None
+                if not payload.get("error") and not cache.put(cache_key, "urlscan:result", payload):
+                    cache_failed = cache.last_error
             error = payload.get("error")
             if error:
                 return self._envelope("urlscan_result", u, error=f"urlscan: {error}",
                                       quota={"urlscan": budget.snapshot("urlscan")})
             warnings: list[str] = [f"urlscan: {k}: {v}" for k, v in (payload.get("partial_errors") or {}).items()]
+            if not hit and cache_failed:
+                warnings.append(f"result could not be cached ({cache_failed}): a repeat call will fetch again")
             page = payload.get("page") or {}
             verdict = payload.get("verdict") or {}
             src = "urlscan"
@@ -1541,18 +1703,33 @@ class StealthService:
             row["error"] = str(out["error"])[:200]
         verdicts: dict[str, str] = {}
         errors: dict[str, str] = {}
-        for p, entry in (out.get("results") or {}).items():
+        results = out.get("results") or {}
+        for p, entry in results.items():
             data = entry.get("data") if isinstance(entry.get("data"), dict) else {}
             if entry.get("error"):
                 errors[p] = str(entry["error"])[:120]
                 continue
             verdicts[p] = str(data.get("summary") or "ok")[:200]
-            for field, keys in (("asn", ("asn", "otx_asn")), ("org", ("org", "organization", "as_owner", "isp")),
-                                ("country", ("country", "country_code", "otx_country_code"))):
-                if field not in row:
-                    value = next((data[k] for k in keys if data.get(k) not in (None, "", [])), None)
-                    if value is not None and not isinstance(value, (dict, list)):
-                        row[field] = value
+        # Network facts from the providers that measure them, best first: geolocation
+        # (ipinfo, Shodan) before registration data (VirusTotal's country is the RIR
+        # registration country), and OTX last (it returns "ASNone" for unknown ASNs).
+        order = sorted(results, key=lambda p: BULK_GEO_PRIORITY.index(p) if p in BULK_GEO_PRIORITY else 50)
+        for field, keys in (("asn", ("asn", "otx_asn")), ("org", ("org", "organization", "as_owner", "isp")),
+                            ("country", ("country", "country_code", "otx_country_code"))):
+            for p in order:
+                entry = results[p]
+                data = entry.get("data") if isinstance(entry.get("data"), dict) and not entry.get("error") else {}
+                value = next((data[k] for k in keys if data.get(k) not in (None, "", [])), None)
+                if value is None or isinstance(value, (dict, list)):
+                    continue
+                if field == "asn":
+                    m = re.match(r"(?i)^\s*(?:AS)?(\d{1,10})\b", str(value))
+                    if not m:
+                        continue  # "ASNone", names without a number
+                    value = f"AS{m.group(1)}"
+                row[field] = value
+                row[f"{field}_source"] = p
+                break
         row["verdicts"] = verdicts
         if errors:
             row["errors"] = errors
@@ -1706,6 +1883,13 @@ class StealthService:
         if not done:
             warnings.append(f"job still running ({progress['done']}/{progress['total']}): call bulk_status"
                             f"(job_id=\"{job['id']}\") again; rows so far are included")
+        failed: dict[str, list[str]] = {}
+        for r in rows:
+            for p, err in (r.get("errors") or {}).items():
+                failed.setdefault(p, []).append(err)
+        for p, errs in sorted(failed.items()):
+            warnings.append(f"{p} failed on {len(errs)} of {len(rows)} targets (first: {errs[0]}); the budget plan "
+                            "can't see provider-side caps, so re-run later or drop it")
         shared = sum(1 for m in merged if m["target_count"] > 1 and not m.get("noise") and m["type"] != "asn")
         if shared:
             warnings.append(f"{shared} entities are shared by more than one target (listed first): check noise "
@@ -1745,6 +1929,16 @@ class StealthService:
             extra: dict[str, Any] = dict(_extra or {})
             if "html_hash" in q:
                 warnings.append(self._HTML_HASH_CAVEAT)
+            fp_meta = (_extra or {}).get("fingerprint") or {}
+            m_title = re.search(r'http\.title:"([^"]*)"', q)
+            m_hash = re.search(r"http\.title_hash:(-?\d+)", q)
+            generic = (fp_meta.get("generic_title")
+                       or (fingerprints.generic_title(m_title.group(1)) if m_title else None)
+                       or (fingerprints.generic_title(fingerprints.generic_title_for_hash(m_hash.group(1)))
+                           if m_hash and fingerprints.generic_title_for_hash(m_hash.group(1)) else None))
+            if generic:
+                warnings.append(f"{generic}: matches are mostly unrelated hosts; add a second filter (port, org, "
+                                "favicon, html) before treating hits as the same operator")
             key_q = q.encode("utf-8").hex()
             hit = None if fresh else cache.get(f"{key_q}\x1f{facets or ''}", "shodan:count")
             if hit:
@@ -1815,6 +2009,11 @@ class StealthService:
             quota = {"shodan_search": budget.snapshot("shodan_search")}
             if info.get("query_credits") is not None:
                 quota["shodan_account"] = {"plan": info.get("plan"), "query_credits_left": info.get("query_credits")}
+                limit = (budget.limits_for("shodan_search") or {}).get("month")
+                if limit and int(info.get("query_credits") or 0) > 2 * limit:
+                    warnings.append(f"your Shodan plan ({info.get('plan')}) has {info.get('query_credits')} query "
+                                    f"credits, but StealthOps budgets {limit}/month (the dev-plan default): set "
+                                    f"STEALTHOPS_BUDGET_SHODAN_SEARCH=month=<n> to use more")
             return self._envelope(_tool, q, target_type="query", results=results, entities=entities,
                                   warnings=warnings, defang=defang, quota=quota, cap=MAX_LIST_CAP,
                                   result_cap=100, **extra)
@@ -1854,24 +2053,38 @@ class StealthService:
             found: list[dict[str, Any]] = []
             for port, spans in (payload.get("ports") or {}).items():
                 for span in spans:
+                    error_page = int(span.get("status") or 0) >= 400
                     for kind, field in (("title_hash", "title_hash"), ("favicon", "favicon_hash"),
                                         ("html_hash", "html_hash"), ("jarm", "jarm"), ("cert_sha256", "cert_sha256")):
                         value = span.get(field)
                         if value in (None, "") or (kind == "jarm" and set(str(value)) == {"0"}):
                             continue
+                        if error_page and kind in ("title_hash", "html_hash"):
+                            continue  # stock error pages (404/403) match every server of that kind
                         try:
                             q = fingerprints.shodan_query(kind, value)
                         except ValueError:
                             continue
-                        if q not in seen:
-                            seen.add(q)
-                            queries.append({"query": q, "port": port, "first_seen": span.get("first_seen"),
-                                            "last_seen": span.get("last_seen"),
-                                            **({"title": span["title"]} if span.get("title") else {})})
+                        if q in seen:
+                            continue
+                        seen.add(q)
+                        strength = "strong"
+                        if kind == "title_hash":
+                            generic = fingerprints.generic_title(span.get("title"))
+                            strength = f"weak: {generic}" if generic else "strong for a distinctive title"
+                        elif kind == "html_hash":
+                            strength = ("weak: changes with any per-install or per-visit value; confirm it repeats "
+                                        "on a second host before relying on it")
+                        elif kind == "jarm":
+                            strength = "weak alone: shared by every host on the same TLS stack"
+                        queries.append({"query": q, "port": port, "strength": strength,
+                                        "first_seen": span.get("first_seen"), "last_seen": span.get("last_seen"),
+                                        **({"title": span["title"]} if span.get("title") else {})})
                     if span.get("cert_cn") and ent.classify(str(span["cert_cn"]).lstrip("*.")) == "domain":
                         found.append(ent._entity("domain", str(span["cert_cn"]).lstrip("*."), "shodan",
                                                  f"TLS certificate CN on {port}", first_seen=span.get("first_seen"),
                                                  last_seen=span.get("last_seen")))
+            queries.sort(key=lambda x: 0 if x["strength"].startswith("strong") else 1)
             for name in payload.get("hostnames") or []:
                 if ent.classify(str(name)) == "domain":
                     found.append(ent._entity("domain", str(name), "shodan", "Shodan hostname"))
@@ -1912,6 +2125,10 @@ class StealthService:
                                           error="no such file in the evidence store (use the body sha256 from "
                                                 "evidence_list; save it first with asset_hash(save_evidence=true))")
                 if k == "favicon":
+                    if not fingerprints.is_image(body):
+                        return self._envelope("fingerprint_search", evidence_sha256,
+                                              error="the stored file is not an image (an error page?): no favicon "
+                                                    "hash; take the hash from shodan_history instead")
                     v = fingerprints.favicon_hash(body)
                 elif k == "html_hash":
                     v = fingerprints.html_hash(body)
@@ -1929,6 +2146,11 @@ class StealthService:
             except ValueError as exc:
                 return self._envelope("fingerprint_search", str(v), error=str(exc))
             extra: dict[str, Any] = {"fingerprint": {"kind": k, "value": v, **computed}}
+            if k == "title_hash":
+                known = fingerprints.generic_title_for_hash(v)
+                why = fingerprints.generic_title(computed.get("title") or known) if (computed.get("title") or known) else None
+                if why:
+                    extra["fingerprint"]["generic_title"] = why
             return self.shodan_search(q, page=page, count_only=count_only, fresh=fresh,
                                       _tool="fingerprint_search", _extra=extra)
         return self._safe("fingerprint_search", str(value or evidence_sha256), run)
@@ -2406,13 +2628,17 @@ class StealthService:
                     "content_type": resp.headers.get("content-type", ""), "sha256": got["sha256"],
                     "size": got["size"], "truncated": got["truncated"],
                     "sha256_scope": "first size bytes (truncated)" if got["truncated"] else "full content"}
-            ctype_l = data["content_type"].lower()
-            if not got["truncated"] and ("image" in ctype_l or "icon" in ctype_l or urlparse(clean).path.lower().endswith(
-                    (".ico", ".png", ".svg", ".gif", ".jpg", ".jpeg", ".webp"))):
+            warnings: list[str] = []
+            looks_icon = urlparse(clean).path.lower().endswith((".ico", ".png", ".svg", ".gif", ".jpg", ".jpeg", ".webp"))
+            if not got["truncated"] and resp.status_code == 200 and fingerprints.is_image(got["body"]):
                 fav = fingerprints.favicon_hash(got["body"])
                 data["favicon_hash"] = fav
                 data["shodan_query"] = fingerprints.shodan_query("favicon", fav)
-            warnings: list[str] = []
+            elif looks_icon or "image" in data["content_type"].lower():
+                data["favicon_hash_refused"] = (f"HTTP {resp.status_code}, {data['content_type'] or 'no content type'}: "
+                                                "not an image, so no favicon hash (an error page's hash would be a "
+                                                "false pivot)")
+                warnings.append(data["favicon_hash_refused"])
             if save_evidence:
                 data["evidence"] = self._save_evidence("asset_hash", clean, got, data, warnings)
             return self._envelope("asset_hash", clean, target_type="url",

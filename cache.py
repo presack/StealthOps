@@ -78,8 +78,12 @@ def get(target: str, scope: str, ttl: int = _TTL_DEFAULT) -> tuple[dict, int] | 
         return None
 
 
-def put(target: str, scope: str, payload: dict) -> None:
-    """Store payload for (target, scope). Silently swallows errors."""
+last_error: str | None = None
+
+
+def put(target: str, scope: str, payload: dict) -> bool:
+    """Store payload for (target, scope). Never raises; False (and last_error) on failure."""
+    global last_error
     key = _cache_key(target, scope)
     try:
         conn = _open()
@@ -87,13 +91,15 @@ def put(target: str, scope: str, payload: dict) -> None:
             conn.execute(
                 "INSERT OR REPLACE INTO result_cache "
                 "(key, target, scope, payload, fetched_at) VALUES (?, ?, ?, ?, ?)",
-                (key, target.lower(), scope, json.dumps(payload), int(time.time())),
+                (key, target.lower(), scope, json.dumps(payload, default=str), int(time.time())),
             )
             conn.commit()
         finally:
             conn.close()
-    except Exception:
-        pass
+        return True
+    except Exception as exc:
+        last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        return False
 
 
 def sweep() -> None:
