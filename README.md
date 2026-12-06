@@ -288,6 +288,7 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 | `shodan_search` | Shodan search with the total/facets from the free count endpoint first; a page of results spends 1 query credit (budgeted, reported) | Shodan only |
 | `shodan_history` | Per-port banner timeline for an IP (title, hashes, server, cert, first/last seen) plus ready-made pivot queries; free | Shodan only |
 | `fingerprint_search` | Hosts sharing a favicon, title/HTML/header/DOM hash, JARM or certificate; favicon/title/HTML hashes can be computed from files in the evidence store | Shodan only |
+| `urlscan_result` | Reads a stored urlscan.io scan: verdict, redirects, contacted/linked hosts, form fields, plus trackers, indicators and statically decoded inline payloads from the stored page, DOM and scripts (nothing executed) | urlscan.io only |
 | `bulk_lookup` / `bulk_status` | Passive triage of up to 500 targets as a job: budget planned up front (refuse or trim), one compact row per target, shared /24 networks, entities ranked by how many targets they connect | third-party providers only |
 | `evidence_list` / `evidence_get` | List and read records in the local evidence store (URL, time, Tor exit, headers, flags, hashes); text bodies only, capped; binary returns its hash | none (local files) |
 | `vt_relations` | VirusTotal relationships: for a domain/IP, files that contact it, were downloaded from it or contain it; for a file hash, contacted domains/IPs/URLs, download URLs, parent and dropped files (premium key). Paged with a cursor | VirusTotal only |
@@ -411,6 +412,7 @@ bash ./scripts/build-linux.sh    # Linux binary → dist/linux/stealthops (run i
 
 Full notes are on the [releases page](https://github.com/presack/StealthOps/releases).
 
+- **v1.1.34**: `urlscan_result` MCP tool with a safe static decoder (`decode.py`: base64/atob, fromCharCode, escape runs, XOR arrays, single-byte XOR); decoded indicators are marked `extracted_from: decoded_inline_payload`.
 - **v1.1.33**: `bulk_lookup` / `bulk_status` MCP tools: bulk triage with an up-front budget plan, background jobs, per-target rows, shared networks and cross-target entities.
 - **v1.1.32**: `shodan_search`, `shodan_history`, `fingerprint_search` MCP tools; Shodan-compatible favicon/title/HTML hashes in `active_fetch` and `asset_hash` results; Shodan search credits budgeted (default 100/month).
 - **v1.1.31**: `reverse_lookup` (NS/NS-pair, MX, WHOIS) and `record_search` (TXT verification tokens, exact and variants) MCP tools, with noise warnings for shared hosts and refusal of per-domain privacy values.

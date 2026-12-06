@@ -35,7 +35,7 @@ StealthOps: privacy-hardened infrastructure OSINT (domains, IPs, URLs, ASNs).
 
 Rules this server enforces:
 - Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, reverse_lookup,
-  record_search, shodan_search, shodan_history, fingerprint_search, bulk_lookup, bulk_status,
+  record_search, shodan_search, shodan_history, fingerprint_search, bulk_lookup, bulk_status, urlscan_result,
   list_providers) use
   third-party data only and never contact the target or its nameservers. evidence_list / evidence_get
   read the local evidence store and use no network.
@@ -254,6 +254,22 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         Shodan-compatible hash is computed locally. Same credit rules as shodan_search."""
         return await call(service.fingerprint_search, kind, value=value, evidence_sha256=evidence_sha256,
                           page=page, count_only=count_only, fresh=fresh)
+
+    @server.tool(annotations=passive)
+    async def urlscan_result(uuid: str, dom: bool = True, scripts: bool = True, max_scripts: int = 10,
+                             fresh: bool = False, defang: bool = False, offset: int = 0,
+                             limit: int = 50) -> dict[str, Any]:
+        """Read an existing urlscan.io scan by uuid (or result URL) from urlscan's stored copy; the
+        site is never contacted. Returns page/IP/ASN/TLS, verdict and brands, redirect chain,
+        contacted domains/IPs, linked domains, form input names/types, technologies, console
+        messages, and an analysis of the stored main document, rendered DOM and up to max_scripts
+        scripts (site scripts first; common CDN/analytics libraries skipped): trackers, contacts,
+        indicators (URLs referenced but never contacted during the scan are called out),
+        obfuscation flags, Shodan title/html hashes, and inline payloads decoded statically
+        (atob/base64, fromCharCode, escapes, XOR; nothing is executed) whose indicators carry
+        extracted_from=decoded_inline_payload. Find scans with urlscan_search."""
+        return await call(service.urlscan_result, uuid, dom=dom, scripts=scripts, max_scripts=max_scripts,
+                          fresh=fresh, defang=defang, offset=offset, limit=limit)
 
     @server.tool(annotations=passive)
     async def bulk_lookup(targets: list[str], providers: list[str] | None = None, on_budget: str = "refuse",

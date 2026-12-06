@@ -166,3 +166,106 @@ def run(target: str, key: str) -> dict[str, Any]:
 def summary(payload: dict[str, Any]) -> str:
     count = payload.get("result_count") or 0
     return f"urlscan results={count}"
+
+
+# ---------------------------------------------------------------------------
+# Stored scan results (v1.1.34).  Everything here reads urlscan.io's copy of
+# an existing scan: the scanned site is never contacted.  Verified live
+# 2026-12-05: /api/v1/result/<uuid>/ (JSON), /dom/<uuid>/ (rendered DOM,
+# text/plain), /responses/<sha256>/ (stored response body).
+# ---------------------------------------------------------------------------
+RESULT_URL = "https://urlscan.io/api/v1/result/{}/"
+DOM_URL = "https://urlscan.io/dom/{}/"
+BODY_URL = "https://urlscan.io/responses/{}/"
+RESULT_TIMEOUT = (6, 30)
+
+
+def _fetch(url: str, key: str, max_bytes: int | None = None) -> tuple[Any, str | None]:
+    try:
+        r = requests.get(url, headers={"API-Key": key}, timeout=RESULT_TIMEOUT, stream=max_bytes is not None)
+    except requests.RequestException as exc:
+        return None, f"urlscan: {type(exc).__name__}"
+    if r.status_code == 404:
+        return None, "not_found"
+    if r.status_code >= 400:
+        return None, short_http_error(r)
+    if max_bytes is None:
+        try:
+            return r.json(), None
+        except ValueError:
+            return None, "invalid_json"
+    data = bytearray()
+    for chunk in r.iter_content(65536):
+        data.extend(chunk)
+        if len(data) > max_bytes:
+            r.close()
+            return bytes(data[:max_bytes]), "truncated"
+    return bytes(data), None
+
+
+def dom(uuid: str, key: str, max_bytes: int = 2_000_000) -> tuple[bytes | None, str | None]:
+    return _fetch(DOM_URL.format(uuid), key, max_bytes)
+
+
+def response_body(sha256: str, key: str, max_bytes: int = 1_000_000) -> tuple[bytes | None, str | None]:
+    return _fetch(BODY_URL.format(sha256), key, max_bytes)
+
+
+def _d(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _l(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def result(uuid: str, key: str) -> dict[str, Any]:
+    """Parsed scan result: page, verdicts, lists, requests, redirects, forms, links."""
+    raw, error = _fetch(RESULT_URL.format(uuid), key)
+    if error:
+        if error == "not_found":
+            error = "scan_not_found (wrong uuid, deleted, private to another team, or still processing)"
+        return {"source": "urlscan", "uuid": uuid, "error": error}
+    j = _d(raw)
+    task, page, data, lists, verdicts = (_d(j.get(k)) for k in ("task", "page", "data", "lists", "verdicts"))
+    overall = _d(verdicts.get("overall"))
+    requests_out: list[dict[str, Any]] = []
+    for rq in _l(data.get("requests")):
+        req, resp = _d(_d(rq).get("request")), _d(_d(rq).get("response"))
+        inner_req, inner_resp = _d(req.get("request")), _d(resp.get("response"))
+        requests_out.append({k: v for k, v in {
+            "url": inner_req.get("url"), "method": inner_req.get("method"), "type": req.get("type"),
+            "status": inner_resp.get("status"), "mime": inner_resp.get("mimeType"),
+            "ip": inner_resp.get("remoteIPAddress"), "asn": _d(resp.get("asn")).get("asn"),
+            "size": resp.get("size"), "sha256": resp.get("hash"),
+        }.items() if v not in (None, "")})
+    first = _d(_l(data.get("requests"))[0]) if _l(data.get("requests")) else {}
+    redirect_chain = [_d(_d(h).get("request")).get("url") for h in _l(first.get("requests"))]
+    redirect_chain = [u for u in redirect_chain if u]
+    certs = [{"subject": c.get("subjectName"), "issuer": c.get("issuer"), "valid_from": c.get("validFrom"),
+              "valid_to": c.get("validTo")} for c in map(_d, _l(lists.get("certificates")))]
+    return {
+        "source": "urlscan", "uuid": uuid,
+        "scan": {"time": task.get("time"), "submitted_url": task.get("url"), "visibility": task.get("visibility"),
+                 "method": task.get("method"), "tags": task.get("tags") or [],
+                 "report": task.get("reportURL") or f"https://urlscan.io/result/{uuid}/",
+                 "screenshot": task.get("screenshotURL") or f"https://urlscan.io/screenshots/{uuid}.png"},
+        "page": {k: page.get(k) for k in ("url", "domain", "apexDomain", "ip", "asn", "asnname", "country", "server",
+                                          "status", "title", "mimeType", "domainAgeDays", "apexDomainAgeDays",
+                                          "tlsIssuer", "tlsValidDays", "tlsAgeDays") if page.get(k) not in (None, "")},
+        "verdict": {"score": overall.get("score"), "malicious": overall.get("malicious"),
+                    "categories": overall.get("categories") or [], "brands": overall.get("brands") or [],
+                    "tags": overall.get("tags") or [],
+                    "engines_malicious": _d(verdicts.get("engines")).get("maliciousTotal"),
+                    "community_malicious": _d(verdicts.get("community")).get("votesMalicious")},
+        "redirect_chain": redirect_chain,
+        "domains": _l(lists.get("domains")), "ips": _l(lists.get("ips")), "link_domains": _l(lists.get("linkDomains")),
+        "urls": _l(lists.get("urls")), "asns": _l(lists.get("asns")), "certificates": certs,
+        "resource_hashes": len(_l(lists.get("hashes"))),
+        "requests": requests_out,
+        "links": [{"href": _d(x).get("href"), "text": str(_d(x).get("text") or "")[:120]} for x in _l(data.get("links"))],
+        "form_inputs": {"names": _l(data.get("inputNames"))[:50], "types": _l(data.get("inputTypes"))[:50]},
+        "console": [str(_d(_d(c).get("message")).get("text") or "")[:300] for c in _l(data.get("console"))][:20],
+        "technologies": [_d(a).get("app") for a in _l(_d(_d(_d(j.get("meta")).get("processors")).get("wappa")).get("data"))
+                         if _d(a).get("app")],
+    }

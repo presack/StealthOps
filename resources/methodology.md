@@ -139,6 +139,18 @@ domain, and "REDACTED FOR PRIVACY"-style values match millions. A `limit_hit` /
 "stopped at N rows" warning means the list is incomplete: narrow with `seen_after` or
 raise `max_results`. SecurityTrails is used only when named in `sources` (small quotas).
 
+**Reading a urlscan scan.** `urlscan_search` finds scans; `urlscan_result(uuid)` reads one
+from urlscan's stored copy, so the site never sees you. Look first at URLs "referenced ... not
+contacted during scan": endpoints the kit mentions but the scanner never loaded (exfil
+drops, second-stage panels, Telegram bots). Entities with `extracted_from:
+"decoded_inline_payload"` come from strings decoded statically (atob/base64, fromCharCode,
+escapes, XOR); nothing is executed, so a decoded value shows what a literal contains, not
+that the page used it, and code that builds strings at runtime is not decoded. Common
+CDN/analytics libraries are skipped; raise `max_scripts` for kits with many scripts. The
+main document's title/html hashes are what urlscan's browser received, so they can be
+searched with `fingerprint_search` (the html_hash caveat applies). The scan is a snapshot
+from its `scan.time`.
+
 **Bulk triage.** For more than a handful of targets use `bulk_lookup` (up to 500 per job)
 instead of one `lookup` per target. It plans the budget before running anything: with the
 default `on_budget="refuse"` a provider whose uncached calls exceed its budget stops the job

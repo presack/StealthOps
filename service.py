@@ -36,12 +36,13 @@ import requests
 
 import budget
 import cache
+import decode
 import entities as ent
 import evidence
 import fingerprints
 import noise
 import pivots
-from extract import TRACKER_SHAPED, find_contacts, find_trackers, page_flags, urlscan_tracker_query
+from extract import TRACKER_SHAPED, find_contacts, find_indicators, find_trackers, page_flags, urlscan_tracker_query
 from core_ops import COLLECTOR_TRAFFIC_CLASSES, TOR_CATEGORIES, QueryConfig, StealthQueryEngine, normalize_route_mode
 from enrichment.manager import (
     PROVIDER_ALIASES,
@@ -60,6 +61,17 @@ SCHEMA_VERSION = 1
 TOR_MAX_AGE = 60.0                 # seconds a circuit check may be reused before an active op
 DEFAULT_LIST_CAP = 50              # entities per page
 BULK_MAX_TARGETS = 500
+URLSCAN_RESULT_TTL = 7 * 86400    # a stored scan never changes
+URLSCAN_SCRIPT_MAX_BYTES = 1_000_000
+URLSCAN_DECODED_CAP = 20           # decoded payloads per analysed body
+URLSCAN_DECODED_CHARS = 1500
+URLSCAN_INDICATOR_CAP = 50
+URLSCAN_RESULT_LIST_CAP = 25
+COMMON_SCRIPT_HOSTS = ("googletagmanager.com", "google-analytics.com", "gstatic.com", "googleapis.com",
+                       "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "code.jquery.com", "unpkg.com",
+                       "connect.facebook.net", "static.cloudflareinsights.com", "challenges.cloudflare.com",
+                       "www.google.com", "recaptcha.net", "hcaptcha.com", "bootstrapcdn.com")
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 BULK_WORKERS = 3                   # targets in parallel (each runs its providers in parallel)
 BULK_KEEP_JOBS = 20
 BULK_DEFAULT_PROVIDERS = "virustotal,abuseipdb,greynoise,otx,ipinfo"  # = bulk.TRIAGE_PRESET_PROVIDERS
@@ -949,6 +961,197 @@ class StealthService:
                 item["match"] = "exact" if item.get("matched") == clean else "variant"
             return out
         return self._safe("record_search", value, run)
+
+    # ------------------------------------------------------------ urlscan stored results
+
+    def _urlscan_analyze(self, label: str, url: str | None, body: bytes, truncated: bool) -> dict[str, Any]:
+        text = body.decode("utf-8", "replace")
+        item: dict[str, Any] = {"source": label, "url": url, "sha256": hashlib.sha256(body).hexdigest(),
+                                "bytes": len(body), "truncated": truncated,
+                                "trackers": find_trackers(text), "contacts": find_contacts(text)}
+        found = find_indicators(text)
+        item["indicators"] = {k: v[:URLSCAN_INDICATOR_CAP] for k, v in found.items() if v}
+        if label in ("main document", "dom"):
+            item.update(page_flags(text))
+        if label == "main document" and not truncated:
+            fp = fingerprints.page_fingerprints(body)
+            fp["shodan_queries"] = [fingerprints.shodan_query("html_hash", fp["html_hash"])]
+            if "title_hash" in fp:
+                fp["shodan_queries"].insert(0, fingerprints.shodan_query("title_hash", fp["title_hash"]))
+            item["fingerprints"] = fp
+        payloads = []
+        for d in decode.decode_payloads(text)[:URLSCAN_DECODED_CAP]:
+            inner = find_indicators(d["_full"])
+            view = {k: v for k, v in d.items() if k != "_full"}
+            view["decoded"] = str(view["decoded"])[:URLSCAN_DECODED_CHARS]
+            view["truncated"] = len(d["_full"]) > URLSCAN_DECODED_CHARS
+            if any(inner.values()):
+                view["indicators"] = {k: v[:URLSCAN_INDICATOR_CAP] for k, v in inner.items() if v}
+            trackers = find_trackers(d["_full"])
+            if trackers:
+                view["trackers"] = trackers
+            payloads.append(view)
+        item["decoded_payloads"] = payloads
+        return item
+
+    def _urlscan_collect(self, uuid_: str, key: str, include_dom: bool, scripts: bool,
+                         max_scripts: int) -> dict[str, Any]:
+        from enrichment.providers import urlscan
+        res = urlscan.result(uuid_, key)
+        if res.get("error"):
+            return res
+        analysis: list[dict[str, Any]] = []
+        partial: dict[str, str] = {}
+        reqs = res.get("requests") or []
+        main = next((r for r in reqs if r.get("type") == "Document" and r.get("sha256")), None)
+        if main:
+            body, err = urlscan.response_body(main["sha256"], key)
+            if body:
+                analysis.append(self._urlscan_analyze("main document", main.get("url"), body, err == "truncated"))
+            elif err:
+                partial["main_document"] = err
+        if include_dom:
+            body, err = urlscan.dom(uuid_, key)
+            if body:
+                analysis.append(self._urlscan_analyze("dom", res.get("page", {}).get("url"), body, err == "truncated"))
+            elif err:
+                partial["dom"] = err
+        skipped_libs = 0
+        if scripts:
+            apex = str(res.get("page", {}).get("apexDomain") or "").lower()
+            seen: set[str] = set()
+            cands = []
+            for r in reqs:
+                if r.get("type") != "Script" or not r.get("sha256") or r["sha256"] in seen:
+                    continue
+                seen.add(r["sha256"])
+                host = (urlparse(str(r.get("url") or "")).hostname or "").lower()
+                if any(host == h or host.endswith("." + h) for h in COMMON_SCRIPT_HOSTS):
+                    skipped_libs += 1
+                    continue
+                if (r.get("size") or 0) > URLSCAN_SCRIPT_MAX_BYTES:
+                    continue
+                cands.append((0 if apex and (host == apex or host.endswith("." + apex)) else 1, r))
+            cands.sort(key=lambda c: c[0])
+            for _, r in cands[:max(0, min(int(max_scripts or 0), 25))]:
+                body, err = urlscan.response_body(r["sha256"], key, URLSCAN_SCRIPT_MAX_BYTES)
+                if body:
+                    analysis.append(self._urlscan_analyze("script", r.get("url"), body, err == "truncated"))
+                elif err:
+                    partial[f"script {r.get('url')}"[:120]] = err
+            res["scripts_analyzed"] = min(len(cands), max(0, min(int(max_scripts or 0), 25)))
+            res["scripts_not_analyzed"] = max(0, len(cands) - res["scripts_analyzed"])
+            res["common_library_scripts_skipped"] = skipped_libs
+        res["analysis"] = analysis
+        if partial:
+            res["partial_errors"] = partial
+        return res
+
+    def urlscan_result(self, uuid: str, dom: bool = True, scripts: bool = True, max_scripts: int = 10,
+                       fresh: bool = False, defang: bool = False, offset: int = 0,
+                       limit: int = DEFAULT_LIST_CAP) -> dict[str, Any]:
+        """Read an existing urlscan.io scan (never the site itself): page, verdicts, redirects, contacted
+        hosts, form fields, plus trackers/contacts/indicators and statically decoded inline payloads from
+        the stored main document, rendered DOM and scripts."""
+        def run() -> dict[str, Any]:
+            self._refresh_keys()
+            m = _UUID_RE.search(str(uuid or "").lower())
+            if not m:
+                return self._envelope("urlscan_result", uuid, error="give a urlscan scan uuid or result URL")
+            u = m.group(0)
+            reason = self._skip_reason("urlscan", "url")
+            if reason:
+                return self._envelope("urlscan_result", u, error=reason)
+            n_scripts = max(0, min(int(max_scripts or 0), 25))
+            cache_key = f"{u}\x1f{int(bool(dom))}{int(bool(scripts))}{n_scripts}"
+            hit = None if fresh else cache.get(cache_key, "urlscan:result", ttl=URLSCAN_RESULT_TTL)
+            cached_at = None
+            if hit:
+                payload, fetched = hit
+                cached_at = _iso(fetched)
+            else:
+                payload = self._keyed_call("urlscan", lambda key: self._urlscan_collect(u, key, dom, scripts, n_scripts))
+                if not payload.get("error"):
+                    cache.put(cache_key, "urlscan:result", payload)
+            error = payload.get("error")
+            if error:
+                return self._envelope("urlscan_result", u, error=f"urlscan: {error}",
+                                      quota={"urlscan": budget.snapshot("urlscan")})
+            warnings: list[str] = [f"urlscan: {k}: {v}" for k, v in (payload.get("partial_errors") or {}).items()]
+            page = payload.get("page") or {}
+            verdict = payload.get("verdict") or {}
+            src = "urlscan"
+            when = (payload.get("scan") or {}).get("time")
+            found: list[dict[str, Any]] = []
+
+            def add(etype: str, value: Any, relation: str, **extra: Any) -> None:
+                v = str(value or "").strip()
+                if v and (etype != "domain" or ent.classify(v) == "domain"):
+                    e = ent._entity(etype, v, src, relation, first_seen=when, last_seen=when)
+                    e.update({k: x for k, x in extra.items() if x is not None})
+                    found.append(e)
+
+            add("domain", page.get("domain"), "scanned page host")
+            add("ip", page.get("ip"), "scanned page IP")
+            for hop in payload.get("redirect_chain") or []:
+                add("url", hop, "redirect chain during scan")
+            contacted = {str(d).lower() for d in payload.get("domains") or []}
+            for d in payload.get("domains") or []:
+                add("domain", d, "contacted during scan")
+            for ip in payload.get("ips") or []:
+                add("ip", ip, "contacted during scan")
+            for d in payload.get("link_domains") or []:
+                add("domain", d, "linked from page")
+            decoded_count = 0
+            for item in payload.get("analysis") or []:
+                where = item["source"] if item["source"] != "script" else f"script {item.get('url')}"
+                found += ent.identifier_entities(item.get("trackers"), item.get("contacts"), src, where=f"urlscan {where}")
+                for kind, etype in (("urls", "url"), ("ips", "ip"), ("emails", "email")):
+                    for v in (item.get("indicators") or {}).get(kind, []):
+                        host = (urlparse(v).hostname or "").lower() if etype == "url" else ""
+                        if etype == "url" and (not host or host in contacted):
+                            continue  # loaded during the scan: already a domain entity
+                        add(etype, v, f"referenced in {where}, not contacted during scan" if etype == "url"
+                            else f"mentioned in {where}")
+                for d in item.get("decoded_payloads") or []:
+                    decoded_count += 1
+                    found += [dict(e, extracted_from="decoded_inline_payload")
+                              for e in ent.identifier_entities(d.get("trackers"), None, src,
+                                                               where=f"decoded {d['method']} payload in {where}")]
+                    for kind, etype in (("urls", "url"), ("ips", "ip"), ("emails", "email")):
+                        for v in (d.get("indicators") or {}).get(kind, []):
+                            add(etype, v, f"decoded {d['method']} payload in {where}",
+                                extracted_from="decoded_inline_payload")
+                            if etype == "url":
+                                h = urlparse(v).hostname or ""
+                                add("domain", h, f"host of a URL decoded from a {d['method']} payload in {where}",
+                                    extracted_from="decoded_inline_payload")
+                if item.get("obfuscated_inline_script"):
+                    warnings.append(f"obfuscated inline script in urlscan {where}: "
+                                    + ", ".join(item.get("obfuscation_signals") or []))
+                if item.get("noscript_decoy_suspected"):
+                    warnings.append(f"page shows different content without JavaScript ({where})")
+            if decoded_count:
+                warnings.append(f"{decoded_count} inline payloads decoded statically (nothing executed): indicators "
+                                "from them carry extracted_from=decoded_inline_payload; a decoded string is a lead, "
+                                "not proof the page uses it")
+            if verdict.get("malicious"):
+                warnings.append("urlscan verdict: malicious (" + ", ".join(
+                    map(str, (verdict.get("categories") or []) + (verdict.get("brands") or []))) + ")")
+            types = [str(t).lower() for t in (payload.get("form_inputs") or {}).get("types") or []]
+            if "password" in types:
+                warnings.append("the scanned page has a password field" + (
+                    f"; urlscan brands: {', '.join(map(str, verdict.get('brands') or []))}" if verdict.get("brands") else ""))
+            if when:
+                warnings.append(f"this is urlscan's copy from {when}: the live site may differ now")
+            entities = noise.tag_entities(ent.dedupe(found), str(page.get("domain") or ""), {})
+            entities.sort(key=lambda e: (e.get("extracted_from") != "decoded_inline_payload", bool(e.get("noise"))))
+            return self._envelope("urlscan_result", u, target_type="urlscan_scan",
+                                  results={"urlscan": {"ok": True, "class": "passive-third-party",
+                                                       "cached_at": cached_at, "data": payload, "error": None}},
+                                  entities=entities, warnings=warnings, defang=defang, cap=limit, offset=offset,
+                                  quota={"urlscan": budget.snapshot("urlscan")}, result_cap=URLSCAN_RESULT_LIST_CAP)
+        return self._safe("urlscan_result", uuid, run)
 
     # ------------------------------------------------------------ Bulk triage
 
