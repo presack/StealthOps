@@ -25,6 +25,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.cookiejar import DefaultCookiePolicy
@@ -58,6 +59,10 @@ log = logging.getLogger("stealthops.service")
 SCHEMA_VERSION = 1
 TOR_MAX_AGE = 60.0                 # seconds a circuit check may be reused before an active op
 DEFAULT_LIST_CAP = 50              # entities per page
+BULK_MAX_TARGETS = 500
+BULK_WORKERS = 3                   # targets in parallel (each runs its providers in parallel)
+BULK_KEEP_JOBS = 20
+BULK_DEFAULT_PROVIDERS = "virustotal,abuseipdb,greynoise,otx,ipinfo"  # = bulk.TRIAGE_PRESET_PROVIDERS
 MAX_LIST_CAP = 500
 RESULT_LIST_CAP = 10               # items per list inside provider `data` (full set is in paged entities)
 MAX_RESULT_BYTES = 40_000          # beyond this, provider data is summarized automatically
@@ -187,6 +192,8 @@ class StealthService:
         self.manager = manager or EnrichmentManager()
         self.enforce_budgets = enforce_budgets
         self._keys_lock = threading.Lock()
+        self._bulk_jobs: dict[str, dict[str, Any]] = {}
+        self._bulk_lock = threading.Lock()
 
     # ------------------------------------------------------------------ infra
 
@@ -942,6 +949,236 @@ class StealthService:
                 item["match"] = "exact" if item.get("matched") == clean else "variant"
             return out
         return self._safe("record_search", value, run)
+
+    # ------------------------------------------------------------ Bulk triage
+
+    def _cached_any(self, target: str, provider: str) -> bool:
+        scopes = dict.fromkeys((provider, f"{provider}:passive" if provider in _PASSIVE_VARIANT_SCOPES else provider))
+        return any(cache.get(target, s) for s in scopes)
+
+    def _bulk_plan(self, targets: list[str], providers: list[str] | str | None, fresh: bool,
+                   warnings: list[str]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[dict]]:
+        """Per target: providers that apply.  Per provider: uncached calls needed vs budget left."""
+        requested = BULK_DEFAULT_PROVIDERS if providers in (None, "", []) else providers
+        per_target: dict[str, dict[str, Any]] = {}
+        skipped: dict[tuple[str, str], int] = {}
+        notes: list[str] = []
+        for t in targets:
+            ttype, _ = classify_target(t)
+            names, sk = self._resolve_providers(requested, ttype, notes)
+            per_target[t] = {"type": ttype, "providers": names}
+            for s in sk:
+                skipped[(s["provider"], s["reason"])] = skipped.get((s["provider"], s["reason"]), 0) + 1
+        warnings.extend(dict.fromkeys(notes))
+        plan: dict[str, dict[str, Any]] = {}
+        for t, info in per_target.items():
+            for p in info["providers"]:
+                row = plan.setdefault(p, {"targets": 0, "calls_needed": 0, "_uncached": []})
+                row["targets"] += 1
+                if fresh or not self._cached_any(t, p):
+                    row["calls_needed"] += 1
+                    row["_uncached"].append(t)
+        for p, row in plan.items():
+            remaining = budget.snapshot(p).get("remaining") or {}
+            left = [v for w, v in remaining.items() if w in ("day", "month")]
+            row["budget_left"] = min(left) if (left and self.enforce_budgets) else None
+            row["fits"] = row["budget_left"] is None or row["calls_needed"] <= row["budget_left"]
+        skipped_list = [{"provider": p, "reason": r, "targets": n} for (p, r), n in sorted(skipped.items())]
+        return per_target, plan, skipped_list
+
+    @staticmethod
+    def _network_of(target: str) -> str | None:
+        try:
+            addr = ipaddress.ip_address(target)
+        except ValueError:
+            return None
+        return str(ipaddress.ip_network(f"{addr}/{24 if addr.version == 4 else 48}", strict=False))
+
+    def _bulk_one(self, target: str, info: dict[str, Any], fresh: bool) -> tuple[dict[str, Any], list[dict]]:
+        row: dict[str, Any] = {"target": target, "type": info["type"], "network": self._network_of(target)}
+        if not info["providers"]:
+            row["note"] = "no selected provider applies to this target"
+            return row, []
+        out = self.lookup(target, providers=info["providers"], limit=MAX_LIST_CAP, fresh=fresh, summary=True)
+        if out.get("error"):
+            row["error"] = str(out["error"])[:200]
+        verdicts: dict[str, str] = {}
+        errors: dict[str, str] = {}
+        for p, entry in (out.get("results") or {}).items():
+            data = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+            if entry.get("error"):
+                errors[p] = str(entry["error"])[:120]
+                continue
+            verdicts[p] = str(data.get("summary") or "ok")[:200]
+            for field, keys in (("asn", ("asn", "otx_asn")), ("org", ("org", "organization", "as_owner", "isp")),
+                                ("country", ("country", "country_code", "otx_country_code"))):
+                if field not in row:
+                    value = next((data[k] for k in keys if data.get(k) not in (None, "", [])), None)
+                    if value is not None and not isinstance(value, (dict, list)):
+                        row[field] = value
+        row["verdicts"] = verdicts
+        if errors:
+            row["errors"] = errors
+        entities = out.get("entities") or []
+        firsts = [str(e["first_seen"]) for e in entities if e.get("first_seen")]
+        lasts = [str(e["last_seen"]) for e in entities if e.get("last_seen")]
+        if firsts:
+            row["first_seen"] = min(firsts)
+        if lasts:
+            row["last_seen"] = max(lasts)
+        counts: dict[str, int] = {}
+        for e in entities:
+            counts[e["type"]] = counts.get(e["type"], 0) + 1
+        row["entity_counts"] = counts
+        flags = [k for k, v in (out.get("noise") or {}).items() if v is True]
+        if flags:
+            row["noise"] = flags
+        cached = [e.get("cached_at") for e in (out.get("results") or {}).values()]
+        row["from_cache"] = bool(cached) and all(cached)
+        return row, entities
+
+    @staticmethod
+    def _merge_bulk_entities(merged: dict[tuple[str, str], dict[str, Any]], target: str,
+                             entities: list[dict[str, Any]]) -> None:
+        for e in entities:
+            key = (e["type"], e["value"])
+            m = merged.get(key)
+            if m is None:
+                m = merged[key] = {"type": e["type"], "value": e["value"], "sources": [], "targets": [],
+                                   "first_seen": None, "last_seen": None}
+                if e.get("link"):
+                    m["link"] = e["link"]
+            if e.get("source") and e["source"] not in m["sources"]:
+                m["sources"].append(e["source"])
+            if target not in m["targets"]:
+                m["targets"].append(target)
+            if e.get("first_seen") and (not m["first_seen"] or str(e["first_seen"]) < m["first_seen"]):
+                m["first_seen"] = str(e["first_seen"])
+            if e.get("last_seen") and (not m["last_seen"] or str(e["last_seen"]) > m["last_seen"]):
+                m["last_seen"] = str(e["last_seen"])
+            if e.get("noise"):
+                m["noise"] = e["noise"]
+                if e.get("noise_reason"):
+                    m["noise_reason"] = e["noise_reason"]
+
+    def bulk_lookup(self, targets: list[str] | str, providers: list[str] | str | None = None,
+                    on_budget: str = "refuse", wait_seconds: float = 20.0, fresh: bool = False) -> dict[str, Any]:
+        """Triage many targets with the same providers (passive only).  The budget is planned up front;
+        the run is a background job polled with bulk_status."""
+        def run() -> dict[str, Any]:
+            self._refresh_keys()
+            raw = targets.replace(",", "\n").splitlines() if isinstance(targets, str) else list(targets or [])
+            clean = list(dict.fromkeys(refang(str(t).strip()) for t in raw if str(t).strip()))
+            if not clean:
+                return self._envelope("bulk_lookup", None, error="no targets")
+            if len(clean) > BULK_MAX_TARGETS:
+                return self._envelope("bulk_lookup", None, error=f"at most {BULK_MAX_TARGETS} targets per job "
+                                      f"(got {len(clean)}): split the list")
+            mode = str(on_budget or "refuse").lower()
+            if mode not in ("refuse", "trim"):
+                return self._envelope("bulk_lookup", None, error="on_budget must be 'refuse' or 'trim'")
+            warnings: list[str] = []
+            if len(raw) != len(clean):
+                warnings.append(f"{len(raw) - len(clean)} duplicate or empty targets dropped")
+            per_target, plan, skipped = self._bulk_plan(clean, providers, fresh, warnings)
+            over = {p: row for p, row in plan.items() if not row["fits"]}
+            trimmed: dict[str, int] = {}
+            if over and mode == "refuse":
+                public = {p: {k: v for k, v in row.items() if not k.startswith("_")} for p, row in plan.items()}
+                return self._envelope(
+                    "bulk_lookup", None, error="budget_insufficient", plan=public, skipped=skipped,
+                    warnings=warnings + [f"{p}: needs {r['calls_needed']} uncached calls, {r['budget_left']} left in "
+                                         "budget" for p, r in over.items()]
+                    + ["nothing was run: drop those providers, shorten the list, or pass on_budget='trim' to run "
+                       "them only on as many uncached targets as the budget allows (cached results are free)"],
+                    quota={p: budget.snapshot(p) for p in over})
+            for p, row in over.items():
+                allowed = set(row["_uncached"][:row["budget_left"]])
+                for t in row["_uncached"]:
+                    if t not in allowed:
+                        per_target[t]["providers"] = [x for x in per_target[t]["providers"] if x != p]
+                        per_target[t].setdefault("trimmed", []).append(p)
+                trimmed[p] = len(row["_uncached"]) - len(allowed)
+                warnings.append(f"{p}: budget allows {row['budget_left']} of {row['calls_needed']} uncached calls; "
+                                f"skipped on {trimmed[p]} targets (listed per row as trimmed)")
+            job_id = uuid.uuid4().hex[:12]
+            job: dict[str, Any] = {
+                "id": job_id, "status": "running", "total": len(clean), "done": 0, "started": time.monotonic(),
+                "started_at": _utcnow(), "finished_at": None, "rows": {}, "entities": {}, "order": clean,
+                "plan": {p: {k: v for k, v in row.items() if not k.startswith("_")} for p, row in plan.items()},
+                "skipped": skipped, "warnings": warnings, "trimmed": trimmed, "lock": threading.Lock(),
+            }
+            with self._bulk_lock:
+                for old in [k for k, j in self._bulk_jobs.items() if j["status"] == "done"][:-BULK_KEEP_JOBS]:
+                    self._bulk_jobs.pop(old, None)
+                self._bulk_jobs[job_id] = job
+
+            def worker() -> None:
+                def one(t: str) -> None:
+                    try:
+                        row, found = self._bulk_one(t, per_target[t], fresh)
+                    except Exception as exc:  # one bad target never sinks the job
+                        row, found = {"target": t, "type": per_target[t]["type"], "error": type(exc).__name__}, []
+                    if per_target[t].get("trimmed"):
+                        row["trimmed"] = per_target[t]["trimmed"]
+                    with job["lock"]:
+                        job["rows"][t] = row
+                        self._merge_bulk_entities(job["entities"], t, found)
+                        job["done"] += 1
+                with ThreadPoolExecutor(max_workers=BULK_WORKERS) as pool:
+                    list(pool.map(one, clean))
+                with job["lock"]:
+                    job["status"] = "done"
+                    job["finished_at"] = _utcnow()
+
+            thread = threading.Thread(target=worker, name=f"bulk-{job_id}", daemon=True)
+            thread.start()
+            thread.join(max(0.0, min(float(wait_seconds or 0), 120.0)))
+            return self.bulk_status(job_id, _tool="bulk_lookup")
+        return self._safe("bulk_lookup", None, run)
+
+    def bulk_status(self, job_id: str, offset: int = 0, limit: int = 50, _tool: str = "bulk_status") -> dict[str, Any]:
+        """Progress and results of a bulk job: rows in target order (paged), networks shared by several
+        targets, and entities ranked by how many targets they connect."""
+        job = self._bulk_jobs.get(str(job_id or "").strip())
+        if not job:
+            return self._envelope(_tool, job_id, error="unknown job id (jobs live in this server process only)")
+        with job["lock"]:
+            done = job["status"] == "done"
+            rows = [job["rows"][t] for t in job["order"] if t in job["rows"]]
+            merged = [dict(m) for m in job["entities"].values()]
+            progress = {"id": job["id"], "status": job["status"], "total": job["total"], "done": job["done"],
+                        "started_at": job["started_at"], "finished_at": job["finished_at"],
+                        "elapsed_seconds": round(time.monotonic() - job["started"], 1)}
+        targets = set(job["order"])
+        for m in merged:
+            m["target_count"] = len(m["targets"])
+            m["targets"] = m["targets"][:10]
+        merged = [m for m in merged if m["value"] not in targets or m["target_count"] > 1]
+        merged.sort(key=lambda m: (bool(m.get("noise")), -m["target_count"], m["type"], m["value"]))
+        networks: dict[str, list[str]] = {}
+        for r in rows:
+            if r.get("network"):
+                networks.setdefault(r["network"], []).append(r["target"])
+        clusters = sorted(({"network": n, "count": len(ts), "targets": ts[:20]} for n, ts in networks.items()
+                           if len(ts) > 1), key=lambda c: -c["count"])
+        off = max(0, int(offset or 0))
+        lim = max(1, min(int(limit or 50), 200))
+        page = rows[off:off + lim]
+        warnings = list(job["warnings"])
+        if not done:
+            warnings.append(f"job still running ({progress['done']}/{progress['total']}): call bulk_status"
+                            f"(job_id=\"{job['id']}\") again; rows so far are included")
+        shared = sum(1 for m in merged if m["target_count"] > 1 and not m.get("noise") and m["type"] != "asn")
+        if shared:
+            warnings.append(f"{shared} entities are shared by more than one target (listed first): check noise "
+                            "tags and the shared-infrastructure caveat before treating them as links")
+        return self._envelope(
+            _tool, job["id"], target_type="bulk", results={}, entities=merged if off == 0 else [],
+            cap=MAX_LIST_CAP, warnings=warnings, job=progress, rows=page, rows_total=len(rows),
+            next_rows_offset=off + lim if off + lim < len(rows) or not done else None, networks=clusters,
+            plan=job["plan"], skipped=job["skipped"], trimmed=job["trimmed"],
+            quota={p: budget.snapshot(p) for p in job["plan"]})
 
     # ------------------------------------------------------------ Shodan
 

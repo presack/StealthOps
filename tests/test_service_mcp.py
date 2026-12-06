@@ -265,7 +265,7 @@ class TestBudgetsAndShape:
 
 PASSIVE_TOOLS = {"lookup", "list_providers", "rdap_domain", "dns_history", "ns_lookup", "tor_status", "urlscan_search",
                  "vt_relations", "evidence_list", "evidence_get",
-                 "reverse_lookup", "record_search", "shodan_search", "shodan_history", "fingerprint_search"}
+                 "reverse_lookup", "record_search", "shodan_search", "shodan_history", "fingerprint_search", "bulk_lookup", "bulk_status"}
 ACTIVE_TOOLS = {"active_fetch", "asset_hash"}
 
 

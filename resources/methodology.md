@@ -139,6 +139,15 @@ domain, and "REDACTED FOR PRIVACY"-style values match millions. A `limit_hit` /
 "stopped at N rows" warning means the list is incomplete: narrow with `seen_after` or
 raise `max_results`. SecurityTrails is used only when named in `sources` (small quotas).
 
+**Bulk triage.** For more than a handful of targets use `bulk_lookup` (up to 500 per job)
+instead of one `lookup` per target. It plans the budget before running anything: with the
+default `on_budget="refuse"` a provider whose uncached calls exceed its budget stops the job
+with `budget_insufficient` and the plan; `on_budget="trim"` runs that provider on as many
+targets as fit (rows show `trimmed`). Cached results are free, so re-running a list is cheap.
+Long jobs return a `job_id`: poll `bulk_status`. Read `networks` (several targets in one /24)
+and the entities shared by several targets first, but a shared ASN, hoster or CDN is not a
+link; check noise tags. Then `lookup` the interesting rows individually for full detail.
+
 **Shodan.** `shodan_search` always gets the total (and facets such as `country:5,org:5`)
 from Shodan's free count endpoint first; a page of 100 results costs one query credit for
 filtered queries or page > 1, and credits are budgeted monthly. Size a query with

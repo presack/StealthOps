@@ -35,7 +35,8 @@ StealthOps: privacy-hardened infrastructure OSINT (domains, IPs, URLs, ASNs).
 
 Rules this server enforces:
 - Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, reverse_lookup,
-  record_search, shodan_search, shodan_history, fingerprint_search, list_providers) use
+  record_search, shodan_search, shodan_history, fingerprint_search, bulk_lookup, bulk_status,
+  list_providers) use
   third-party data only and never contact the target or its nameservers. evidence_list / evidence_get
   read the local evidence store and use no network.
 - ns_lookup and tor_status use Tor only (DNS over HTTPS through Tor; never a direct fallback).
@@ -253,6 +254,26 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         Shodan-compatible hash is computed locally. Same credit rules as shodan_search."""
         return await call(service.fingerprint_search, kind, value=value, evidence_sha256=evidence_sha256,
                           page=page, count_only=count_only, fresh=fresh)
+
+    @server.tool(annotations=passive)
+    async def bulk_lookup(targets: list[str], providers: list[str] | None = None, on_budget: str = "refuse",
+                          wait_seconds: float = 20.0, fresh: bool = False) -> dict[str, Any]:
+        """Passive triage of up to 500 targets (IPs, domains, URLs, hashes) with the same providers
+        (default: virustotal, abuseipdb, greynoise, otx, ipinfo). The budget is planned before
+        anything runs: if a provider's uncached calls exceed its budget, on_budget="refuse" (default)
+        returns `budget_insufficient` with the plan and runs nothing; "trim" runs that provider only
+        on as many targets as fit. Cached results are free. Runs as a job: waits up to wait_seconds,
+        then returns progress; poll bulk_status(job_id). Result: one compact row per target
+        (verdict summaries, ASN/org/country, first/last seen, entity counts, noise flags), networks
+        (/24, /48) holding several targets, and entities ranked by how many targets they connect."""
+        return await call(service.bulk_lookup, targets, providers=providers, on_budget=on_budget,
+                          wait_seconds=wait_seconds, fresh=fresh)
+
+    @server.tool(annotations=passive)
+    async def bulk_status(job_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """Progress and results of a bulk_lookup job: rows (paged with offset/limit, target order),
+        shared networks, and merged entities (first page only). Jobs live in this server process."""
+        return await call(service.bulk_status, job_id, offset=offset, limit=limit)
 
     @server.tool(annotations=passive)
     async def evidence_list(query: str | None = None, since: str | None = None, limit: int = 50,
