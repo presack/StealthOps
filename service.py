@@ -37,6 +37,7 @@ import budget
 import cache
 import entities as ent
 import evidence
+import fingerprints
 import noise
 import pivots
 from extract import TRACKER_SHAPED, find_contacts, find_trackers, page_flags, urlscan_tracker_query
@@ -66,6 +67,9 @@ MAX_FETCH_BYTES = 5 * 1024 * 1024
 ASSET_MAX_BYTES = 20 * 1024 * 1024
 VT_DOWNLOAD_DEFAULT_BYTES = 32 * 1024 * 1024
 VT_DOWNLOAD_MAX_BYTES = 128 * 1024 * 1024
+_SHODAN_BUDGET_HINT = ("Shodan search credits are budgeted per month (default 100, the dev plan). With a larger plan "
+                       "set STEALTHOPS_BUDGET_SHODAN_SEARCH=month=<credits>; count_only=true and host history "
+                       "cost nothing.")
 _VT_BUDGET_HINT = ("StealthOps' VirusTotal budget defaults to the free public API (4/minute, 500/day). With a "
                    "premium/GTI key raise it, e.g. STEALTHOPS_BUDGET_VIRUSTOTAL=day=3000,minute=60, then restart.")
 BODY_RETURN_LIMIT = 64 * 1024
@@ -939,6 +943,222 @@ class StealthService:
             return out
         return self._safe("record_search", value, run)
 
+    # ------------------------------------------------------------ Shodan
+
+    _HTML_HASH_CAVEAT = ("http.html_hash only matches byte-identical pages: pages that embed per-install or "
+                         "per-visit values (?v=<timestamp>, CSRF tokens, nonces) have a different hash on every "
+                         "host; prefer title_hash, favicon or a static sub-page")
+
+    def _shodan(self, fn: Callable[[str], dict[str, Any]]) -> dict[str, Any]:
+        return self._keyed_call("shodan", fn)
+
+    def shodan_search(self, query: str, page: int = 1, count_only: bool = False, facets: str | None = None,
+                      fresh: bool = False, defang: bool = False, _tool: str = "shodan_search",
+                      _extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Shodan search.  The total (and facets) come from the free /count endpoint first; a page of
+        results spends one query credit for filtered queries or page > 1 (budget `shodan_search`)."""
+        def run() -> dict[str, Any]:
+            from enrichment.providers import shodan
+            self._refresh_keys()
+            q = str(query or "").strip()
+            if not q or len(q) > 1000:
+                return self._envelope(_tool, q[:80], error="query must be 1-1000 characters")
+            reason = self._skip_reason("shodan", "ip")
+            if reason:
+                return self._envelope(_tool, q, error=reason)
+            pg = max(1, int(page or 1))
+            warnings: list[str] = []
+            extra: dict[str, Any] = dict(_extra or {})
+            if "html_hash" in q:
+                warnings.append(self._HTML_HASH_CAVEAT)
+            key_q = q.encode("utf-8").hex()
+            hit = None if fresh else cache.get(f"{key_q}\x1f{facets or ''}", "shodan:count")
+            if hit:
+                counted = hit[0]
+            else:
+                counted = self._shodan(lambda key: shodan.count(q, key, facets))
+                if not counted.get("error"):
+                    cache.put(f"{key_q}\x1f{facets or ''}", "shodan:count", counted)
+            if counted.get("error"):
+                return self._envelope(_tool, q, error=f"shodan: {counted['error']}",
+                                      warnings=[_SHODAN_BUDGET_HINT] if counted["error"] == "budget_exhausted" else None)
+            extra["total"] = counted.get("total")
+            if counted.get("facets"):
+                extra["facets"] = counted["facets"]
+            costs_credit = ":" in q or pg > 1
+            extra["credit_cost"] = 0 if count_only else (1 if costs_credit else 0)
+            results: dict[str, Any] = {}
+            found: list[dict[str, Any]] = []
+            if count_only or not counted.get("total"):
+                if not counted.get("total"):
+                    extra["credit_cost"] = 0
+                    warnings.append("no matches: nothing fetched, no credit spent")
+            else:
+                page_key = f"{key_q}\x1f{pg}"
+                hit = None if fresh else cache.get(page_key, "shodan:search")
+                cached_at = None
+                if hit:
+                    payload, fetched = hit
+                    cached_at = _iso(fetched)
+                    extra["credit_cost"] = 0
+                else:
+                    if costs_credit and self.enforce_budgets:
+                        verdict = budget.check("shodan_search")
+                        if not verdict.allowed:
+                            return self._envelope(_tool, q, error="budget_exhausted",
+                                                  quota={"shodan_search": budget.snapshot("shodan_search")},
+                                                  warnings=[_SHODAN_BUDGET_HINT], **extra)
+                    payload = self._shodan(lambda key: shodan.search(q, key, pg))
+                    if costs_credit and not payload.get("error"):
+                        budget.record("shodan_search")
+                    if not payload.get("error"):
+                        cache.put(page_key, "shodan:search", payload)
+                error = payload.get("error")
+                results["shodan"] = {"ok": not error, "class": "passive-third-party", "cached_at": cached_at,
+                                     "data": payload, "error": error}
+                if error:
+                    warnings.append(f"shodan: {error}")
+                for m in payload.get("matches") or []:
+                    when = m.get("timestamp")
+                    relation = f"Shodan match for {q[:80]}" + (f" (port {m.get('port')})" if m.get("port") else "")
+                    if m.get("ip"):
+                        found.append(ent._entity("ip", str(m["ip"]), "shodan", relation, first_seen=when,
+                                                 last_seen=when, link=f"https://www.shodan.io/host/{m['ip']}"))
+                    for name in (m.get("hostnames") or []) + (m.get("domains") or []):
+                        if ent.classify(str(name)) == "domain":
+                            found.append(ent._entity("domain", str(name), "shodan",
+                                                     f"hostname of a Shodan match for {q[:60]}", first_seen=when,
+                                                     last_seen=when))
+                ips = {m.get("ip") for m in payload.get("matches") or [] if m.get("ip")}
+                extra["distinct_ips"] = len(ips)
+                total = counted.get("total") or 0
+                if total > pg * 100:
+                    extra["next_page"] = pg + 1
+                    warnings.append(f"{total} matches; this is page {pg} (100 per page). The next page costs a "
+                                    "query credit: use facets / count_only to narrow first")
+            entities = noise.tag_entities(ent.dedupe(found), "", {})
+            info = self._shodan(lambda key: shodan.api_info(key)) if not count_only else {}
+            quota = {"shodan_search": budget.snapshot("shodan_search")}
+            if info.get("query_credits") is not None:
+                quota["shodan_account"] = {"plan": info.get("plan"), "query_credits_left": info.get("query_credits")}
+            return self._envelope(_tool, q, target_type="query", results=results, entities=entities,
+                                  warnings=warnings, defang=defang, quota=quota, cap=MAX_LIST_CAP,
+                                  result_cap=100, **extra)
+        return self._safe(_tool, query, run)
+
+    def shodan_history(self, ip: str, fresh: bool = False, defang: bool = False) -> dict[str, Any]:
+        """Per-port banner timeline for an IP (title, hashes, server, cert) from Shodan's history.
+        Spends no query credits; never contacts the IP."""
+        def run() -> dict[str, Any]:
+            from enrichment.providers import shodan
+            self._refresh_keys()
+            clean = refang(str(ip or "").strip())
+            try:
+                addr = ipaddress.ip_address(clean)
+            except ValueError:
+                return self._envelope("shodan_history", clean, error="shodan_history needs an IP address")
+            if not addr.is_global:
+                return self._envelope("shodan_history", clean, error="not a public IP address")
+            reason = self._skip_reason("shodan", "ip")
+            if reason:
+                return self._envelope("shodan_history", clean, target_type="ip", error=reason)
+            hit = None if fresh else cache.get(clean, "shodan:history")
+            cached_at = None
+            if hit:
+                payload, fetched = hit
+                cached_at = _iso(fetched)
+            else:
+                payload = self._shodan(lambda key: shodan.history(clean, key))
+                if not payload.get("error"):
+                    cache.put(clean, "shodan:history", payload)
+            error = payload.get("error")
+            warnings = [f"shodan: {error}"] if error else []
+            if payload.get("note"):
+                warnings.append(payload["note"])
+            queries: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            found: list[dict[str, Any]] = []
+            for port, spans in (payload.get("ports") or {}).items():
+                for span in spans:
+                    for kind, field in (("title_hash", "title_hash"), ("favicon", "favicon_hash"),
+                                        ("html_hash", "html_hash"), ("jarm", "jarm"), ("cert_sha256", "cert_sha256")):
+                        value = span.get(field)
+                        if value in (None, "") or (kind == "jarm" and set(str(value)) == {"0"}):
+                            continue
+                        try:
+                            q = fingerprints.shodan_query(kind, value)
+                        except ValueError:
+                            continue
+                        if q not in seen:
+                            seen.add(q)
+                            queries.append({"query": q, "port": port, "first_seen": span.get("first_seen"),
+                                            "last_seen": span.get("last_seen"),
+                                            **({"title": span["title"]} if span.get("title") else {})})
+                    if span.get("cert_cn") and ent.classify(str(span["cert_cn"]).lstrip("*.")) == "domain":
+                        found.append(ent._entity("domain", str(span["cert_cn"]).lstrip("*."), "shodan",
+                                                 f"TLS certificate CN on {port}", first_seen=span.get("first_seen"),
+                                                 last_seen=span.get("last_seen")))
+            for name in payload.get("hostnames") or []:
+                if ent.classify(str(name)) == "domain":
+                    found.append(ent._entity("domain", str(name), "shodan", "Shodan hostname"))
+            data = dict(payload)
+            data["pivot_queries"] = queries
+            if any(not s.get("html_hash") for spans in (payload.get("ports") or {}).values() for s in spans
+                   if s.get("product")):
+                warnings.append("older Shodan banners often carry no http.* hashes: a span without hashes doesn't "
+                                "mean the page was different")
+            if noise.cdn_for_ip(clean):
+                warnings.append(f"CDN address ({noise.cdn_for_ip(clean)}): banners describe the CDN edge, not the site")
+            return self._envelope("shodan_history", clean, target_type="ip",
+                                  results={"shodan": {"ok": not error, "class": "passive-third-party",
+                                                      "cached_at": cached_at, "data": data, "error": error}},
+                                  entities=ent.dedupe(found), warnings=warnings, defang=defang,
+                                  quota={"shodan": budget.snapshot("shodan")}, cap=MAX_LIST_CAP,
+                                  result_cap=MAX_LIST_CAP)
+        return self._safe("shodan_history", ip, run)
+
+    def fingerprint_search(self, kind: str, value: str | int | None = None, evidence_sha256: str | None = None,
+                           page: int = 1, count_only: bool = False, fresh: bool = False) -> dict[str, Any]:
+        """Shodan search for hosts sharing a fingerprint.  value, or computed locally from a file in the
+        evidence store (favicon / html_hash / title_hash)."""
+        def run() -> dict[str, Any]:
+            k = str(kind or "").strip().lower()
+            if k not in fingerprints.SHODAN_FILTERS:
+                return self._envelope("fingerprint_search", str(value),
+                                      error=f"kind must be one of {', '.join(sorted(fingerprints.SHODAN_FILTERS))}")
+            computed: dict[str, Any] = {}
+            v = value
+            if v in (None, "") and evidence_sha256:
+                if k not in ("favicon", "html_hash", "title_hash"):
+                    return self._envelope("fingerprint_search", evidence_sha256,
+                                          error=f"{k} can't be computed from a file: pass value")
+                body = evidence.read_blob(evidence_sha256)
+                if body is None:
+                    return self._envelope("fingerprint_search", evidence_sha256,
+                                          error="no such file in the evidence store (use the body sha256 from "
+                                                "evidence_list; save it first with asset_hash(save_evidence=true))")
+                if k == "favicon":
+                    v = fingerprints.favicon_hash(body)
+                elif k == "html_hash":
+                    v = fingerprints.html_hash(body)
+                else:
+                    title = fingerprints.page_title(body)
+                    if title is None:
+                        return self._envelope("fingerprint_search", evidence_sha256, error="saved page has no <title>")
+                    v = fingerprints.title_hash(title)
+                    computed["title"] = title
+                computed.update({"from_evidence": evidence_sha256, "value": v})
+            if v in (None, ""):
+                return self._envelope("fingerprint_search", "", error="give value or evidence_sha256")
+            try:
+                q = fingerprints.shodan_query(k, v)
+            except ValueError as exc:
+                return self._envelope("fingerprint_search", str(v), error=str(exc))
+            extra: dict[str, Any] = {"fingerprint": {"kind": k, "value": v, **computed}}
+            return self.shodan_search(q, page=page, count_only=count_only, fresh=fresh,
+                                      _tool="fingerprint_search", _extra=extra)
+        return self._safe("fingerprint_search", str(value or evidence_sha256), run)
+
     # ------------------------------------------------------------ VirusTotal
 
     def _keyed_call(self, provider: str, fn: Callable[[str], dict[str, Any]]) -> dict[str, Any]:
@@ -1345,6 +1565,14 @@ class StealthService:
                 data["contacts"] = find_contacts(text)
             if title is not None or "html" in ctype.lower():
                 data.update(page_flags(text))
+            if not got["truncated"] and (title is not None or "html" in ctype.lower()):
+                fp = fingerprints.page_fingerprints(got["body"])
+                fp["shodan_queries"] = [fingerprints.shodan_query("html_hash", fp["html_hash"])]
+                if "title_hash" in fp:
+                    fp["shodan_queries"].insert(0, fingerprints.shodan_query("title_hash", fp["title_hash"]))
+                fp["note"] = ("Shodan-style hashes of the body as fetched via Tor; html_hash only matches if the "
+                              "page has no per-visit values (tokens, ?v=<timestamp>)")
+                data["fingerprints"] = fp
             if include_body and not got["truncated"] and got["size"] <= BODY_RETURN_LIMIT:
                 data["body"] = text
             elif include_body:
@@ -1404,6 +1632,12 @@ class StealthService:
                     "content_type": resp.headers.get("content-type", ""), "sha256": got["sha256"],
                     "size": got["size"], "truncated": got["truncated"],
                     "sha256_scope": "first size bytes (truncated)" if got["truncated"] else "full content"}
+            ctype_l = data["content_type"].lower()
+            if not got["truncated"] and ("image" in ctype_l or "icon" in ctype_l or urlparse(clean).path.lower().endswith(
+                    (".ico", ".png", ".svg", ".gif", ".jpg", ".jpeg", ".webp"))):
+                fav = fingerprints.favicon_hash(got["body"])
+                data["favicon_hash"] = fav
+                data["shodan_query"] = fingerprints.shodan_query("favicon", fav)
             warnings: list[str] = []
             if save_evidence:
                 data["evidence"] = self._save_evidence("asset_hash", clean, got, data, warnings)

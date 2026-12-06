@@ -112,6 +112,7 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 | Cloudflare NS pair | `ns_lookup` / `rdap_domain` nameservers: each Cloudflare account gets a fixed pair (e.g. `dax` + `mary`); find other domains on the pair with `reverse_lookup(kind="ns", query="dax.ns.cloudflare.com, mary.ns.cloudflare.com")` | weak alone (pairs are reused across many accounts); good corroboration |
 | Shared verification token | `record_search(type="txt", value="google-site-verification=...")` (also `MS=ms...`, `facebook-domain-verification=...`): domains that published the same token, with first/last seen | **strong**: the token is issued to one account. Tokens are case-sensitive: a `match: "variant"` (different case or a longer string) is a different value, a lead only |
 | Self-hosted nameserver / MX | `reverse_lookup(kind="ns"|"mx", query=<host>)` when the NS or MX is the operator's own host (e.g. `ns1.<their-domain>`) | strong when the host is the operator's; **noise** for registrar defaults and big providers (flagged in warnings) |
+| Panel / kit fingerprint | `fingerprint_search` / `shodan_search` on `http.title_hash`, `http.favicon.hash`, `http.html_hash`, `ssl.jarm`, a cert fingerprint, or `http.html:"<bundle>.js"`; hashes come ready-made from `shodan_history` (`pivot_queries`), `active_fetch` (`fingerprints`) and `asset_hash` (`favicon_hash`) | strong for a custom title/favicon/bundle name; **weak** for stock software (default nginx/IIS pages, common frameworks) and JARM alone (shared by every host on the same TLS stack) |
 | Registrant value | `reverse_lookup(kind="whois", query=<e-mail / name / org>)` (ViewDNS; SecurityTrails if named) | strong for a real, specific e-mail; weak for common names; refused for privacy-service values |
 | Google site-verification token | TXT `google-site-verification=` (`ns_lookup`) | strong: one token is one Search Console property |
 | Microsoft tenant | `lookup`/core tenant ID, `MS=ms…` TXT | strong for org attribution; consumer domains excluded |
@@ -137,6 +138,18 @@ credits: Withheld for Privacy, Domains By Proxy and similar addresses are issued
 domain, and "REDACTED FOR PRIVACY"-style values match millions. A `limit_hit` /
 "stopped at N rows" warning means the list is incomplete: narrow with `seen_after` or
 raise `max_results`. SecurityTrails is used only when named in `sources` (small quotas).
+
+**Shodan.** `shodan_search` always gets the total (and facets such as `country:5,org:5`)
+from Shodan's free count endpoint first; a page of 100 results costs one query credit for
+filtered queries or page > 1, and credits are budgeted monthly. Size a query with
+`count_only=true` or facets before pulling pages. `shodan_history(ip)` (free) turns months
+of banners into per-port spans: use the first span with a panel's title/hash to date when it
+went up. Older banners often lack `http.*` hashes, so a span without hashes is not evidence
+the page changed. An `http.html_hash` matches only byte-identical pages: pages embedding
+per-install or per-visit values (`?v=<timestamp>`, CSRF tokens, nonces) hash differently on
+every host, so prefer `title_hash`, the favicon or a static sub-page. Hashes computed locally
+by StealthOps are Shodan-compatible (MurmurHash3), but the page fetched through Tor can
+differ from what Shodan's crawler saw (a challenge page, a language variant).
 
 **Repeat scans.** Many urlscan hits for one ID or hash are often the same site scanned
 again and again. `urlscan_search(..., distinct="domain")` (or `"apex"`, `"ip"`) groups the

@@ -32,6 +32,7 @@ DEFAULT_LIMITS: dict[str, dict[str, int]] = {
     "validin": {"day": 10, "month": 50},        # Community tier
     "virustotal": {"day": 500, "minute": 4},    # public API
     "virustotal_download": {"day": 20},         # vt_download samples (on top of the API call)
+    "shodan_search": {"month": 100},            # query credits (dev plan); /count and host history are free
     "securitytrails": {"month": 50},            # free tier
 }
 

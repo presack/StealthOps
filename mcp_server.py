@@ -35,7 +35,7 @@ StealthOps: privacy-hardened infrastructure OSINT (domains, IPs, URLs, ASNs).
 
 Rules this server enforces:
 - Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, reverse_lookup,
-  record_search, list_providers) use
+  record_search, shodan_search, shodan_history, fingerprint_search, list_providers) use
   third-party data only and never contact the target or its nameservers. evidence_list / evidence_get
   read the local evidence store and use no network.
 - ns_lookup and tor_status use Tor only (DNS over HTTPS through Tor; never a direct fallback).
@@ -220,6 +220,39 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         return await call(service.record_search, type, value, limit=limit, offset=offset, sources=sources,
                           seen_after=seen_after, variants=variants, max_results=max_results, defang=defang,
                           fresh=fresh)
+
+    @server.tool(annotations=passive)
+    async def shodan_search(query: str, page: int = 1, count_only: bool = False, facets: str | None = None,
+                            fresh: bool = False, defang: bool = False) -> dict[str, Any]:
+        """Search Shodan's index (passive: never contacts the hosts). Examples:
+        http.title_hash:<n>, http.html_hash:<n>, http.favicon.hash:<n>, http.html:"bundle.js",
+        ssl.jarm:<hash>, ssl.cert.subject.cn:example.com, org:"..." port:443. The total and optional
+        facets (e.g. "country:5,org:5,port:5") always come from Shodan's free count endpoint; a
+        page of 100 results costs 1 query credit for filtered queries or page > 1 (budgeted;
+        `credit_cost` and credits left are reported). Use count_only=true or facets to size a
+        query before spending. Results: one row per banner (ip, port, timestamp, title, hashes,
+        server, cert); IP entities link to shodan.io."""
+        return await call(service.shodan_search, query, page=page, count_only=count_only, facets=facets,
+                          fresh=fresh, defang=defang)
+
+    @server.tool(annotations=passive)
+    async def shodan_history(ip: str, fresh: bool = False, defang: bool = False) -> dict[str, Any]:
+        """Shodan's stored banner history for one IP as a per-port timeline: spans with first/last
+        seen and the title, status, server, html/title/favicon hashes, JARM and certificate in force
+        then. Use it to date when a panel appeared. Returns ready-made `pivot_queries` for
+        shodan_search / fingerprint_search. Costs no query credits; never contacts the IP."""
+        return await call(service.shodan_history, ip, fresh=fresh, defang=defang)
+
+    @server.tool(annotations=passive)
+    async def fingerprint_search(kind: str, value: str | None = None, evidence_sha256: str | None = None,
+                                 page: int = 1, count_only: bool = False, fresh: bool = False) -> dict[str, Any]:
+        """Find other hosts serving the same thing via Shodan (passive). kind: favicon, title_hash,
+        html_hash, headers_hash, dom_hash, jarm, cert_sha256, cert_serial. Give `value`, or for
+        favicon / html_hash / title_hash give `evidence_sha256` of a file already in the evidence
+        store (asset_hash(save_evidence=true) for a favicon, active_fetch for a page): the
+        Shodan-compatible hash is computed locally. Same credit rules as shodan_search."""
+        return await call(service.fingerprint_search, kind, value=value, evidence_sha256=evidence_sha256,
+                          page=page, count_only=count_only, fresh=fresh)
 
     @server.tool(annotations=passive)
     async def evidence_list(query: str | None = None, since: str | None = None, limit: int = 50,
