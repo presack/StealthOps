@@ -47,6 +47,10 @@ class TorEngine:
         # max_age to reuse a recent result instead of re-checking per request.
         self._verify_state: Optional[tuple[float, bool]] = None
         self._verify_lock = threading.Lock()
+        # One uncached circuit check at a time: parallel strict-mode steps share its result
+        # instead of each hitting check.torproject.org (one slow answer among several used
+        # to be stored last and mark Tor down for everything for VERIFY_TTL_FAIL seconds).
+        self._verify_flight = threading.Lock()
         # Serializes ensure_tor() so a background warm-up and an on-demand start
         # never launch two Tor processes.
         self._ensure_lock = threading.Lock()
@@ -334,17 +338,33 @@ class TorEngine:
             if warm is not None and warm.is_alive() and warm is not threading.current_thread():
                 # A first-time download can take a while on slow links.
                 warm.join(timeout=timeout + (600 if "download" in str(self.phase or "") else 120))
+            hit = self._fresh_verification(max_age)
+            if hit is not None:
+                return hit
+        asked = time.monotonic()
+        with self._verify_flight:
+            if cached:
+                with self._verify_lock:
+                    state = self._verify_state
+                if state is not None and state[0] >= asked:
+                    return state[1]  # another thread checked while we waited: share its answer
+            result = self._verify_circuit_uncached(timeout)
+            if not result and self._discover_active_proxy():
+                # The proxy is up: one failed check is usually a slow exit or a hiccup at
+                # check.torproject.org, not a dead Tor.  Ask once more before saying "down".
+                result = self._verify_circuit_uncached(timeout)
             with self._verify_lock:
-                state = self._verify_state
-            if state is not None:
-                age = time.monotonic() - state[0]
-                ttl_ok = self.VERIFY_TTL_OK if max_age is None else min(self.VERIFY_TTL_OK, max_age)
-                if age <= (ttl_ok if state[1] else self.VERIFY_TTL_FAIL):
-                    return state[1]
-        result = self._verify_circuit_uncached(timeout)
-        with self._verify_lock:
-            self._verify_state = (time.monotonic(), result)
+                self._verify_state = (time.monotonic(), result)
         return result
+
+    def _fresh_verification(self, max_age: float | None) -> bool | None:
+        with self._verify_lock:
+            state = self._verify_state
+        if state is None:
+            return None
+        age = time.monotonic() - state[0]
+        ttl_ok = self.VERIFY_TTL_OK if max_age is None else min(self.VERIFY_TTL_OK, max_age)
+        return state[1] if age <= (ttl_ok if state[1] else self.VERIFY_TTL_FAIL) else None
 
     def _verify_circuit_uncached(self, timeout: int) -> bool:
         if not self._discover_active_proxy():

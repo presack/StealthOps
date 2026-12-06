@@ -194,7 +194,9 @@ class StealthQueryEngine:
             raise RuntimeError("Tor unavailable: header fetch not sent (target contact never falls back to "
                                "direct; 'tor status' to check, or 'mode public' to fetch directly)")
         if not self._fallback_allowed():
-            raise RuntimeError("Tor routing required but unavailable (Block Non-Tor Traffic enabled)")
+            why = self.tor_engine.last_error or self.tor_engine.status_text()
+            raise RuntimeError(f"Tor routing required but unavailable ({why}); not sent direct because "
+                               "Block Non-Tor is on ('block off' allows a direct fallback)")
         return None
 
     def _proxies(self) -> dict[str, str] | None:
@@ -202,9 +204,13 @@ class StealthQueryEngine:
         return self._proxies_for("target")
 
     def _tor_failed(self) -> None:
-        """A Tor-routed request failed: force a fresh circuit check next time."""
+        """A Tor-routed request failed.  Forget the circuit check only when the local Tor proxy
+        itself is gone: a timeout, a refused connection at the exit or a 403 from one site says
+        nothing about Tor, and forgetting a good check made every parallel strict-mode step
+        re-check at once (one slow answer then marked Tor down for all of them)."""
         try:
-            self.tor_engine.invalidate_verification()
+            if not self.tor_engine.is_proxy_running():
+                self.tor_engine.invalidate_verification()
         except Exception:
             pass
 
