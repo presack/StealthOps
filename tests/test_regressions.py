@@ -86,3 +86,17 @@ class TestSmallFixes:
         assert cache.put("k", "scope", {"a": 1}) is True
         monkeypatch.setattr(cache, "_open", lambda: (_ for _ in ()).throw(OSError("disk full")))
         assert cache.put("k", "scope", {"a": 1}) is False and "disk full" in cache.last_error
+
+
+class TestQuietWhois:
+    def test_port43_calls_are_quiet(self, netjail, monkeypatch) -> None:  # noqa: ANN001
+        """python-whois logs socket errors (TLDs with no port-43 server, e.g. .dev) at ERROR level,
+        which printed over the console spinner even when RDAP had already answered."""
+        from stealthops import core_ops
+        from stealthops.core_ops import QueryConfig, StealthQueryEngine
+        seen: list[dict] = []
+        monkeypatch.setattr(core_ops.whois, "whois", lambda q, **kw: seen.append(kw) or {})
+        eng = StealthQueryEngine(QueryConfig(route_mode="public"))
+        eng._whois_lookup_port43(TARGET_DOMAIN, {"domain": TARGET_DOMAIN}, None)
+        eng._ip_whois_fallback("192.0.2.10")
+        assert len(seen) == 2 and all(kw.get("quiet") is True for kw in seen)

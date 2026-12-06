@@ -59,7 +59,7 @@ The console is the primary workflow. Type an indicator to look it up; everything
 stealthops --console
 ```
 
-The prompt shows the routing mode, color-coded like the banner: `stealthops[stealth]>`, `stealthops[strict+passive]>` with passive-only on, `stealthops[public|my-case]>` with a case open. The banner's "If Tor Fails" line says what happens to Tor-routed steps when Tor is down in the current mode (see `block on|off` below).
+The prompt shows the routing mode, color-coded like the banner: `stealthops[stealth]>`, `stealthops[strict+passive]>` with passive-only on, `stealthops[public|my-case]>` with a case open. The banner's "If Tor Fails" line says what happens to Tor-routed steps when Tor is down in the current mode (see `block on|off` below); "Target Contact" says what the target can see right now: live DNS only, live DNS plus a header fetch (`headers on`), or nothing (`passive on`, which also overrides `headers on`).
 
 Key commands:
 
@@ -127,6 +127,7 @@ report [target] [path]        PDF report (default: ~/Downloads)
 # Other
 help                          grouped command reference
 web                           launch web server in background
+mcp [setup|test|remove]       MCP server for Claude: registration and flags, guided setup, self-test
 ```
 
 ---
@@ -225,7 +226,7 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 | DNSDB | `ddb` | IP · Domain · URL | Yes (APIv2; domain lookups include subdomains + their IP history) |
 | urlscan.io | `us` | IP · Domain · URL | Yes |
 | AlienVault OTX | `otx` | IP · Domain | Yes |
-| Shodan | `sh` | IP · ASN | Yes |
+| Shodan | `sh` | IP · ASN · Domain | Yes (a domain lookup spends 1 search credit) |
 | Censys | `cs` | IP · ASN | Yes |
 | GreyNoise | `gn` | IP · ASN | Yes |
 | Spur | `sr` | IP | Yes |
@@ -306,7 +307,7 @@ Tor discovery order: `TOR_PATH` env var → managed runtime → bundled → syst
 
 `stealthops mcp` runs StealthOps as a local [MCP](https://modelcontextprotocol.io) server, so Claude Code, Claude Desktop or any other MCP client can use it for infrastructure research. The privacy rules are enforced by the server, not left to the assistant.
 
-**Setup** (the release binaries include everything; from source, `pip install -r requirements.txt` first):
+**Setup** (the release binaries include everything; from source, `pip install -r requirements.txt` first). The easiest way is the console: `mcp setup` asks whether to allow active tools and sample downloads and which route mode to use, checks that the server starts (an MCP handshake, no tool calls), then registers it with Claude Code (`claude mcp add`) or Claude Desktop (its config file is backed up first), or prints the config. `mcp` shows what each client has registered and with which flags; `mcp test` re-runs the start-up check; `mcp remove` unregisters. The client starts the server itself, so new flags take effect in the next Claude session. By hand:
 
 ```
 claude mcp add stealthops -- stealthops mcp                   # passive tools only
@@ -505,6 +506,7 @@ Tests: `pip install -r requirements-dev.txt` then `python -m pytest tests` (no n
 Full notes are on the [releases page](https://github.com/presack/StealthOps/releases).
 
 - **v1.1.41**: internal refactor, no behaviour change: the code now lives in the `stealthops/` package (`python main.py` still works, `python -m stealthops` too) and the tests are grouped by feature.
+- **v1.1.46**: Shodan works on domains: one search credit per lookup (counted against the Shodan search budget; free counts only once it is spent) lists the hosts for `hostname:<domain>` grouped by IP, possible origin servers first and CDN edges last (including Akamai edge servers in ISP address space, recognized from the banner), with ports, titles, software, CVEs, non-web services and subdomains, plus a free count of hosts serving the domain's certificate under another name. Console `mcp` / `mcp setup` / `mcp test` / `mcp remove` for MCP registration. The banner's new "Target Contact" line shows passive and header state together. No more python-whois socket errors printed over the spinner (TLDs such as .dev have no port-43 server), and no cache-migration notice.
 - **v1.1.45**: library scripts can no longer contact a target by accident: `active_fetch` / `asset_hash` need `StealthService(allow_active=True)` (the MCP server passes `--allow-active`). UTF-8 pages served without a charset are no longer garbled (charset from header, `<meta>`, UTF-8 check or detection; `encoding` reported; urlscan bodies too). `dns_history(subdomain_limit=)` with `subdomain_limit_hit`; DNSDB timeouts retried once (including read timeouts during the download, which `requests` reports as connection errors), then a top-level partial warning. `asset_hash(copy_to=)` read-only copies; `user_agent` per call; `evidence_list(tag_prefix=)`.
 - **v1.1.44**: `dns_history` no longer loses records near the domain itself: SOA churn (often most of a domain's rrsets) used to fill the 25-row limit before being dropped, hiding NS/MX/TXT/AAAA history; now it is dropped first and counted in `dropped`, with `scope`, `rrset_limit` and `rrtype` (a real typed query) and a warning when rows were cut. Passive DNS `rdata` is a list (multi-address rows now give an entity per address). Every DNSDB HTTP query is counted, not one per lookup. Library mode: no automatic summary of large `lookup`/`dns_history` results; bulk rows list their own entities and shared entities keep every target. `active_fetch`: `follow_redirects`, `verify_tls` with the certificate as evidence, `error_class`, `evidence_tag`; Shodan history spans carry `port`/`transport`.
 - **v1.1.43**: Strict mode no longer reports Tor as unavailable while it works: one slow or refused request through Tor used to mark Tor down for every lookup running alongside it (DNS, RDAP, tenant, Tranco). The circuit check now runs once for all of them and is retried before Tor counts as down; a failed request stays that request's own error; the message says why. Library use: library use: `from stealthops import StealthService`, `max_result_bytes=None` for whole results, `STABLE_METHODS`; Shodan matches and history spans carry `html_assets` (search banners are requested unminified so the page HTML is there), `include_html`; Shodan keys ordered by query credits with 403 fallback, plans per key in `list_providers`, the search budget follows the account; key sources shown and Windows user-level keys picked up while running; urlscan pages cut to whole rows with a cursor that reaches the rest (bulk rows likewise); `urlscan_result(body=False, requests_limit=..)` and every response hash in `hashes`; one cache file for every entry point.

@@ -406,6 +406,8 @@ def build_enrichment_consensus(enrichment_data: dict) -> list[str]:
             return "low", f"{provider}: service_count={services}"
 
         if provider == "shodan":
+            if str(payload.get("target_type")) == "domain":
+                return "unknown", f"{provider}: domain host counts are exposure, not risk"
             if str(payload.get("target_type")) == "asn":
                 total = int(payload.get("total_matches", 0) or 0)
                 if total >= 500:
@@ -917,6 +919,61 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             render_list_field(lines, "top_countries", payload.get("top_countries", []), cap=10, provider=provider)
             render_list_field(lines, "top_ports", payload.get("top_ports", []), cap=10, provider=provider)
             render_list_field(lines, "sample_hosts", payload.get("sample_hosts", []), cap=12, provider=provider)
+            return
+        if str(payload.get("target_type")) == "domain":
+            for key in ("hostname_matches", "unique_hosts", "non_cdn_hosts", "vulnerable_hosts", "cert_cn_matches",
+                        "search_skipped", "hostname_search_error", "cert_cn_search_error"):
+                value = payload.get(key)
+                if value not in (None, "", []):
+                    lines.append(f"- {key}: {value}")
+            hosts = payload.get("shodan_hosts") or []
+            if hosts:
+                lines.append("- hosts (origin candidates first, CDN last):")
+                for h in (hosts if full else hosts[:12]):
+                    if not isinstance(h, dict):
+                        continue
+                    bits = [str(h.get("ip"))]
+                    if h.get("cdn"):
+                        bits.append(_c(use_color, f"[CDN: {h['cdn']}]", "90"))
+                    if h.get("ports"):
+                        bits.append("ports " + ",".join(str(p) for p in h["ports"]))
+                    elif h.get("banners"):
+                        bits.append(f"{h['banners']} banners")
+                    who = " ".join(str(h[k]) for k in ("org", "country") if h.get(k))
+                    if who:
+                        bits.append(who)
+                    if h.get("hostnames"):
+                        bits.append(", ".join(h["hostnames"][:3]))
+                    if h.get("titles"):
+                        bits.append('"' + h["titles"][0] + '"')
+                    if h.get("products"):
+                        bits.append("/".join(h["products"][:3]))
+                    if h.get("vulns"):
+                        bits.append(color_severity(f"{len(h['vulns'])} CVEs ({', '.join(h['vulns'][:3])})",
+                                                   "high", use_color))
+                    lines.append("  - " + " | ".join(bits))
+                shown = len(hosts) if full else min(len(hosts), 12)
+                hidden = len(hosts) - shown + int(payload.get("hosts_not_shown") or 0)
+                if hidden > 0:
+                    lines.append(f"  ... (+{hidden} more hosts{'' if full else ', `full` shows them'})")
+            notable = payload.get("notable_services") or []
+            if notable:
+                lines.append("- non-web services:")
+                lines.extend(f"  - {n}" for n in (notable if full else notable[:10]))
+            render_list_field(lines, "subdomains", payload.get("subdomains", []), cap=15, provider=provider)
+            for key in ("top_ports", "top_orgs", "top_countries"):
+                facet = payload.get(key) or []
+                if facet:
+                    lines.append(f"- {key}: " + ", ".join(f"{v.get('value')} ({v.get('count')})"
+                                                         for v in facet if isinstance(v, dict)))
+            cert_hosts = payload.get("cert_hosts") or []
+            if cert_hosts:
+                lines.append("- serving the domain's cert, not under its hostname: "
+                             + ", ".join(str(h.get("ip")) for h in cert_hosts if isinstance(h, dict)))
+            pivots = payload.get("pivot_queries") or []
+            if pivots:
+                lines.append("- pivot_queries (1 credit/page):")
+                lines.extend(f"  - {q}" for q in pivots)
             return
         for key in ("target_type", "ip_str", "org", "isp", "country_name", "os", "last_update"):
             value = payload.get(key)

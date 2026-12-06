@@ -13,6 +13,8 @@ from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, short_http_err
 
 def run(target: str, key: str) -> dict[str, Any]:
     target_type, normalized = classify_target(target)
+    if target_type == "domain":
+        return _domain_overview(normalized, key)
     if target_type not in {"ip", "asn"}:
         return {"source": "shodan", "target_type": target_type, "error": "shodan_lookup_requires_ip_or_asn_target"}
 
@@ -130,7 +132,159 @@ def run(target: str, key: str) -> dict[str, Any]:
     }
 
 
+DOMAIN_FACETS = "ip:10,port:10,org:10,country:10"
+WEB_PORTS = {80, 443, 8080, 8443}
+HOST_CAP = 25          # hosts kept per domain lookup (grouped from up to 100 banners)
+NOTABLE_CAP = 20
+# Edge servers inside ISP address space (Akamai's are everywhere) only give themselves away in
+# the banner: server header / product.  noise.cdn_for_ip only sees the IP, ASN and org.
+_EDGE_SERVER_RE = re.compile(r"(?i)(akamai|cloudflare|cloudfront|fastly|incapsula|imperva|sucuri|bunnycdn|cdn77|edgio)")
+
+
+def _domain_overview(domain: str, key: str) -> dict[str, Any]:
+    """Domain target, like typing the domain into shodan.io.  `hostname:<domain>` (domain + its
+    subdomains: rDNS, banner hostnames, cert names) is searched for real: 1 query credit for
+    the first 100 banners, counted against the `shodan_search` budget; when that budget is spent
+    it degrades to the free /count (totals + facets, no banners).  `ssl.cert.subject.cn:` is a
+    free count: hosts serving the domain's certificate without the name in DNS (origin servers
+    behind a CDN).  Hosts are grouped per IP, non-CDN first, then by vulns and open ports."""
+    from stealthops import budget  # lazy: providers stay importable without the cache layer
+
+    out: dict[str, Any] = {"source": "shodan", "target_type": "domain", "domain": domain}
+    hostname_q, cert_q = f"hostname:{domain}", f"ssl.cert.subject.cn:{domain}"
+    errors: dict[str, str] = {}
+
+    verdict = budget.check("shodan_search") if budget.enforcement_enabled() else None
+    if verdict is None or verdict.allowed:
+        body, error = _call("/shodan/host/search", key,
+                            {"query": hostname_q, "facets": DOMAIN_FACETS, "minify": "false"})
+        if not error:
+            budget.record("shodan_search")
+            out["search_credits_used"] = 1
+    else:
+        out["search_skipped"] = (f"shodan_search budget exhausted ({verdict.window} {verdict.used}/{verdict.limit}, "
+                                 f"resets {verdict.resets_at}): counts only, no banners")
+        body, error = _call("/shodan/host/count", key, {"query": hostname_q, "facets": DOMAIN_FACETS})
+    if error:
+        errors["hostname"] = error
+    else:
+        facets = body.get("facets") if isinstance(body.get("facets"), dict) else {}
+
+        def facet(name: str) -> list[dict[str, Any]]:
+            return [v for v in facets.get(name) or [] if isinstance(v, dict)]
+
+        out["hostname_matches"] = body.get("total")
+        out["top_ports"] = facet("port")
+        out["top_orgs"] = facet("org")
+        out["top_countries"] = facet("country")
+        matches = [m for m in body.get("matches") or [] if isinstance(m, dict)]
+        if matches:
+            out["banners_returned"] = len(matches)
+            _summarize_banners(domain, matches, out)
+        else:  # count-only fallback: the facet IPs are all we have
+            out["shodan_hosts"] = [{"ip": v.get("value"), "banners": v.get("count")} for v in facet("ip")]
+
+    res = count(cert_q, key, "ip:10")
+    if res.get("error"):
+        errors["cert_cn"] = res["error"]
+    else:
+        out["cert_cn_matches"] = res.get("total")
+        seen = {h.get("ip") for h in out.get("shodan_hosts") or []}
+        out["cert_hosts"] = [{"ip": v.get("value"), "banners": v.get("count")}
+                             for v in (res.get("facets") or {}).get("ip") or []
+                             if isinstance(v, dict) and v.get("value") not in seen]
+
+    if len(errors) == 2:
+        out["error"] = "; ".join(f"{k}: {v}" for k, v in errors.items())
+        if any(v.startswith(("http 401", "http 403")) for v in errors.values()):
+            out["auth_hint"] = _auth_diagnostic(key)
+        return out
+    for label, msg in errors.items():
+        out[f"{label}_search_error"] = msg
+    pivots = []
+    total = out.get("hostname_matches") or 0
+    if out.get("search_skipped") or not out.get("banners_returned"):
+        pivots.append(f"shodan search {hostname_q}")
+    elif total > out["banners_returned"]:
+        pivots.append(f"shodan search {hostname_q} page=2")
+    if out.get("cert_cn_matches"):
+        pivots.append(f"shodan search {cert_q}")
+    out["pivot_queries"] = pivots
+    return out
+
+
+def _summarize_banners(domain: str, matches: list[dict[str, Any]], out: dict[str, Any]) -> None:
+    """Group raw search banners per IP and pull out what an analyst looks at first."""
+    from stealthops import noise
+
+    hosts: dict[str, dict[str, Any]] = {}
+    notable: list[str] = []
+    subdomains: set[str] = set()
+    suffix = "." + domain.lower()
+
+    def add(lst: list, value: Any, cap: int) -> None:
+        if value not in (None, "", []) and value not in lst and len(lst) < cap:
+            lst.append(value)
+
+    for raw in matches:
+        b = banner(raw)
+        ip = b.get("ip")
+        if not ip:
+            continue
+        h = hosts.setdefault(ip, {"ip": ip, "ports": [], "hostnames": [], "titles": [], "products": [],
+                                  "cert_cns": [], "vulns": [], "org": b.get("org"), "asn": b.get("asn"),
+                                  "country": b.get("country"), "last_seen": b.get("timestamp"), "_edge": None})
+        edge = _EDGE_SERVER_RE.search(f"{b.get('server') or ''} {b.get('product') or ''}")
+        if edge and not h["_edge"]:
+            h["_edge"] = f"{edge.group(0).capitalize()} edge server (banner)"
+        port = b.get("port")
+        add(h["ports"], port, 50)
+        for name in b.get("hostnames") or []:
+            add(h["hostnames"], name, 8)
+            low = str(name).lower()
+            if low == domain.lower() or low.endswith(suffix):
+                subdomains.add(low)
+        add(h["titles"], b.get("title"), 3)
+        product = " ".join(str(b[k]) for k in ("product", "version") if b.get(k))
+        add(h["products"], product, 5)
+        add(h["cert_cns"], b.get("cert_cn"), 3)
+        vulns = raw.get("vulns")
+        for cve in sorted(vulns) if isinstance(vulns, dict) else []:
+            add(h["vulns"], cve, 20)
+        if str(b.get("timestamp") or "") > str(h.get("last_seen") or ""):
+            h["last_seen"] = b.get("timestamp")
+        if isinstance(port, int) and port not in WEB_PORTS and len(notable) < NOTABLE_CAP:
+            first = (str(raw.get("data") or "").strip().splitlines() or [""])[0]
+            what = product or first[:70]
+            label = f"{ip}:{port}/{b.get('transport') or 'tcp'}" + (f" {what}" if what else "")
+            if label not in notable:
+                notable.append(label)
+
+    for h in hosts.values():
+        asn = str(h.get("asn") or "").upper().removeprefix("AS")
+        cdn = noise.cdn_for_ip(h["ip"], int(asn) if asn.isdigit() else None, h.get("org")) or h.pop("_edge")
+        h.pop("_edge", None)
+        if cdn:
+            h["cdn"] = cdn
+        h["ports"].sort(key=lambda p: (not isinstance(p, int), p if isinstance(p, int) else 0))
+    ordered = sorted(hosts.values(), key=lambda h: (bool(h.get("cdn")), -len(h["vulns"]), -len(h["ports"])))
+    out["unique_hosts"] = len(ordered)
+    out["non_cdn_hosts"] = sum(1 for h in ordered if not h.get("cdn"))
+    out["vulnerable_hosts"] = sum(1 for h in ordered if h["vulns"])
+    out["shodan_hosts"] = [{k: v for k, v in h.items() if v not in (None, "", [])} for h in ordered[:HOST_CAP]]
+    if len(ordered) > HOST_CAP:
+        out["hosts_not_shown"] = len(ordered) - HOST_CAP
+    out["notable_services"] = notable
+    out["subdomains"] = sorted(subdomains - {domain.lower()})
+
+
 def summary(payload: dict[str, Any]) -> str:
+    if str(payload.get("target_type")) == "domain":
+        hosts = payload.get("unique_hosts")
+        extra = f" hosts={hosts} non_cdn={payload.get('non_cdn_hosts')} vulnerable={payload.get('vulnerable_hosts')}" \
+            if hosts is not None else ""
+        return (f"shodan hostname matches={payload.get('hostname_matches')}{extra} "
+                f"cert matches={payload.get('cert_cn_matches')}")
     if str(payload.get("target_type")) == "asn":
         total = payload.get("total_matches")
         asn = payload.get("asn")

@@ -57,7 +57,7 @@ class TestOutputShape:
         out = svc.lookup(TARGET_DOMAIN)
         skipped = {s["provider"]: s["reason"] for s in out["skipped"]}
         assert skipped.get("otx") == "missing_api_key"
-        assert skipped.get("shodan", "").startswith("unsupported_target_type")
+        assert skipped.get("abuseipdb", "").startswith("unsupported_target_type")
         assert "otx" not in out["results"] and "virustotal" in out["results"]
         assert "validin" not in skipped  # on-demand providers aren't "missing"
 

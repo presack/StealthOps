@@ -319,3 +319,19 @@ class TestStrictBlocks:
 
     def test_console_started_in_strict_blocks(self, netjail, isolated_env, monkeypatch) -> None:  # noqa: ANN001
         assert self._blocks(monkeypatch, "strict", ["mode stealth", "exit"]) == [("strict", True), ("stealth", False)]
+
+
+class TestTargetContactLine:
+    @pytest.mark.parametrize("mode,passive,headers,expected", [
+        ("stealth", False, False, "Live DNS only - headers off"),
+        ("stealth", False, True, "header fetch via Tor"),
+        ("public", False, True, "header fetch DIRECT"),
+        ("stealth", True, False, "None - passive only"),
+        ("strict", True, True, "(headers on, suppressed)"),
+    ])
+    def test_line(self, mode, passive, headers, expected) -> None:  # noqa: ANN001
+        from stealthops.core_ops import QueryConfig, StealthQueryEngine
+        eng = StealthQueryEngine(FakeTor(up=True), QueryConfig(route_mode=mode, passive_only=passive))
+        text = console.render_status_lines(eng, FakeTor(up=True), True, False, False, headers=headers)
+        assert "PASSIVE ONLY" not in text
+        assert expected in next(x for x in text.splitlines() if "Target Contact" in x)

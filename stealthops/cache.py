@@ -36,14 +36,13 @@ def _db_path() -> str:
 def _adopt_legacy(path: str) -> None:
     """Once per process: if the shared file doesn't exist yet and the working directory has an old
     cache/stealthops.db, carry its provider budget counters over (cached results are not copied:
-    they are version-keyed and would never be served) and say so on stderr."""
+    they are version-keyed and would never be served).  Silent: the old file is just left behind."""
     legacy = os.path.abspath(LEGACY_RELATIVE_PATH)
     if path in _legacy_checked:
         return
     _legacy_checked.add(path)
     if os.path.exists(path) or not os.path.exists(legacy) or os.path.abspath(path) == legacy:
         return
-    moved = 0
     try:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         src = sqlite3.connect(legacy)
@@ -62,15 +61,10 @@ def _adopt_legacy(path: str) -> None:
                 dst.execute("INSERT INTO provider_usage(provider, window, bucket, calls) VALUES (?,?,?,?)"
                             " ON CONFLICT(provider, window, bucket) DO UPDATE SET calls = calls + excluded.calls", row)
             dst.commit()
-            moved = len(rows)
         finally:
             dst.close()
     except sqlite3.Error:
         pass
-    import sys
-    sys.stderr.write(f"[cache] StealthOps now keeps one cache for every entry point: {path}\n"
-                     f"[cache] {legacy} is no longer used ({moved} budget counter rows carried over); "
-                     "delete it when convenient, or set CACHE_PATH to keep a separate cache\n")
 
 
 def _open() -> sqlite3.Connection:

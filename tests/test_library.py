@@ -272,7 +272,7 @@ class TestOneCacheFile:
         path = cache._db_path()
         assert path == str(tmp_path / "keys" / "cache.db")
         assert budget.usage("shodan_search")["month"] == 7
-        assert "no longer used" in capsys.readouterr().err
+        assert capsys.readouterr().err == ""  # migration is silent
         monkeypatch.chdir(tmp_path)  # any working directory: same file
         assert cache._db_path() == path
         monkeypatch.setenv("CACHE_PATH", str(tmp_path / "own.db"))

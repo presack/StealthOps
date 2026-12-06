@@ -95,7 +95,7 @@ class ProviderSpec:
 
 PROVIDER_SPECS: dict[str, ProviderSpec] = {
     "virustotal": ProviderSpec("virustotal", "VirusTotal", ("VIRUSTOTAL_API_KEY", "VT_API_KEY"), True, ("ip", "domain", "url")),
-    "shodan": ProviderSpec("shodan", "Shodan", ("SHODAN_API_KEY",), True, ("ip", "asn")),
+    "shodan": ProviderSpec("shodan", "Shodan", ("SHODAN_API_KEY",), True, ("ip", "asn", "domain")),
     "censys": ProviderSpec("censys", "Censys", ("CENSYS_API_KEY", "CENSYS_API_ID", "CENSYS_API_SECRET"), True, ("ip", "asn")),
     "spur": ProviderSpec("spur", "Spur", ("SPUR_API_KEY",), True, ("ip",)),
     "viewdns": ProviderSpec("viewdns", "ViewDNS", ("VIEWDNS_API_KEY",), True, ("ip", "domain", "url")),

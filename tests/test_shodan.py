@@ -203,3 +203,75 @@ class TestShodanHistory:
         netjail.responder = lambda m, url, kw: make_response(url, 200, {"total": 0})
         out = svc_keyed.shodan_search(f"http.title_hash:{fp.mmh3_32('Welcome to nginx!')}", count_only=True)
         assert any("generic title" in w for w in out["warnings"])
+
+
+class TestDomainOverview:
+    CDN_IP, ORIGIN_IP, CERT_IP, EDGE_IP = "198.51.100.20", TARGET_IP, "198.51.100.9", "198.51.100.30"
+
+    def _matches(self) -> list[dict]:
+        cdn = _banner(ip=self.CDN_IP, title="Home")
+        cdn.update(org="Akamai Technologies", asn="AS20940", hostnames=[f"www.{TARGET_DOMAIN}"])
+        ssh = _banner(port=22)
+        ssh.pop("http"); ssh.pop("ssl"); ssh.update(product="OpenSSH", version="9.6")
+        ftp = _banner(port=21)
+        ftp.pop("http"); ftp.pop("ssl"); ftp.pop("product"); ftp["data"] = "220 FTP ready\r\n230 ok"
+        edge = _banner(ip=self.EDGE_IP, title="Invalid URL")
+        edge["product"] = "AkamaiGHost"; edge["org"] = "Some Mobile ISP"; edge["asn"] = "AS64501"
+        origin = _banner()
+        origin["vulns"] = {"CVE-2024-0001": {}, "CVE-2023-0002": {}}
+        return [cdn, origin, ssh, ftp, edge]
+
+    def _responder(self, m, url, kw):  # noqa: ANN001
+        if "ssl.cert.subject.cn" in url:
+            return make_response(url, 200, {"total": 2, "facets": {"ip": [
+                {"value": self.ORIGIN_IP, "count": 1}, {"value": self.CERT_IP, "count": 1}]}})
+        facets = {"port": [{"value": 443, "count": 2}], "org": [{"value": "Example Hosting", "count": 2}],
+                  "country": [{"value": "NL", "count": 3}], "ip": [{"value": self.ORIGIN_IP, "count": 2}]}
+        if "/shodan/host/search" in url:
+            return make_response(url, 200, {"total": 150, "matches": self._matches(), "facets": facets})
+        return make_response(url, 200, {"total": 150, "facets": facets})
+
+    def test_domain_search_summarizes_hosts(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = self._responder
+        out = svc_keyed.lookup(TARGET_DOMAIN, ["shodan"])
+        searches = [c.url for c in netjail.calls if "/shodan/host/search" in c.url]
+        assert len(searches) == 1 and "hostname%3A" in searches[0]  # one credit, cert CN stays a free count
+        d = out["results"]["shodan"]["data"]
+        assert d["hostname_matches"] == 150 and d["unique_hosts"] == 3 and d["non_cdn_hosts"] == 1
+        hosts = d["shodan_hosts"]
+        assert hosts[0]["ip"] == self.ORIGIN_IP and hosts[0]["ports"] == [21, 22, 443]  # origin first
+        assert hosts[0]["vulns"] == ["CVE-2023-0002", "CVE-2024-0001"] and d["vulnerable_hosts"] == 1
+        assert {h["ip"] for h in hosts[1:]} == {self.CDN_IP, self.EDGE_IP} and all("Akamai" in h["cdn"] for h in hosts[1:])
+        assert d["notable_services"] == [f"{self.ORIGIN_IP}:22/tcp OpenSSH 9.6", f"{self.ORIGIN_IP}:21/tcp 220 FTP ready"]
+        assert f"www.{TARGET_DOMAIN}" in d["subdomains"] and f"panel.{TARGET_DOMAIN}" in d["subdomains"]
+        assert [h["ip"] for h in d["cert_hosts"]] == [self.CERT_IP]
+        assert any("page=2" in q for q in d["pivot_queries"])
+        ents = {(e["type"], e["value"]) for e in out["entities"]}
+        assert ("ip", self.CERT_IP) in ents and ("domain", f"www.{TARGET_DOMAIN}") in ents
+        assert budget.usage("shodan_search")["month"] == 1
+        assert_no_secrets(json.dumps(out))
+
+    def test_report_renders(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        from stealthops.formatter import format_enrichment_report
+        from stealthops.enrichment.providers import shodan
+        netjail.responder = self._responder
+        payload = shodan.run(TARGET_DOMAIN, "k")
+        text = format_enrichment_report({"target": TARGET_DOMAIN, "providers": {"shodan": payload}})
+        assert self.ORIGIN_IP in text and "CDN: " in text and "2 CVEs" in text and "non-web services" in text
+
+    def test_budget_spent_falls_back_to_count(self, netjail, svc_keyed, monkeypatch) -> None:  # noqa: ANN001
+        monkeypatch.setenv("STEALTHOPS_BUDGET_SHODAN_SEARCH", "month=0")
+        netjail.responder = self._responder
+        d = svc_keyed.lookup(TARGET_DOMAIN, ["shodan"])["results"]["shodan"]["data"]
+        assert not any("/shodan/host/search" in c.url for c in netjail.calls)
+        assert "budget exhausted" in d["search_skipped"] and d["shodan_hosts"] == [{"ip": self.ORIGIN_IP, "banners": 2}]
+
+    def test_one_query_failing_is_partial(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        def responder(m, url, kw):  # noqa: ANN001
+            if "ssl.cert.subject.cn" in url:
+                return make_response(url, 500, {"error": "boom"})
+            return self._responder(m, url, kw)
+        netjail.responder = responder
+        entry = svc_keyed.lookup(TARGET_DOMAIN, ["shodan"])["results"]["shodan"]
+        assert entry["ok"] is True and entry["data"]["unique_hosts"] == 3
+        assert "cert_cn_search_error" in entry["partial_errors"]

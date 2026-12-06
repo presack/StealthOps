@@ -41,6 +41,8 @@ _LIST_FIELDS: dict[str, str] = {
     "subdomains": "subdomain",
     "notable_subdomains": "subdomain (archived)",
     "hostnames": "hostname",
+    "shodan_hosts": "Shodan host for this hostname",
+    "cert_hosts": "serves this certificate CN (Shodan)",
     "reverse_dns_hostnames": "reverse DNS",
     "resolved_ips": "resolves to",
     "a_records": "resolves to (A)",

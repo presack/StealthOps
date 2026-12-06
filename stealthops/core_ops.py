@@ -1013,7 +1013,7 @@ class StealthQueryEngine:
         last_exc: Exception | None = None
         for attempt in range(1, max_attempts + 1):
             try:
-                data = whois.whois(whois_domain, timeout=WHOIS_TIMEOUT_SECONDS)
+                data = whois.whois(whois_domain, timeout=WHOIS_TIMEOUT_SECONDS, quiet=True)  # no stderr socket errors
                 break
             except Exception as exc:
                 last_exc = exc
@@ -1396,7 +1396,7 @@ class StealthQueryEngine:
             return {}
         try:
             import whois as _whois
-            data = _whois.whois(ip, timeout=WHOIS_TIMEOUT_SECONDS)
+            data = _whois.whois(ip, timeout=WHOIS_TIMEOUT_SECONDS, quiet=True)
         except Exception:
             return {}
 
