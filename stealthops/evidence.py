@@ -110,7 +110,7 @@ def _inside(base: Path, rel: str) -> Path | None:
 
 
 def list_records(query: str | None = None, since: str | None = None,
-                 tag: str | None = None) -> list[dict[str, Any]]:
+                 tag: str | None = None, tag_prefix: str | None = None) -> list[dict[str, Any]]:
     """Index entries, newest first.  query matches URL/host substring or a SHA-256 prefix;
     since is an ISO date or datetime (UTC); tag matches a record's tag exactly."""
     index = root() / "index.jsonl"
@@ -131,6 +131,8 @@ def list_records(query: str | None = None, since: str | None = None,
         if after and str(row.get("fetched_at") or "") < after:
             continue
         if tag and row.get("tag") != tag:
+            continue
+        if tag_prefix and not str(row.get("tag") or "").startswith(tag_prefix):
             continue
         if needle and needle not in str(row.get("url") or "").lower() \
                 and not str(row.get("sha256") or "").startswith(needle):

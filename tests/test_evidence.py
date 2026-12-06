@@ -98,7 +98,7 @@ class TestEvidence:
         assert any("evidence not saved" in w for w in out["warnings"])
 
     def test_tor_down_writes_nothing(self, netjail, isolated_env) -> None:  # noqa: ANN001
-        down = StealthService(tor_engine=FakeTor(up=False), load_keystore=False)
+        down = StealthService(tor_engine=FakeTor(up=False), load_keystore=False, allow_active=True)
         assert down.active_fetch(f"https://{TARGET_DOMAIN}/")["error"] == "tor_unavailable"
         assert not evidence.root().exists()
 

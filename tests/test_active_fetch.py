@@ -22,7 +22,7 @@ PAGE = "<html><head><title>Panel</title></head><body>ok</body></html>"
 
 @pytest.fixture
 def tor_svc(isolated_env):  # noqa: ANN001
-    return StealthService(tor_engine=FakeTor(up=True), load_keystore=False)
+    return StealthService(tor_engine=FakeTor(up=True), load_keystore=False, allow_active=True)
 
 
 def _page(url: str, status: int = 200, **headers: str) -> requests.Response:
@@ -130,14 +130,14 @@ class TestErrorClasses:
         assert out["error_class"] == "http_error" and out["results"]["fetch"]["data"]["status_code"] == 404
 
     def test_tor_down_sends_nothing(self, netjail, isolated_env) -> None:  # noqa: ANN001
-        svc = StealthService(tor_engine=FakeTor(up=False), load_keystore=False)
+        svc = StealthService(tor_engine=FakeTor(up=False), load_keystore=False, allow_active=True)
         out = svc.active_fetch(URL)
         assert out["error_class"] == "tor_unavailable" and out["sent"] is False and not netjail.calls
 
     def test_tor_dying_mid_fetch_blames_tor(self, netjail, isolated_env) -> None:  # noqa: ANN001
         tor = FakeTor(up=True)
         tor.is_proxy_running = lambda: False
-        svc = StealthService(tor_engine=tor, load_keystore=False)
+        svc = StealthService(tor_engine=tor, load_keystore=False, allow_active=True)
 
         def refused(m, url, kw):  # noqa: ANN001
             raise requests.exceptions.ConnectionError("[WinError 10061] actively refused (127.0.0.1:9150)")
@@ -180,3 +180,90 @@ class TestEvidenceTagsAndThreads:
         assert tor_svc.tor.verify_calls >= 12  # each call checked Tor before sending
         records = tor_svc.evidence_list(tag="threads", limit=50)["results"]["evidence"]["data"]["records"]
         assert sorted(r["url"] for r in records) == sorted(urls)
+
+
+class TestActiveGate:
+    def test_off_by_default_sends_nothing(self, netjail, isolated_env) -> None:  # noqa: ANN001
+        tor = FakeTor(up=True)
+        svc = StealthService(tor_engine=tor, load_keystore=False)  # a script that just imports StealthOps
+        for out in (svc.active_fetch(URL), svc.asset_hash(URL + "favicon.ico", save_evidence=True)):
+            assert out["error"] == out["error_class"] == "active_disabled" and out["sent"] is False
+        assert not netjail.calls and tor.verify_calls == 0  # not even the Tor check
+        assert svc.evidence_list()["total"] == 0
+
+    def test_mcp_server_passes_its_flag(self) -> None:
+        import inspect
+        from stealthops import mcp_server
+        assert "allow_active=bool(args.allow_active)" in inspect.getsource(mcp_server.main)
+
+
+SIGN_IN = "Sign in — Example Portal"  # U+2014
+
+
+class TestCharset:
+    def _serve(self, netjail, body: bytes, ctype: str) -> None:  # noqa: ANN001
+        def responder(m, url, kw):  # noqa: ANN001
+            resp = make_response(url, 200, body, content_type=ctype)
+            resp.encoding = "ISO-8859-1"  # what requests assumes for text/* without a charset
+            return resp
+        netjail.responder = responder
+
+    def test_utf8_without_declared_charset(self, netjail, tor_svc) -> None:  # noqa: ANN001
+        self._serve(netjail, f"<html><head><title>{SIGN_IN}</title></head></html>".encode(), "text/html")
+        d = tor_svc.active_fetch(URL)["results"]["fetch"]["data"]
+        assert d["title"] == SIGN_IN and d["encoding"] == {"name": "utf-8", "source": "valid utf-8"}
+
+    def test_declared_charsets(self) -> None:
+        cp = f"<html><head><meta charset=\"windows-1252\"><title>{SIGN_IN}</title>".encode("cp1252")
+        text, enc = service_mod._decode_page(cp, "text/html")
+        assert SIGN_IN in text and enc == {"name": "cp1252", "source": "meta charset"}
+        text, enc = service_mod._decode_page(SIGN_IN.encode("utf-8"), "text/html; charset=UTF-8")
+        assert text == SIGN_IN and enc["source"] == "content-type header"
+        latin = "café".encode("latin-1")
+        assert service_mod._decode_page(latin, "text/html")[1]["source"] in ("detected", "fallback")
+        assert service_mod._decode_page(b"x", "text/html; charset=no-such-codec")[1]["source"] == "valid utf-8"
+
+
+class TestUserAgentAndTags:
+    def test_user_agent_per_call(self, netjail, tor_svc) -> None:  # noqa: ANN001
+        seen = {}
+        netjail.responder = lambda m, url, kw: (seen.update(kw), _page(url))[1]
+        out = tor_svc.active_fetch(URL, user_agent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)")
+        assert seen["headers"]["User-Agent"].startswith("Mozilla/5.0 (iPhone")
+        assert out["results"]["fetch"]["data"]["user_agent"].startswith("Mozilla/5.0 (iPhone")
+        tor_svc.active_fetch(URL)
+        assert "Firefox" in seen["headers"]["User-Agent"]  # default unchanged
+        n = len(netjail.calls)
+        bad = tor_svc.active_fetch(URL, user_agent="x\r\nX-Injected: 1")
+        assert bad["sent"] is False and "user_agent" in bad["error"] and len(netjail.calls) == n
+
+    def test_tag_prefix(self, netjail, tor_svc) -> None:  # noqa: ANN001
+        netjail.responder = lambda m, url, kw: _page(url)
+        for tag in ("tracker-a run 1", "tracker-a run 2", "tracker-b run 1"):
+            tor_svc.active_fetch(URL, evidence_tag=tag)
+        rows = tor_svc.evidence_list(tag_prefix="tracker-a ")["results"]["evidence"]["data"]["records"]
+        assert sorted(r["tag"] for r in rows) == ["tracker-a run 1", "tracker-a run 2"]
+
+
+class TestAssetCopy:
+    def test_read_only_copy_with_matching_hash(self, netjail, tor_svc, tmp_path) -> None:  # noqa: ANN001
+        import hashlib
+        import os
+        bundle = b"console.log('build 1')"
+        netjail.responder = lambda m, url, kw: make_response(url, 200, bundle, content_type="application/javascript")
+        url = URL + "assets/index-Ab12Cd34.js?v=1767225600"
+        out = tor_svc.asset_hash(url, save_evidence=True, copy_to=str(tmp_path / "builds"))
+        d = out["results"]["asset"]["data"]
+        copy = d["copy"]
+        assert copy["path"].endswith("index-Ab12Cd34.js") and copy["sha256_verified"] and copy["read_only"]
+        with open(copy["path"], "rb") as fh:
+            assert hashlib.sha256(fh.read()).hexdigest() == d["sha256"] == hashlib.sha256(bundle).hexdigest()
+        assert not os.access(copy["path"], os.W_OK)
+        assert os.path.exists(d["evidence"]["body_path"])  # the evidence store's own read-only blob
+        again = tor_svc.asset_hash(url, copy_to=str(tmp_path / "builds"))["results"]["asset"]["data"]["copy"]
+        assert again["path"] == copy["path"]  # same bytes: reused
+        netjail.responder = lambda m, url, kw: make_response(url, 200, b"changed", content_type="application/javascript")
+        other = tor_svc.asset_hash(url, copy_to=str(tmp_path / "builds"))["results"]["asset"]["data"]["copy"]
+        assert other["path"] != copy["path"] and other["sha256_verified"]  # never overwritten
+        for p in (copy["path"], other["path"]):
+            os.chmod(p, 0o600)  # let pytest clean up

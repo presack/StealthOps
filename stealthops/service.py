@@ -43,6 +43,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.cookiejar import DefaultCookiePolicy
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urljoin, urlparse
 
@@ -123,6 +124,64 @@ FETCH_HEADERS = {
 _PASSIVE_VARIANT_SCOPES = {"viewdns"}
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+
+_HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?\s*([A-Za-z0-9_.:-]+)", re.I)
+_META_CHARSET = re.compile(rb"<meta[^>]+?charset\s*=\s*[\"']?\s*([A-Za-z0-9_.:-]+)", re.I)
+
+
+def _codec(name: str | None) -> str | None:
+    import codecs
+    try:
+        return codecs.lookup(str(name or "").strip()).name if name else None
+    except LookupError:
+        return None
+
+
+def _decode_page(body: bytes, content_type: str = "", truncated: bool = False) -> tuple[str, dict[str, str]]:
+    """Text of an HTML/text body: charset declared in the Content-Type header, else <meta charset>
+    in the first 4 KB, else UTF-8 if the bytes are valid UTF-8, else a detected encoding, else
+    UTF-8 with replacement.  (requests' ISO-8859-1 default for text/* garbles UTF-8 pages.)"""
+    m = _HEADER_CHARSET.search(content_type or "")
+    name, source = _codec(m.group(1)) if m else None, "content-type header"
+    if not name:
+        m = _META_CHARSET.search(body[:4096])
+        name, source = (_codec(m.group(1).decode("ascii", "ignore")) if m else None), "meta charset"
+    if not name:
+        for cut in range(4 if truncated else 1):  # a cut-off body may end inside a multibyte character
+            try:
+                (body[:len(body) - cut] if cut else body).decode("utf-8")
+                name, source = "utf-8", "valid utf-8"
+                break
+            except UnicodeDecodeError:
+                continue
+    if not name:
+        try:
+            from charset_normalizer import from_bytes
+            best = from_bytes(body[:65536]).best()
+            name, source = (_codec(best.encoding) if best else None), "detected"
+        except Exception:
+            name = None
+    if not name:
+        name, source = "utf-8", "fallback"
+    return body.decode(name, errors="replace"), {"name": name, "source": source}
+
+
+_UA_OK = re.compile(r"^[\x20-\x7e]{1,512}$")
+
+
+def _fetch_headers(user_agent: str | None) -> dict[str, str]:
+    headers = dict(FETCH_HEADERS)
+    if user_agent:
+        if not _UA_OK.match(str(user_agent)):
+            raise ValueError("user_agent: printable ASCII, at most 512 characters")
+        headers["User-Agent"] = str(user_agent)
+    return headers
+
+
+def _safe_filename(url: str, sha256: str) -> str:
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(urlparse(url).path) or "")[:120].lstrip(".")
+    return name or f"{sha256}.bin"
+
 
 FETCH_ERROR_CLASSES = ("tor_unavailable", "connection_refused", "timeout", "tls_error", "unreachable",
                        "http_error", "error")
@@ -384,11 +443,16 @@ class StealthService:
         enforce_budgets: bool = True,
         load_keystore: bool = True,
         max_result_bytes: int | None = MAX_RESULT_BYTES,
+        allow_active: bool = False,
     ) -> None:
         """max_result_bytes: results are shaped for an LLM context by default (lists inside provider
         data capped, anything over ~40 KB shrunk with a warning).  Library callers pass None to get
-        every row unshrunk; entity paging (cap/offset) still applies."""
+        every row unshrunk; entity paging (cap/offset) still applies.
+        allow_active: active_fetch / asset_hash contact the target (through Tor); they refuse with
+        error "active_disabled" and send nothing unless this is True (the MCP server passes its
+        --allow-active flag)."""
         self.max_result_bytes = max_result_bytes
+        self.allow_active = bool(allow_active)
         if load_keystore:
             try:
                 from stealthops import keystore
@@ -835,12 +899,15 @@ class StealthService:
 
     def dns_history(self, name: str, providers: list[str] | str | None = None, rrtype: str | None = None,
                     limit: int = DEFAULT_LIST_CAP, offset: int = 0, defang: bool = False,
-                    fresh: bool = False, scope: str = "both", rrset_limit: int | None = None) -> dict[str, Any]:
+                    fresh: bool = False, scope: str = "both", rrset_limit: int | None = None,
+                    subdomain_limit: int | None = None) -> dict[str, Any]:
         """Passive DNS history.  For a domain, scope = "name" (the exact name's records), "subdomains"
         (names under it with their A/AAAA/CNAME history) or "both".  rrset_limit = DNSDB rrsets
         returned for the exact name (default DNSDB_RRSET_LIMIT or 25, up to 10000); SOA/HINFO rows
         never count against it and are reported in `dropped`.  rrtype ("NS" or "A,AAAA") makes DNSDB
-        query only those types (one query each) and filters entities.  limit/offset page entities."""
+        query only those types (one query each) and filters entities.  subdomain_limit = rows per
+        subdomain query (default DNSDB_SUBDOMAIN_LIMIT or 60, up to 10000).  A query that timed
+        out twice leaves a top-level "partial" warning.  limit/offset page entities."""
         selection = providers or ["dnsdb"]
         types = [t.strip().upper() for t in str(rrtype or "").replace(";", ",").split(",") if t.strip()]
         if scope not in ("both", "name", "subdomains"):
@@ -852,6 +919,8 @@ class StealthService:
             options["limit"] = max(1, min(int(rrset_limit), 10000))
         if types:
             options["rrtypes"] = types
+        if subdomain_limit:
+            options["subdomain_limit"] = max(1, min(int(subdomain_limit), 10000))
         result = self.lookup(name, selection, defang=defang, offset=offset, limit=limit, fresh=fresh,
                              _tool="dns_history", _allowed=HISTORY_PROVIDERS,
                              _options={"dnsdb": options} if options else None)
@@ -867,6 +936,10 @@ class StealthService:
                     f"dnsdb: exact-name rrsets limited to {dnsdb_data.get('rrset_limit')}"
                     + (f" ({more} more not returned)" if more else "")
                     + ": pass rrset_limit (up to 10000) or rrtype to see the rest")
+            if dnsdb_data.get("subdomain_limit_hit"):
+                result.setdefault("warnings", []).append(
+                    f"dnsdb: a subdomain query returned its limit of {dnsdb_data.get('subdomain_limit')} rows: "
+                    "more subdomains or records may exist; pass subdomain_limit (up to 10000)")
             if dnsdb_data.get("fetch_limit_hit"):
                 result.setdefault("warnings", []).append(
                     f"dnsdb: the exact-name query returned its maximum of {dnsdb_data['fetch_limit_hit']} rrsets "
@@ -1021,12 +1094,13 @@ class StealthService:
                     "network": "none: local store only (evidence / cases)"}
 
     def evidence_list(self, query: str | None = None, since: str | None = None, limit: int = 50,
-                      offset: int = 0, tag: str | None = None) -> dict[str, Any]:
+                      offset: int = 0, tag: str | None = None, tag_prefix: str | None = None) -> dict[str, Any]:
         """Saved active_fetch / asset_hash / vt_download records, newest first (local, no network).
-        tag = exactly the evidence_tag given to active_fetch (one run's records together)."""
+        tag = exactly the evidence_tag given to active_fetch (one run's records together);
+        tag_prefix = every tag starting with it (e.g. all runs of one script)."""
         def run() -> dict[str, Any]:
             q = refang(str(query or "").strip()) or None
-            rows = evidence.list_records(q, since, tag=tag)
+            rows = evidence.list_records(q, since, tag=tag, tag_prefix=tag_prefix)
             size = max(1, min(int(limit or 50), MAX_LIST_CAP))
             start = max(0, int(offset or 0))
             page = rows[start:start + size]
@@ -1755,8 +1829,9 @@ class StealthService:
     # ------------------------------------------------------------ urlscan stored results
 
     def _urlscan_analyze(self, label: str, url: str | None, body: bytes, truncated: bool) -> dict[str, Any]:
-        text = body.decode("utf-8", "replace")
+        text, encoding = _decode_page(body, truncated=truncated)
         item: dict[str, Any] = {"source": label, "url": url, "sha256": hashlib.sha256(body).hexdigest(),
+                                "encoding": encoding,
                                 "bytes": len(body), "truncated": truncated,
                                 "trackers": find_trackers(text), "contacts": find_contacts(text)}
         found = find_indicators(text)
@@ -2795,7 +2870,7 @@ class StealthService:
         return self._safe("ns_lookup", domain, run)
 
     def _tor_fetch(self, url: str, max_bytes: int, follow_redirects: bool = True,
-                   verify_tls: bool = True) -> dict[str, Any]:
+                   verify_tls: bool = True, headers: dict[str, str] | None = None) -> dict[str, Any]:
         """One GET through a verified Tor circuit.  Caller has already verified Tor.  Thread-safe:
         each call has its own session (no shared cookies or connections)."""
         proxy = self.tor.proxy_url
@@ -2810,7 +2885,7 @@ class StealthService:
             if not verify_tls:
                 import urllib3
                 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-            resp = session.get(url, headers=FETCH_HEADERS, timeout=FETCH_TIMEOUT, stream=True,
+            resp = session.get(url, headers=headers or FETCH_HEADERS, timeout=FETCH_TIMEOUT, stream=True,
                                allow_redirects=bool(follow_redirects), verify=bool(verify_tls),
                                proxies={"http": proxy, "https": proxy})
             certificate = _peer_certificate(resp) if resp.url.lower().startswith("https:") else None
@@ -2856,6 +2931,11 @@ class StealthService:
             return None, "refused: credentials in URL"
         return clean, None
 
+    def _active_disabled(self, tool: str, url: str) -> dict[str, Any]:
+        return self._envelope(tool, url, error="active_disabled", error_class="active_disabled", sent=False,
+                              detail="this tool contacts the target; create StealthService(allow_active=True) "
+                                     "(MCP: start the server with --allow-active) to enable it")
+
     def _fetch_failed(self, tool: str, url: str, exc: BaseException) -> dict[str, Any]:
         """A fetch that raised: classified, and Tor itself blamed only if its proxy is gone."""
         running = getattr(self.tor, "is_proxy_running", None)
@@ -2878,17 +2958,25 @@ class StealthService:
 
     def active_fetch(self, url: str, max_bytes: int = DEFAULT_FETCH_BYTES, include_body: bool = False,
                      save_evidence: bool = True, follow_redirects: bool = True, verify_tls: bool = True,
-                     evidence_tag: str | None = None) -> dict[str, Any]:
+                     evidence_tag: str | None = None, user_agent: str | None = None) -> dict[str, Any]:
         """One GET through a verified Tor circuit.  follow_redirects=False returns the first response
         (a 30x with its Location).  verify_tls=False accepts self-signed certificates (still Tor-only,
         GET-only); the certificate is reported either way.  Failures carry error_class:
         tor_unavailable (sent=false) | connection_refused | timeout | tls_error | unreachable | error;
         a 4xx/5xx answer is returned with error_class http_error.  evidence_tag labels the saved
-        record (evidence_list(tag=...)).  Safe to call from several threads."""
+        record (evidence_list(tag=...)).  user_agent replaces the default browser User-Agent.  Pages
+        are decoded with the declared charset, else <meta charset>, else UTF-8/detected (`encoding`).
+        Needs StealthService(allow_active=True).  Safe to call from several threads."""
         def run() -> dict[str, Any]:
+            if not self.allow_active:
+                return self._active_disabled("active_fetch", url)
             clean, problem = self._validate_fetch_url(url)
             if problem:
                 return self._envelope("active_fetch", url, error=problem, sent=False)
+            try:
+                req_headers = _fetch_headers(user_agent)
+            except ValueError as exc:
+                return self._envelope("active_fetch", clean, error=str(exc), sent=False)
             cap = max(1024, min(int(max_bytes or DEFAULT_FETCH_BYTES), MAX_FETCH_BYTES))
             if not self._tor_ready():
                 out = self._tor_unavailable("active_fetch", clean)
@@ -2896,12 +2984,13 @@ class StealthService:
                 return out
             started = time.monotonic()
             try:
-                got = self._tor_fetch(clean, cap, follow_redirects=follow_redirects, verify_tls=verify_tls)
+                got = self._tor_fetch(clean, cap, follow_redirects=follow_redirects, verify_tls=verify_tls,
+                                      headers=req_headers)
             except Exception as exc:
                 return self._fetch_failed("active_fetch", clean, exc)
             resp: requests.Response = got["response"]
-            text = got["body"].decode(resp.encoding or "utf-8", errors="replace")
             ctype = resp.headers.get("content-type", "")
+            text, encoding = _decode_page(got["body"], ctype, truncated=got["truncated"])
             title = None
             assets: list[str] = []
             if "html" in ctype.lower() or text.lstrip()[:15].lower().startswith(("<!doctype", "<html")):
@@ -2924,6 +3013,8 @@ class StealthService:
                 "location": resp.headers.get("location") if resp.is_redirect else None,
                 "redirects_followed": bool(follow_redirects),
                 "tls_verified": bool(verify_tls) if clean.lower().startswith("https:") else None,
+                "encoding": encoding,
+                "user_agent": req_headers["User-Agent"] if user_agent else "default",
                 "certificate": got.get("certificate"),
                 "redirects": [{"url": r.url, "status_code": r.status_code, "location": r.headers.get("location")}
                               for r in resp.history],
@@ -3007,18 +3098,61 @@ class StealthService:
             warnings.append(f"evidence not saved: {str(exc)[:200]}")
             return {"saved": False}
 
-    def asset_hash(self, url: str, max_bytes: int = ASSET_MAX_BYTES, save_evidence: bool = False) -> dict[str, Any]:
+    def _copy_asset(self, folder: str, url: str, got: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
+        """Read-only copy of fetched bytes in a caller's folder; never overwrites different content."""
+        import stat
+        try:
+            base = os.path.abspath(os.path.expanduser(str(folder)))
+            os.makedirs(base, exist_ok=True)
+            name = _safe_filename(url, got["sha256"])
+            path = os.path.join(base, name)
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    same = hashlib.sha256(fh.read()).hexdigest() == got["sha256"]
+                if not same:
+                    stem, ext = os.path.splitext(name)
+                    path = os.path.join(base, f"{stem}.{got['sha256'][:12]}{ext}")
+            if not os.path.exists(path):
+                tmp = path + ".tmp"
+                with open(tmp, "wb") as fh:
+                    fh.write(got["body"])
+                os.replace(tmp, path)
+                os.chmod(path, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
+                evidence._mark_untrusted(Path(path))
+            with open(path, "rb") as fh:
+                ok = hashlib.sha256(fh.read()).hexdigest() == got["sha256"]
+            if got.get("truncated"):
+                warnings.append("copy holds only the first max_bytes of the asset (truncated)")
+            return {"path": path, "sha256": got["sha256"], "sha256_verified": ok, "read_only": True,
+                    "truncated": bool(got.get("truncated"))}
+        except OSError as exc:
+            warnings.append(f"copy not written: {str(exc)[:200]}")
+            return {"path": None, "error": str(exc)[:200]}
+
+    def asset_hash(self, url: str, max_bytes: int = ASSET_MAX_BYTES, save_evidence: bool = False,
+                   copy_to: str | None = None, user_agent: str | None = None,
+                   evidence_tag: str | None = None) -> dict[str, Any]:
+        """SHA-256 (and favicon hash for images) of one asset through Tor.  save_evidence keeps the
+        bytes in the evidence store (read-only blob; path in evidence.body_path).  copy_to=<folder>
+        (library use) also writes a read-only copy named after the URL's file name, checked
+        against the SHA-256.  Needs StealthService(allow_active=True)."""
         def run() -> dict[str, Any]:
+            if not self.allow_active:
+                return self._active_disabled("asset_hash", url)
             clean, problem = self._validate_fetch_url(url)
             if problem:
                 return self._envelope("asset_hash", url, error=problem, sent=False)
+            try:
+                headers = _fetch_headers(user_agent)
+            except ValueError as exc:
+                return self._envelope("asset_hash", clean, error=str(exc), sent=False)
             cap = max(1024, min(int(max_bytes or ASSET_MAX_BYTES), ASSET_MAX_BYTES))
             if not self._tor_ready():
                 out = self._tor_unavailable("asset_hash", clean)
                 out["error_class"] = "tor_unavailable"
                 return out
             try:
-                got = self._tor_fetch(clean, cap)
+                got = self._tor_fetch(clean, cap, headers=headers)
             except Exception as exc:
                 return self._fetch_failed("asset_hash", clean, exc)
             resp = got["response"]
@@ -3038,7 +3172,9 @@ class StealthService:
                                                 "false pivot)")
                 warnings.append(data["favicon_hash_refused"])
             if save_evidence:
-                data["evidence"] = self._save_evidence("asset_hash", clean, got, data, warnings)
+                data["evidence"] = self._save_evidence("asset_hash", clean, got, data, warnings, tag=evidence_tag)
+            if copy_to:
+                data["copy"] = self._copy_asset(copy_to, clean, got, warnings)
             return self._envelope("asset_hash", clean, target_type="url",
                                   results={"asset": {"ok": True, "class": "active-target", "cached_at": None,
                                                      "data": data, "error": None}},

@@ -140,3 +140,49 @@ class TestHeavySoaChurn:
         finally:
             s.MAX_RESULT_BYTES = old
         assert not out.get("summary") and isinstance(_dnsdb(out)["rrsets"], list)
+
+
+class TestSubdomainPart:
+    def test_subdomain_limit_and_hit(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = responder
+        out = svc_keyed.dns_history(TARGET_DOMAIN, scope="subdomains", subdomain_limit=2)
+        limits = {int(parse_qs(urlparse(c.url).query)["limit"][0]) for c in netjail.calls}
+        assert limits == {2} and _dnsdb(out)["subdomain_limit_hit"] is True
+        assert any("subdomain query returned its limit of 2" in w for w in out["warnings"])
+        roomy = svc_keyed.dns_history(TARGET_DOMAIN, scope="subdomains", subdomain_limit=200)
+        assert not _dnsdb(roomy).get("subdomain_limit_hit") and _dnsdb(roomy)["subdomain_limit"] == 200
+
+    def test_timeout_retried_once_then_partial_warning(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        import requests
+        attempts = []
+
+        def flaky(m, url, kw):  # noqa: ANN001
+            path = unquote(urlparse(url).path)
+            if path.endswith(f"*.{TARGET_DOMAIN}/AAAA"):
+                attempts.append(kw.get("timeout"))
+                if len(attempts) == 1:  # how requests reports a timeout during the body download
+                    raise requests.exceptions.ConnectionError("HTTPSConnectionPool(host='dnsdb.example', "
+                                                              "port=443): Read timed out.")
+                raise requests.exceptions.ReadTimeout("Read timed out. (read timeout=30)")
+            return responder(m, url, kw)
+        netjail.responder = flaky
+        out = svc_keyed.dns_history(TARGET_DOMAIN)
+        assert len(attempts) == 2 and attempts[1] != attempts[0]  # one retry, longer timeout
+        assert any("partial: subdomain query AAAA timed out (after one retry)" in w for w in out["warnings"])
+        assert _dnsdb(out)["subdomain_rrsets"]  # the A/CNAME rows still came back
+        assert _dnsdb(out)["calls_made"] == 6  # the retry is a query too
+
+    def test_timeout_then_success(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        import requests
+        failed = []
+
+        def once(m, url, kw):  # noqa: ANN001
+            if unquote(urlparse(url).path).endswith(f"*.{TARGET_DOMAIN}/A") and not failed:
+                failed.append(1)
+                raise requests.exceptions.ReadTimeout("Read timed out.")
+            return responder(m, url, kw)
+        netjail.responder = once
+        out = svc_keyed.dns_history(TARGET_DOMAIN)
+        assert not any("partial" in w for w in out["warnings"])
+        assert {r["rrname"].rstrip(".") for r in _dnsdb(out)["subdomain_rrsets"]} == {f"www.{TARGET_DOMAIN}",
+                                                                                     f"mail.{TARGET_DOMAIN}"}

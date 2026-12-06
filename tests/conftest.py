@@ -219,7 +219,7 @@ def _no_tranco_spacing(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # no
 def svc(isolated_env):  # noqa: ANN001
     """A service with no API keys and Tor up."""
     from stealthops.service import StealthService
-    return StealthService(tor_engine=FakeTor(up=True), load_keystore=False)
+    return StealthService(tor_engine=FakeTor(up=True), load_keystore=False, allow_active=True)
 
 
 @pytest.fixture
@@ -231,4 +231,4 @@ def svc_keyed(isolated_env, monkeypatch):  # noqa: ANN001
     for k, v in FAKE_KEYS.items():
         monkeypatch.setenv(k, v)
     budget._reset_for_tests()
-    return StealthService(tor_engine=FakeTor(up=True), load_keystore=False)
+    return StealthService(tor_engine=FakeTor(up=True), load_keystore=False, allow_active=True)

@@ -117,7 +117,7 @@ class TestSearch:
         assert any("per-install" in w for w in svc_keyed.shodan_search("http.html_hash:111")["warnings"])
 
     def test_no_key(self, netjail, isolated_env) -> None:  # noqa: ANN001
-        s = StealthService(tor_engine=FakeTor(up=True), load_keystore=False)
+        s = StealthService(tor_engine=FakeTor(up=True), load_keystore=False, allow_active=True)
         assert s.shodan_search("port:443")["error"] == "missing_api_key" and netjail.calls == []
 
 

@@ -20,12 +20,12 @@ from stealthops.service import StealthService
 
 @pytest.fixture
 def svc_down(isolated_env):  # noqa: ANN001
-    return StealthService(tor_engine=FakeTor(up=False), load_keystore=False)
+    return StealthService(tor_engine=FakeTor(up=False), load_keystore=False, allow_active=True)
 
 
 @pytest.fixture
 def svc_up(isolated_env):  # noqa: ANN001
-    return StealthService(tor_engine=FakeTor(up=True), load_keystore=False)
+    return StealthService(tor_engine=FakeTor(up=True), load_keystore=False, allow_active=True)
 
 
 @pytest.fixture
