@@ -206,6 +206,21 @@ Long jobs return a `job_id`: poll `bulk_status`. Read `networks` (several target
 and the entities shared by several targets first, but a shared ASN, hoster or CDN is not a
 link; check noise tags. Then `lookup` the interesting rows individually for full detail.
 
+**Censys.** Needs the organization ID (`list_providers` shows `censys.account`); almost every
+call costs one org credit and the credits left are reported in `quota.censys_account`. A
+`lookup` on an IP lists the hostnames currently resolving to it (`forward_dns_names`): on
+shared hosting most are unrelated tenants. `censys_history(ip)` is the dated version: each
+name that resolved to the IP with first/last seen, per-port spans (title, server, software,
+certificate, JARM, SSH banner) and a change list. Its reach depends on the plan (about 90 days
+or more), shorter than Shodan's, so use both: Shodan for when a service first appeared years
+ago, Censys for which names pointed at the IP in the last months. Pages hold 100 events and
+routine re-scans fill most of them: start with the default `max_pages` and raise it only when
+`covered_back_to` stops short of the window you need. `censys_search` takes CenQL:
+`web.hostname:"<domain>"` (the `:` match also finds look-alikes such as `<domain>.<tld>`),
+`cert.names:"<domain>"`, `host.dns.names:"<domain>"`,
+`host.services.endpoints.http.html_title="<title>"`; size a query with
+`by="host.autonomous_system.asn"` (one credit for the counts) before paging hits.
+
 **Shodan.** `shodan_search` always gets the total (and facets such as `country:5,org:5`)
 from Shodan's free count endpoint first; a page of 100 results costs one query credit for
 filtered queries or page > 1, and credits are budgeted monthly. Size a query with

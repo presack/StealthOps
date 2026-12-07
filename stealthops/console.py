@@ -487,6 +487,10 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("    ct [domain] [expired]          certificate transparency (crt.sh): names + issuers")
             print("    shodan history [ip]            per-port history (free)")
             print("    shodan search|count <query>    Shodan search (count is free; a page may cost a credit)")
+            print("    censys history [ip] [days=90]  Censys timeline: port spans, names that resolved here")
+            print("                                     (1 credit per 100 events; pages=N caps it, default 6)")
+            print("    censys search <query>          Censys hosts / web properties / certs (1 credit a page)")
+            print("    censys count <query> [by=f]    total, or value counts by a field (1 credit)")
             print("    fp <kind> <value> [count]      Shodan hosts sharing a fingerprint (favicon, html, title,")
             print("                                     headers, dom, jarm, cert, serial); file=<sha256> hashes a")
             print("                                     saved evidence file; count is free, a page may cost a credit")
@@ -585,7 +589,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                     if _ks_set_cfg(provider_arg, parts[2]):
                         print(f"config saved for {parts[1]}")
                     else:
-                        print(f"error: could not save config for '{parts[1]}'")
+                        print(f"error: invalid value for '{parts[1]}'")
                 elif provider_arg not in _WO:
                     print(f"error: unknown provider or config '{parts[1]}'")
                     known = list(_WO) + list(_CFG.keys())
@@ -1290,6 +1294,8 @@ PIVOT_USAGE = {
     "record": "usage: record <txt|ns|mx> <value> [since=YYYY-MM-DD]   (quote TXT values with spaces)",
     "ct": "usage: ct <domain> [expired]",
     "shodan": "usage: shodan history <ip> | shodan search <query> [page=N] | shodan count <query>",
+    "censys": ("usage: censys history <ip> [days=N] [pages=N] | censys search <query> [size=N] | "
+               "censys count <query> [by=<field>] [n=N]"),
     "fp": ("usage: fp <favicon|html|title|headers|dom|jarm|cert|serial> <value> [count] [page=N]\n"
            "       fp <favicon|html|title> file=<sha256>   (hash computed from an evidence-store file)"),
     "urlscan": "usage: urlscan search <query> [distinct=domain|apex|ip] | urlscan result <uuid>",
@@ -1322,6 +1328,8 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
     sub = parts[1].lower() if len(parts) > 1 else ""
     if cmd in ("shodan", "sh") and sub in ("history", "search", "count"):
         cmd = "shodan"
+    elif cmd in ("censys", "cs") and sub in ("history", "search", "count"):
+        cmd = "censys"
     elif cmd in ("urlscan", "us") and sub in ("search", "result"):
         cmd = "urlscan"
     elif cmd in ("case", "cases", "export", "baseline"):
@@ -1358,6 +1366,31 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         if not domain:
             return PIVOT_USAGE["ct"]
         return "ct_search", {"domain": domain, "include_expired": any(w.lower() == "expired" for w in parts[1:])}
+    if cmd == "censys":
+        words, opts = _split_options(parts[2:], {"days", "pages", "size", "by", "n"})
+        if sub == "history":
+            ip = refang(words[0]) if words else last_target
+            if not ip:
+                return PIVOT_USAGE["censys"]
+            kwargs = {"ip": ip}
+            if opts.get("days", "").isdigit():
+                kwargs["days"] = int(opts["days"])
+            if opts.get("pages", "").isdigit():
+                kwargs["max_pages"] = int(opts["pages"])
+            return "censys_history", kwargs
+        if not words:
+            return PIVOT_USAGE["censys"]
+        kwargs = {"query": " ".join(words)}
+        if sub == "count":
+            if opts.get("by"):
+                kwargs["by"] = opts["by"]
+                if opts.get("n", "").isdigit():
+                    kwargs["buckets"] = int(opts["n"])
+            else:
+                kwargs["count_only"] = True
+        elif opts.get("size", "").isdigit():
+            kwargs["page_size"] = int(opts["size"])
+        return "censys_search", kwargs
     if cmd == "shodan":
         words, opts = _split_options(parts[2:], {"page"})
         if sub == "history":
@@ -1485,7 +1518,7 @@ def next_page(last: dict) -> tuple[str, dict] | None:
     if result.get("next_offset") is not None and method in _OFFSET_METHODS:
         kwargs["offset"] = result["next_offset"]
         return method, kwargs
-    if result.get("next_cursor") and method == "urlscan_search":
+    if result.get("next_cursor") and method in ("urlscan_search", "censys_search"):
         kwargs["cursor"] = result["next_cursor"]
         return method, kwargs
     if result.get("next_page") and method in ("shodan_search", "fingerprint_search"):

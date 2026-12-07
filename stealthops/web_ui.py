@@ -1985,6 +1985,7 @@ def build_app(
         ("ip", "domain", "url"): "IP · Domain · URL",
         ("ip", "domain"): "IP · Domain",
         ("ip", "asn"): "IP · ASN",
+        ("ip", "domain", "url", "asn"): "IP · Domain · URL · ASN",
         ("ip",): "IP",
         ("domain", "url"): "Domain · URL",
         ("asn",): "ASN",

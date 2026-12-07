@@ -10,6 +10,7 @@ CONFIG_ENTRIES applies to all interfaces (wizard, console set-key, web UI).
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -48,6 +49,17 @@ CONFIG_ENTRIES: list[dict] = [
             "Leave blank to use the default public endpoint (https://api.dnsdb.info/dnsdb/v2)."
         ),
     },
+    {
+        "name": "censys_org",
+        "env_var": "CENSYS_ORGANIZATION_ID",
+        "display_name": "Censys Organization ID",
+        "before": "censys",
+        "pattern": r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+        "description": (
+            "Censys Platform organization ID (UUID, shown in the Platform UI under your organization). "
+            "Without it the API treats a paid PAT as a free account: no search, aggregate or history."
+        ),
+    },
 ]
 
 # Lookup tables built once from CONFIG_ENTRIES
@@ -61,6 +73,7 @@ _TARGET_LABELS: dict[tuple[str, ...], str] = {
     ("ip", "domain", "url"): "IP · Domain · URL",
     ("ip", "domain"): "IP · Domain",
     ("ip", "asn"): "IP · ASN",
+    ("ip", "domain", "url", "asn"): "IP · Domain · URL · ASN",
     ("ip",): "IP",
     ("domain", "url"): "Domain · URL",
     ("asn",): "ASN",
@@ -169,6 +182,10 @@ def set_config(name: str, value: str) -> bool:
     if not entry:
         return False
     env_var = entry["env_var"]
+    value = str(value or "").strip()
+    pattern = entry.get("pattern")
+    if value and pattern and not re.match(pattern, value):
+        return False
     data = _read_file()
     if value:
         data[env_var] = value
@@ -286,7 +303,9 @@ def run_setup_wizard() -> None:
                 return
             if new_val == "":
                 continue
-            set_config(cfg["name"], new_val)
+            if not set_config(cfg["name"], new_val):
+                print("  [not saved — invalid format]")
+                continue
             changes += 1
             print("  [saved]")
 

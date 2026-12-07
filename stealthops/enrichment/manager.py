@@ -41,10 +41,11 @@ from stealthops.utils import expand_secret, redact, redact_obj, secret_values_fr
 TRAFFIC_CLASSES = ("passive-third-party", "resolver", "active-target")
 
 # Max simultaneous lookups per provider across all threads in this process.
-# Censys answers HTTP 429 "too many active requests" to parallel calls; the
+# Censys answers HTTP 429 "too many active requests" past the organization's concurrency
+# (1 on Free/Starter, more on paid tiers; a timed-out request keeps its slot); the
 # others have per-second/minute limits that bursts trip.  Unlisted = unlimited.
 PROVIDER_CONCURRENCY: dict[str, int] = {
-    "censys": 1, "shodan": 1, "securitytrails": 1, "validin": 1, "virustotal": 2, "dnsdb": 2,
+    "censys": 3, "shodan": 1, "securitytrails": 1, "validin": 1, "virustotal": 2, "dnsdb": 2,
 }
 _PROVIDER_SEMAPHORES = {name: threading.BoundedSemaphore(n) for name, n in PROVIDER_CONCURRENCY.items()}
 # Retry the same key on a transient 429 before moving on to the next key.
@@ -96,7 +97,7 @@ class ProviderSpec:
 PROVIDER_SPECS: dict[str, ProviderSpec] = {
     "virustotal": ProviderSpec("virustotal", "VirusTotal", ("VIRUSTOTAL_API_KEY", "VT_API_KEY"), True, ("ip", "domain", "url")),
     "shodan": ProviderSpec("shodan", "Shodan", ("SHODAN_API_KEY",), True, ("ip", "asn", "domain")),
-    "censys": ProviderSpec("censys", "Censys", ("CENSYS_API_KEY", "CENSYS_API_ID", "CENSYS_API_SECRET"), True, ("ip", "asn")),
+    "censys": ProviderSpec("censys", "Censys", ("CENSYS_API_KEY", "CENSYS_API_ID", "CENSYS_API_SECRET"), True, ("ip", "domain", "url", "asn")),
     "spur": ProviderSpec("spur", "Spur", ("SPUR_API_KEY",), True, ("ip",)),
     "viewdns": ProviderSpec("viewdns", "ViewDNS", ("VIEWDNS_API_KEY",), True, ("ip", "domain", "url")),
     # Live DNS/MX/SPF/DMARC/PTR checks: MXToolbox queries the target's nameservers.
@@ -306,6 +307,7 @@ class EnrichmentManager:
             ("ip", "domain", "url"): "IP · Domain · URL",
             ("ip", "domain"):        "IP · Domain",
             ("ip", "asn"):           "IP · ASN",
+            ("ip", "domain", "url", "asn"): "IP · Domain · URL · ASN",
             ("ip",):                 "IP",
             ("domain", "url"):       "Domain · URL",
             ("asn",):                "ASN",

@@ -94,7 +94,7 @@ class TestRateSafety:
         mgr_mod.EnrichmentManager()._run_provider("censys", TARGET_IP, "k")
         assert len(calls) == 1
 
-    def test_censys_never_runs_concurrently(self, monkeypatch, keyed) -> None:  # noqa: ANN001
+    def test_censys_concurrency_is_capped(self, monkeypatch, keyed) -> None:  # noqa: ANN001
         from stealthops.enrichment import manager as mgr_mod
         active, peak, lock = [0], [0], threading.Lock()
 
@@ -111,12 +111,12 @@ class TestRateSafety:
 
         monkeypatch.setitem(mgr_mod._PROVIDER_ADAPTERS, "censys", Adapter)
         manager = mgr_mod.EnrichmentManager()
-        threads = [threading.Thread(target=manager._run_provider, args=("censys", TARGET_IP, "k")) for _ in range(4)]
+        threads = [threading.Thread(target=manager._run_provider, args=("censys", TARGET_IP, "k")) for _ in range(8)]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
-        assert peak[0] == 1
+        assert 1 < peak[0] <= mgr_mod.PROVIDER_CONCURRENCY["censys"] == 3
 
 
 class TestPartialProviders:

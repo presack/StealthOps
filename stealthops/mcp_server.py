@@ -35,7 +35,7 @@ StealthOps: privacy-hardened infrastructure OSINT (domains, IPs, URLs, ASNs).
 
 Rules this server enforces:
 - Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, reverse_lookup,
-  record_search, shodan_search, shodan_history, fingerprint_search, bulk_lookup, bulk_status, urlscan_result, ct_search,
+  record_search, shodan_search, shodan_history, censys_search, censys_history, fingerprint_search, bulk_lookup, bulk_status, urlscan_result, ct_search,
   baseline_check,
   list_providers) use
   third-party data only and never contact the target or its nameservers. evidence_list / evidence_get
@@ -244,6 +244,32 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         then. Use it to date when a panel appeared. Returns ready-made `pivot_queries` for
         shodan_search / fingerprint_search. Costs no query credits; never contacts the IP."""
         return await call(service.shodan_history, ip, fresh=fresh, defang=defang)
+
+    @server.tool(annotations=passive)
+    async def censys_search(query: str, page_size: int = 25, cursor: str | None = None, count_only: bool = False,
+                            by: str | None = None, buckets: int = 10, fresh: bool = False,
+                            defang: bool = False) -> dict[str, Any]:
+        """Search Censys (CenQL, passive: never contacts the hosts). Hosts, web properties and
+        certificates, e.g. web.hostname:"example.com", cert.names:"example.com",
+        host.dns.names:"example.com", host.autonomous_system.asn=64500,
+        host.services.port=8443 and host.location.country_code="NL". by=<field> returns value
+        counts instead of hits (e.g. by="host.services.port", "host.autonomous_system.asn",
+        "web.endpoints.http.html_title"). Every call costs 1 Censys credit (count_only fetches
+        one hit for the total; cached results cost nothing); `credit_cost` and credits left are
+        reported. next_cursor pages on. Needs the Censys organization ID."""
+        return await call(service.censys_search, query, page_size=page_size, cursor=cursor, count_only=count_only,
+                          by=by, buckets=buckets, fresh=fresh, defang=defang)
+
+    @server.tool(annotations=passive)
+    async def censys_history(ip: str, days: int = 90, max_pages: int = 6, fresh: bool = False,
+                             defang: bool = False) -> dict[str, Any]:
+        """Censys event history for one IP: per-port spans (protocol, title, status, server,
+        software, TLS cert, JARM, SSH banner) with first/last seen, every hostname that resolved
+        to the IP (forward DNS) with first/last seen, reverse DNS over time, and a change list.
+        Complements shodan_history: shorter reach (plan-dependent, ~90+ days) but it records
+        which names pointed here and when. 1 credit per 100 events; walks back `days` and stops
+        after max_pages (report says how far it got). Never contacts the IP."""
+        return await call(service.censys_history, ip, days=days, max_pages=max_pages, fresh=fresh, defang=defang)
 
     @server.tool(annotations=passive)
     async def fingerprint_search(kind: str, value: str | None = None, evidence_sha256: str | None = None,

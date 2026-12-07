@@ -81,6 +81,10 @@ record txt "<value>"          domains publishing an exact TXT value (verificatio
 ct [domain] [expired]         certificate transparency (crt.sh): names, issuers, co-certificate names
 shodan history <ip>           per-port history with pivot queries (free)
 shodan count|search <query>   Shodan search (count is free; a page can cost a query credit)
+censys history <ip>           Censys timeline: per-port spans, names that resolved to the IP, changes
+                              options: days=N (default 90), pages=N (default 6; 1 credit per page)
+censys search <query>         Censys hosts / web properties / certificates (CenQL; 1 credit a page)
+censys count <query> [by=f]   total, or value counts by a field such as host.services.port (1 credit)
 fp <kind> <value> [count]     hosts sharing a fingerprint: favicon, html, title, headers, dom, jarm,
                               cert, serial; fp favicon file=<sha256> hashes a saved evidence file
 urlscan search <query>        search existing urlscan.io scans (never submits a scan)
@@ -227,7 +231,7 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 | urlscan.io | `us` | IP · Domain · URL | Yes |
 | AlienVault OTX | `otx` | IP · Domain | Yes |
 | Shodan | `sh` | IP · ASN · Domain | Yes (a domain lookup spends 1 search credit) |
-| Censys | `cs` | IP · ASN | Yes |
+| Censys | `cs` | IP · Domain · URL · ASN | Yes (Platform token + organization ID; most calls cost 1 org credit, a domain lookup 3) |
 | GreyNoise | `gn` | IP · ASN | Yes |
 | Spur | `sr` | IP | Yes |
 | AbuseIPDB | `ab` | IP | Yes |
@@ -241,6 +245,8 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 | Validin | `vl` | IP · Domain | Yes — on-demand only, personal mode only |
 
 Keys are stored in `%LOCALAPPDATA%\StealthOps\keys.env` (Windows) or `~/.config/stealthops/keys.env` (Linux). Environment variables take precedence at startup; the MCP server and library re-read `keys.env` on every call (it wins over the environment there), and on Windows they also pick up a user-level variable changed while they run. Several keys for one provider go comma-separated (`SHODAN_API_KEY=<key1>,<key2>`): the next key is tried when one is refused or rate-limited, and for Shodan the key with the most query credits goes first. The MCP `list_providers` tool shows how many keys each provider has, where they came from, and each Shodan key's plan and credits by index (never the keys). Keys are redacted from all output, including provider error messages, which can otherwise contain the request URL with the key in it.
+
+**Censys** needs a Platform personal access token (`CENSYS_API_KEY`) and, for anything beyond a host lookup, your organization ID: `set-key censys_org <uuid>` (console), `stealthops --set-key censys_org <uuid>`, the setup wizard or the web settings page, or the `CENSYS_ORGANIZATION_ID` environment variable. Without it Censys treats a paid token as a free account (no domain lookups, search or history). With it, IP lookups list software, page titles, certificates, the hostnames currently resolving to the IP and version-matched CVEs (CISA KEV first); domain lookups count and sample web properties, certificates and hosts carrying the name; `censys history <ip>` and `censys search|count` cover the rest. The org's credit balance caps the Censys budget.
 
 `stealthops --providers` shows each provider's **traffic class**: `passive` (only the provider sees the lookup) or `resolver` (the provider resolves the name live, so the target's nameservers are queried).
 
@@ -342,6 +348,8 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 | `record_search` | Domains carrying a DNS value: exact, case-sensitive TXT tokens (`google-site-verification=`, `MS=`, ...) plus case/containing variants; NS/MX like `reverse_lookup` | third-party databases only |
 | `shodan_search` | Shodan search with the total/facets from the free count endpoint first; a page of results spends 1 query credit (budgeted, reported) | Shodan only |
 | `shodan_history` | Per-port banner timeline for an IP (title, hashes, server, cert, first/last seen) plus ready-made pivot queries; free | Shodan only |
+| `censys_search` | Censys CenQL search over hosts, web properties and certificates (`web.hostname:"x"`, `cert.names:"x"`, `host.dns.names:"x"`, ...), or value counts with `by=<field>`; 1 credit per page, cursor paging | Censys only |
+| `censys_history` | Censys event history for an IP: per-port spans (protocol, title, server, software, cert, JARM, SSH banner), every hostname that resolved to the IP with first/last seen, reverse DNS and a change list; 1 credit per 100 events, `days` / `max_pages` | Censys only |
 | `fingerprint_search` | Hosts sharing a favicon, title/HTML/header/DOM hash, JARM or certificate; favicon/title/HTML hashes can be computed from files in the evidence store | Shodan only |
 | `ct_search` | Certificate-transparency names for a domain and its subdomains (crt.sh), with validity windows, issuers and names on other domains sharing a certificate | crt.sh only |
 | `baseline_check` | Background rate of a recurring name on random IPs (same ASN or global) via reverse passive DNS, with a verdict against your observed rate | DNSDB + RIPEstat only |
@@ -506,6 +514,7 @@ Tests: `pip install -r requirements-dev.txt` then `python -m pytest tests` (no n
 Full notes are on the [releases page](https://github.com/presack/StealthOps/releases).
 
 - **v1.1.41**: internal refactor, no behaviour change: the code now lives in the `stealthops/` package (`python main.py` still works, `python -m stealthops` too) and the tests are grouped by feature.
+- **v1.1.47**: Censys rebuilt on the Platform API. Your organization ID is a setting (`set-key censys_org <uuid>`, wizard, web settings, CLI `--set-key`, or `CENSYS_ORGANIZATION_ID`; validated as a UUID): without it Censys treats a paid token as free. IP lookups now show software, titles, server, certificate and favicon hash per service, hostnames resolving to the IP, and CVEs with KEV/EPSS; domains and URLs are supported (web properties, certificates and hosts carrying the name, subdomains, look-alike hostnames kept apart). New `censys history <ip> [days=N] [pages=N]` (per-port spans, forward/reverse DNS over time, changes) and `censys search|count <query> [by=<field>]` in the console, as MCP tools and library methods. The org credit balance caps the Censys budget (`providers` / `list_providers` show it); up to 3 Censys requests run at once with retries on "too many active requests" and timeouts. History tables (Censys and Shodan per-port spans) now render in the console.
 - **v1.1.46**: Shodan works on domains: one search credit per lookup (counted against the Shodan search budget; free counts only once it is spent) lists the hosts for `hostname:<domain>` grouped by IP, possible origin servers first and CDN edges last (including Akamai edge servers in ISP address space, recognized from the banner), with ports, titles, software, CVEs, non-web services and subdomains, plus a free count of hosts serving the domain's certificate under another name. Console `mcp` / `mcp setup` / `mcp test` / `mcp remove` for MCP registration. The banner's new "Target Contact" line shows passive and header state together. No more python-whois socket errors printed over the spinner (TLDs such as .dev have no port-43 server), and no cache-migration notice.
 - **v1.1.45**: library scripts can no longer contact a target by accident: `active_fetch` / `asset_hash` need `StealthService(allow_active=True)` (the MCP server passes `--allow-active`). UTF-8 pages served without a charset are no longer garbled (charset from header, `<meta>`, UTF-8 check or detection; `encoding` reported; urlscan bodies too). `dns_history(subdomain_limit=)` with `subdomain_limit_hit`; DNSDB timeouts retried once (including read timeouts during the download, which `requests` reports as connection errors), then a top-level partial warning. `asset_hash(copy_to=)` read-only copies; `user_agent` per call; `evidence_list(tag_prefix=)`.
 - **v1.1.44**: `dns_history` no longer loses records near the domain itself: SOA churn (often most of a domain's rrsets) used to fill the 25-row limit before being dropped, hiding NS/MX/TXT/AAAA history; now it is dropped first and counted in `dropped`, with `scope`, `rrset_limit` and `rrtype` (a real typed query) and a warning when rows were cut. Passive DNS `rdata` is a list (multi-address rows now give an entity per address). Every DNSDB HTTP query is counted, not one per lookup. Library mode: no automatic summary of large `lookup`/`dns_history` results; bulk rows list their own entities and shared entities keep every target. `active_fetch`: `follow_redirects`, `verify_tls` with the certificate as evidence, `error_class`, `evidence_tag`; Shodan history spans carry `port`/`transport`.

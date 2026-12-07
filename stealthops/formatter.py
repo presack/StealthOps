@@ -391,6 +391,8 @@ def build_enrichment_consensus(enrichment_data: dict) -> list[str]:
             return "low", f"{provider}: no malicious/noise flags"
 
         if provider == "censys":
+            if payload.get("domain"):
+                return "unknown", f"{provider}: domain counts are exposure, not risk"
             if str(payload.get("target_type")) == "asn":
                 matches = int(payload.get("match_count", 0) or 0)
                 if matches >= 500:
@@ -562,6 +564,17 @@ def _data_lines(data: Any, full: bool, indent: str = "  ") -> list[str]:
             inner = [f"{k}={_short(v, 40)}" for k, v in value.items() if not isinstance(v, (dict, list)) and v not in (None, "")]
             if inner:
                 out.append(f"{indent}{key}: {'  '.join(inner[:8])}")
+            grouped = {k: v for k, v in value.items() if isinstance(v, list) and v and isinstance(v[0], dict)}
+            if grouped:  # e.g. per-port history spans: {"443/tcp": [{first_seen, last_seen, title, ...}]}
+                out.append(f"{indent}{key}:")
+                for sub, rows in grouped.items():
+                    shown = rows if full else rows[-5:]
+                    more = "" if full or len(rows) <= 5 else f" (last 5 of {len(rows)}; 'full' shows all)"
+                    out.append(f"{indent}  {sub}{more}")
+                    for row in shown:
+                        cells = [f"{k}={_short(v, 50)}" for k, v in row.items()
+                                 if not isinstance(v, (dict, list)) and v not in (None, "")][:9]
+                        out.append(f"{indent}    - {'  '.join(cells)}")
     return out
 
 
@@ -724,6 +737,12 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             ("validin", "resolved_domains"): ["type", "value", "first_seen", "last_seen"],
             ("validin", "pivots"): ["type", "value", "first_seen", "last_seen"],
             ("validin", "nameserver_for"): ["value", "first_seen", "last_seen"],
+            ("censys", "services"): ["port", "protocol", "software", "title", "server", "kev"],
+            ("censys", "forward_dns_names (resolve to this ip)"): ["name", "record_type", "last_seen"],
+            ("censys", "top vulnerabilities"): ["id", "port", "severity", "kev", "epss", "cvss"],
+            ("censys", "web_properties sample"): ["hostname", "port", "title", "status", "software"],
+            ("censys", "certificates sample"): ["names", "issuer", "not_before", "not_after"],
+            ("censys", "hosts sample"): ["ip", "asn", "country", "ports", "matching_names"],
         }
         curated = provider_specific.get((provider_key, label_key))
         seen: set[str] = set()
@@ -884,11 +903,43 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             render_list_field(lines, "sample_orgs", payload.get("sample_orgs", []), cap=20, provider=provider)
             render_list_field(lines, "sample_countries", payload.get("sample_countries", []), cap=20, provider=provider)
             return
-        for key in ("target_type", "auth_model", "ip", "reverse_dns", "organization", "asn", "autonomous_system", "location_city", "location_country"):
+        if payload.get("domain"):
+            for key in ("target_type", "domain"):
+                lines.append(f"- {key}: {payload.get(key)}")
+            for label in ("web_properties", "certificates", "hosts"):
+                block = payload.get(label)
+                if isinstance(block, dict):
+                    lines.append(f"- {label}: {block.get('total')} total  ({block.get('query')})")
+                    sample = [{k: (", ".join(map(str, v)) if isinstance(v, list) else v) for k, v in row.items()
+                               if k not in ("kind", "link")} for row in block.get("sample") or []]
+                    render_list_field(lines, f"{label} sample", sample, cap=10, provider=provider)
+                elif payload.get(f"{label}_error"):
+                    lines.append(f"- {label}: error {payload.get(label + '_error')}")
+            render_list_field(lines, "subdomains", payload.get("subdomains", []), cap=30, provider=provider)
+            render_list_field(lines, "other_hostnames (contain the name, not under it)",
+                              payload.get("other_hostnames", []), cap=20, provider=provider)
+            if payload.get("link"):
+                lines.append(f"- link: {payload['link']}")
+            return
+        for key in ("target_type", "auth_model", "ip", "reverse_dns", "organization", "asn", "autonomous_system",
+                    "bgp_prefix", "location_city", "location_country", "hosting", "operating_system"):
             value = payload.get(key)
             if value in (None, "", []):
                 continue
             lines.append(f"- {key}: {value}")
+        if isinstance(payload.get("services"), list) and payload["services"]:
+            lines.append(f"- service_count: {payload.get('service_count')}")
+            render_list_field(lines, "services", payload["services"], cap=20, provider=provider)
+            names = payload.get("forward_dns_names") or []
+            render_list_field(lines, "forward_dns_names (resolve to this IP)", names, cap=20, provider=provider)
+            vulns = payload.get("vulnerabilities") or {}
+            if vulns:
+                capped = " (Censys lists at most 50 per service)" if vulns.get("per_service_cap_hit") else ""
+                lines.append(f"- vulnerabilities: {vulns.get('count')} matched by version, {vulns.get('kev')} on CISA KEV{capped}")
+                render_list_field(lines, "top vulnerabilities", vulns.get("top") or [], cap=10, provider=provider)
+            if payload.get("link"):
+                lines.append(f"- link: {payload['link']}")
+            return
         service_count = int(payload.get("service_count", 0) or 0)
         sev = "high" if service_count >= 20 else ("medium" if service_count >= 5 else "low")
         lines.append(f"- service_count: {color_severity(str(service_count), sev, use_color)}")
