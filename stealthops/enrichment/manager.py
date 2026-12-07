@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import contextvars
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
 from .providers import (
     abuseipdb,
-    bgpview,
     censys,
+    crtsh,
     dnsdb,
     dnsdumpster,
     greynoise,
@@ -44,6 +46,7 @@ TRAFFIC_CLASSES = ("passive-third-party", "resolver", "active-target")
 # Censys answers HTTP 429 "too many active requests" past the organization's concurrency
 # (1 on Free/Starter, more on paid tiers; a timed-out request keeps its slot); the
 # others have per-second/minute limits that bursts trip.  Unlisted = unlimited.
+ENRICHMENT_WORKERS = 8  # providers in flight at once for one target
 PROVIDER_CONCURRENCY: dict[str, int] = {
     "censys": 3, "shodan": 1, "securitytrails": 1, "validin": 1, "virustotal": 2, "dnsdb": 2,
 }
@@ -70,8 +73,8 @@ _PROVIDER_ADAPTERS = {
     "securitytrails": securitytrails,
     "spamhaus": spamhaus,
     "ripestat": ripestat,
-    "bgpview": bgpview,
     "wayback": wayback,
+    "crtsh": crtsh,
     "validin": validin,
 }
 
@@ -114,8 +117,9 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
     "securitytrails": ProviderSpec("securitytrails", "SecurityTrails", ("SECURITYTRAILS_API_KEY",), True, ("domain", "url")),
     "spamhaus": ProviderSpec("spamhaus", "Spamhaus ASN-DROP", (), True, ("asn",)),
     "ripestat": ProviderSpec("ripestat", "RIPEstat", (), True, ("asn",)),
-    "bgpview": ProviderSpec("bgpview", "BGPView", (), True, ("asn",)),
     "wayback": ProviderSpec("wayback", "Wayback Machine", (), True, ("domain",)),
+    # Certificate transparency (crt.sh): slow (5-30 s) but free and never touches the target.
+    "crtsh": ProviderSpec("crtsh", "crt.sh (CT logs)", (), True, ("domain", "url")),
     "validin": ProviderSpec(
         "validin", "Validin", ("VALIDIN_API_KEY",), True, ("ip", "domain"),
         opt_in=True, personal_only=True,
@@ -153,14 +157,14 @@ PROVIDER_ALIASES: dict[str, str] = {
     "rs": "ripestat",
     "ipinfo": "ipinfo",
     "ii": "ipinfo",
-    "bgpview": "bgpview",
-    "bv": "bgpview",
     "otx": "otx",
     "wayback": "wayback",
     "wb": "wayback",
     "ar": "wayback",
     "validin": "validin",
     "vl": "validin",
+    "crtsh": "crtsh",
+    "crt": "crtsh",
 }
 
 SELECTION_ALIAS_TOKENS = {"all-enabled"}
@@ -488,6 +492,7 @@ class EnrichmentManager:
                 reason = "missing_api_key" if provider_available_in_mode(provider) else "disabled_in_hosted_mode"
                 out["skipped"].append({"provider": provider, "reason": reason})
 
+        runnable: list[tuple[str, list[str]]] = []
         for provider in resolved:
             if not self._provider_supports_target(provider, target_type):
                 out["skipped"].append({
@@ -503,18 +508,32 @@ class EnrichmentManager:
             if self._provider_requires_key(provider) and not keys:
                 out["skipped"].append({"provider": provider, "reason": "missing_api_key"})
                 continue
+            runnable.append((provider, keys))
+
+        def one(provider: str, keys: list[str]) -> dict[str, Any]:
             blocked = self._budget_gate(provider)
             if blocked:
-                out["providers"][provider] = blocked
-                continue
+                return blocked
             try:
                 payload = self._run_provider_with_fallback(provider, target, keys)
                 payload = self._redacted(self._with_summary(provider, payload))
-                out["providers"][provider] = payload
                 self._record_usage(provider, error=bool(payload.get("error")))
+                return payload
             except Exception as exc:
-                out["providers"][provider] = self._error_payload(exc)
                 self._record_usage(provider, error=True)
+                return self._error_payload(exc)
+
+        # Providers run side by side (each one is a remote API; slow ones such as crt.sh or the
+        # Wayback CDX no longer add up).  Per-provider semaphores and budget gates still apply.
+        # Each task gets a copy of this context so the passive-only ContextVar reaches the adapter.
+        if len(runnable) <= 1:
+            results = [one(p, k) for p, k in runnable]
+        else:
+            with ThreadPoolExecutor(max_workers=min(ENRICHMENT_WORKERS, len(runnable))) as pool:
+                futures = [pool.submit(contextvars.copy_context().run, one, p, k) for p, k in runnable]
+                results = [f.result() for f in futures]
+        for (provider, _), payload in zip(runnable, results):
+            out["providers"][provider] = payload
         if passive_only:
             out["passive_only"] = True
         return out

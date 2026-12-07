@@ -310,7 +310,7 @@ CENSYS_LOW_CREDITS = 1000
 STABLE_METHODS = (
     "lookup", "dns_history", "rdap_domain", "list_providers", "ns_lookup", "tor_status",
     "urlscan_search", "urlscan_result", "vt_relations", "reverse_lookup", "record_search", "ct_search",
-    "shodan_search", "shodan_history", "censys_search", "censys_history", "fingerprint_search", "bulk_lookup", "bulk_status", "baseline_check",
+    "shodan_search", "shodan_history", "censys_search", "censys_history", "censys_credits", "fingerprint_search", "bulk_lookup", "bulk_status", "baseline_check",
     "case_open", "case_close", "case_list", "case_show", "case_tag", "case_add", "export",
     "evidence_list", "evidence_get", "active_fetch", "asset_hash", "vt_download",
 )
@@ -437,6 +437,13 @@ def _collapse_low_value_rrsets(payload: Any) -> tuple[Any, dict[str, int]]:
         out[key] = kept
     return out, dropped
 
+
+
+def _ct_link(item: dict) -> str:
+    """crt.sh page for a CT row (by SHA256 when the row came from Cert Spotter)."""
+    if item.get("last_cert_sha256"):
+        return f"https://crt.sh/?sha256={item['last_cert_sha256']}"
+    return f"https://crt.sh/?id={item.get('last_cert_id')}"
 
 class StealthService:
     def __init__(
@@ -1768,7 +1775,8 @@ class StealthService:
             error = payload.get("error")
             if error:
                 return self._envelope("ct_search", host, target_type="domain", error=error,
-                                      warnings=["crt.sh is often slow or overloaded: retry later"])
+                                      warnings=["crt.sh is often slow or overloaded and the Cert Spotter "
+                                                "fallback failed too: retry later"])
             found: list[dict[str, Any]] = []
             children: dict[str, int] = {}
             for item in payload.get("names") or []:
@@ -1783,7 +1791,7 @@ class StealthService:
                 e = ent._entity(etype, name, "crtsh",
                                 "wildcard name in a CT-logged certificate" if item["name"].startswith("*.")
                                 else "name in a CT-logged certificate", first_seen=item.get("first_seen"),
-                                last_seen=item.get("last_seen"), link=f"https://crt.sh/?id={item.get('last_cert_id')}")
+                                last_seen=item.get("last_seen"), link=_ct_link(item))
                 parent = name.split(".", 1)[-1] if "." in name else name
                 label = name.split(".", 1)[0]
                 if etype == "domain" and not item["name"].startswith("*.") and name != host and (
@@ -1801,7 +1809,7 @@ class StealthService:
                     continue
                 e = ent._entity(etype, item["name"].lstrip("*."), "crtsh", f"shares a certificate with {host}",
                                 first_seen=item.get("first_seen"), last_seen=item.get("last_seen"),
-                                link=f"https://crt.sh/?id={item.get('last_cert_id')}")
+                                link=_ct_link(item))
                 if (item.get("shared_cert_names") or 0) > 10:
                     e["noise"] = "shared_certificate"
                     e["noise_reason"] = f"certificate covers {item['shared_cert_names']} unrelated names (CDN/hosting)"
@@ -1820,6 +1828,10 @@ class StealthService:
                                 f"host bundles customers ({shared} tagged shared_certificate)")
             if payload.get("truncated"):
                 warnings.append("crt.sh returned more certificates than StealthOps reads: list incomplete")
+            if payload.get("source") == "certspotter":
+                warnings.append(f"crt.sh was unavailable ({payload.get('crtsh_error')}): these names come from the "
+                                "first page of Cert Spotter issuances, so the list may be incomplete; fresh=true "
+                                "later retries crt.sh")
             if not include_expired:
                 warnings.append("expired certificates excluded: include_expired=true for history (slower)")
             return self._envelope("ct_search", host, target_type="domain",
@@ -2587,11 +2599,16 @@ class StealthService:
         return quota
 
     def censys_search(self, query: str, page_size: int = 25, cursor: str | None = None, count_only: bool = False,
-                      by: str | None = None, buckets: int = 10, fresh: bool = False,
-                      defang: bool = False) -> dict[str, Any]:
-        """Censys Platform search (CenQL).  A page of up to 100 hits costs 1 credit; count_only
+                      by: str | None = None, buckets: int = 10, fields: list[str] | str | None = None,
+                      fresh: bool = False, defang: bool = False) -> dict[str, Any]:
+        """Censys Platform search (CenQL) over the current index (the API has no historical
+        search: use censys_history per IP).  A page of up to 100 hits costs 1 credit; count_only
         fetches one hit just for the total (1 credit); by=<field> returns value counts instead
-        (aggregate, 1 credit), e.g. by="host.services.port" or "host.autonomous_system.asn"."""
+        (aggregate, 1 credit), e.g. by="host.services.port" or "host.autonomous_system.asn".
+        Host hits carry `matched_services`: per matched service the port, scan_time, title,
+        body_sha256, html_assets (script/link URLs, ?v= stamps kept) and the loaded resources'
+        SHA256s.  fields=[...] limits what Censys returns (smaller pages; leave out
+        host.services.endpoints.* and the service detail goes with it)."""
         def run() -> dict[str, Any]:
             from stealthops.enrichment.providers import censys
             self._refresh_keys()
@@ -2602,6 +2619,13 @@ class StealthService:
             if not_ready:
                 return not_ready
             warnings: list[str] = []
+            if isinstance(fields, str):
+                field_list = [f.strip() for f in fields.split(",") if f.strip()]
+            else:
+                field_list = [str(f).strip() for f in fields or [] if str(f).strip()]
+            if any(not re.fullmatch(r"[a-z0-9_.]{1,120}", f) for f in field_list) or len(field_list) > 50:
+                return self._envelope("censys_search", q, target_type="query",
+                                      error="fields must be up to 50 field names such as host.ip")
             self._censys_budget_sync()
             key_q = q.encode("utf-8").hex()
             results: dict[str, Any] = {}
@@ -2617,8 +2641,10 @@ class StealthService:
                 fn: Callable[[str], dict[str, Any]] = lambda key: censys.aggregate(q, field, key, n)
             else:
                 size = 1 if count_only else max(1, min(int(page_size or 25), 100))
-                ck, scope = f"{key_q}\x1f{(cursor or '').encode().hex()}\x1f{size}", "censys:search"
-                fn = lambda key: censys.search(q, key, page_size=size, page_token=cursor or None)
+                ck = f"{key_q}\x1f{(cursor or '').encode().hex()}\x1f{size}\x1f{','.join(field_list)}"
+                scope = "censys:search"
+                fn = lambda key: censys.search(q, key, page_size=size, page_token=cursor or None,
+                                               fields=field_list or None)
             hit = None if fresh else cache.get(ck, scope)
             cached_at = None
             if hit:
@@ -2670,6 +2696,24 @@ class StealthService:
                                   warnings=warnings, defang=defang, quota=self._censys_quota(warnings),
                                   cap=MAX_LIST_CAP, result_cap=100, **extra)
         return self._safe("censys_search", query, run)
+
+    def censys_credits(self, fresh: bool = False) -> dict[str, Any]:
+        """Censys organization credit balance and expiry (free call, cached 10 minutes; fresh=True
+        asks again).  Also sets the `censys` budget ceiling to the balance."""
+        def run() -> dict[str, Any]:
+            self._refresh_keys()
+            not_ready = self._censys_ready("censys_credits", None, None)
+            if not_ready:
+                return not_ready
+            account = self._censys_budget_sync(fresh=fresh)
+            warnings: list[str] = []
+            if account.get("error"):
+                warnings.append(f"censys: {account['error']}")
+            return self._envelope("censys_credits", None, results={"censys": {
+                "ok": not account.get("error"), "class": "passive-third-party", "data": account,
+                "error": account.get("error")}}, warnings=warnings, quota=self._censys_quota(warnings),
+                credits_left=account.get("balance"))
+        return self._safe("censys_credits", None, run)
 
     def censys_history(self, ip: str, days: int = 90, max_pages: int = 6, fresh: bool = False,
                        defang: bool = False) -> dict[str, Any]:

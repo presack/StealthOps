@@ -743,6 +743,8 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             ("censys", "web_properties sample"): ["hostname", "port", "title", "status", "software"],
             ("censys", "certificates sample"): ["names", "issuer", "not_before", "not_after"],
             ("censys", "hosts sample"): ["ip", "asn", "country", "ports", "matching_names"],
+            ("crtsh", "ct_names"): ["name", "first_seen", "last_seen", "certificates", "issuers"],
+            ("crtsh", "ct_co_certificate_names"): ["name", "shared_cert_names", "first_seen", "last_seen", "issuers"],
         }
         curated = provider_specific.get((provider_key, label_key))
         seen: set[str] = set()
@@ -812,7 +814,7 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             "virustotal": "91", "abuseipdb": "31;103", "greynoise": "30;107", "censys": "96",
             "shodan": "94", "spur": "95", "mxtoolbox": "92", "viewdns": "93",
             "dnsdb": "96;44", "dnsdumpster": "36", "securitytrails": "34;103",
-            "spamhaus": "97;41", "ripestat": "36;44", "wayback": "33", "validin": "35;107",
+            "spamhaus": "97;41", "ripestat": "36;44", "wayback": "33", "crtsh": "32", "validin": "35;107",
         }
         return _c(True, f"[{name}]", palette.get(name, "97"))
 

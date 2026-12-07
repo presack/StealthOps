@@ -149,3 +149,9 @@ class TestCliBulk:
         monkeypatch.setattr("sys.argv", ["stealthops", "--bulk", "no-such-file.txt"])
         args = main.parse_args()[1]
         assert main.run_bulk(args) == 1 and "cannot read" in capsys.readouterr().out
+
+
+def test_ipv4_prefixes_from_ripestat() -> None:
+    from stealthops.bulk import flatten_result
+    row = flatten_result("AS64500", {"enrichment": {"providers": {"ripestat": {"ipv4_prefix_count": 7}}}})
+    assert row["IPv4 Prefixes"] == "7"

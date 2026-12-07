@@ -89,6 +89,7 @@ def run(target: str, key: str) -> dict[str, Any]:
                     "events": events if events else None,
                 })
             out["announced_prefix_count"] = len(prefixes)
+            out["ipv4_prefix_count"] = sum(1 for p in prefixes if isinstance(p, dict) and ":" not in str(p.get("prefix") or ""))
             out["announced_prefixes"] = prefix_rows
     else:
         out["announced_prefixes_error"] = prefixes_err
@@ -106,6 +107,11 @@ def summary(payload: dict[str, Any]) -> str:
     return f"ripestat asn=AS{asn} holder={holder} country={cc}"
 
 
+# routing-status / announced-prefixes for a large network (thousands of prefixes) take longer than
+# the 8 s default to build server-side; the very largest (AS13335) still time out and come back partial.
+RIPESTAT_TIMEOUT = (6, 15)
+
+
 def _get(endpoint: str, resource: str) -> tuple[dict[str, Any], str]:
     url = f"https://stat.ripe.net/data/{endpoint}/data.json"
     try:
@@ -113,7 +119,7 @@ def _get(endpoint: str, resource: str) -> tuple[dict[str, Any], str]:
             url,
             params={"resource": resource},
             headers={"accept": "application/json"},
-            timeout=ENRICHMENT_TIMEOUT_SECONDS,
+            timeout=RIPESTAT_TIMEOUT,
         )
         if response.status_code >= 400:
             return {}, short_http_error(response)

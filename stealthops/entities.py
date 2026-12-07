@@ -46,6 +46,8 @@ _LIST_FIELDS: dict[str, str] = {
     "reverse_dns_hostnames": "reverse DNS",
     "forward_dns_names": "resolves to this IP (Censys forward DNS)",
     "forward_dns": "resolved to this IP (Censys history)",
+    "ct_names": "name in a CT-logged certificate (crt.sh)",
+    "ct_co_certificate_names": "shares a certificate with this domain (crt.sh)",
     "censys_hosts": "Censys host with this name in DNS",
     "resolved_ips": "resolves to",
     "a_records": "resolves to (A)",

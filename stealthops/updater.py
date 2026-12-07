@@ -283,3 +283,45 @@ def do_update(use_color: bool = True) -> str | None:
     print(f"[update] updated to {tag} — restart StealthOps to use the new version")
     print("")
     return tag
+
+
+# ---------------------------------------------------------------------------
+# Restart after an update
+#
+# A PyInstaller one-file build unpacks itself to a _MEIxxxx folder and passes the location to
+# child processes through _PYI_* / _MEIPASS2 variables, so a child started from it reuses that
+# folder instead of unpacking its own.  Restarting with os.execv on Windows starts a NEW process
+# (Windows has no exec) while the old one exits and deletes _MEIxxxx: the new console then fails
+# with FileNotFoundError ...\_MEIxxxx\base_library.zip.  So: give the child a clean environment
+# (PYINSTALLER_RESET_ENVIRONMENT tells the bootloader to unpack afresh) and, on Windows, wait for
+# it instead of exiting first.
+
+_PYI_PREFIXES = ("_PYI_", "_MEIPASS")
+
+
+def restart_env(environ: dict | None = None) -> dict:
+    env = {k: v for k, v in (os.environ if environ is None else environ).items()
+           if not k.startswith(_PYI_PREFIXES)}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
+def restart_command(argv: list[str] | None = None) -> list[str]:
+    argv = list(sys.argv if argv is None else argv)
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *argv[1:]]
+    return [sys.executable, *argv]
+
+
+def restart(argv: list[str] | None = None) -> int:
+    """Start the (updated) program again with the same arguments.  POSIX replaces this process;
+    Windows runs the new one as a child and returns its exit code for the caller to exit with."""
+    cmd = restart_command(argv)
+    env = restart_env()
+    if sys.platform != "win32":
+        os.execve(cmd[0], cmd, env)  # does not return
+    import subprocess
+    try:
+        return subprocess.run(cmd, env=env).returncode
+    except KeyboardInterrupt:
+        return 130

@@ -146,3 +146,31 @@ class TestPartialProviders:
         entry = out["results"]["viewdns"]
         assert entry["ok"] and entry["partial"] and entry["partial_errors"]["error"].startswith("whois/v2")
         assert ("domain", "cohost.example") in {(e["type"], e["value"]) for e in out["entities"]}
+
+
+class TestParallelProviders:
+    def test_providers_run_side_by_side_in_order(self, monkeypatch, keyed) -> None:  # noqa: ANN001
+        from stealthops.enrichment import manager as mgr_mod
+        from stealthops.enrichment.providers._shared import _PASSIVE_ONLY
+        seen_passive: list[bool] = []
+
+        def slow(name: str):  # noqa: ANN202
+            class Adapter:
+                @staticmethod
+                def run(target, key=None):  # noqa: ANN001
+                    seen_passive.append(_PASSIVE_ONLY.get())
+                    time.sleep(0.2)
+                    return {"provider": name}
+
+                @staticmethod
+                def summary(payload):  # noqa: ANN001
+                    return name
+            return Adapter
+        for name in ("ripestat", "spamhaus"):
+            monkeypatch.setitem(mgr_mod._PROVIDER_ADAPTERS, name, slow(name))
+        monkeypatch.setenv("STEALTHOPS_BUDGETS", "off")
+        start = time.monotonic()
+        out = mgr_mod.EnrichmentManager().run("AS64500", "spamhaus,ripestat", passive_only=True)
+        assert time.monotonic() - start < 0.38  # not 0.4 s in sequence
+        assert list(out["providers"]) == ["spamhaus", "ripestat"]
+        assert seen_passive == [True, True]  # the ContextVar reaches pool threads

@@ -220,6 +220,13 @@ routine re-scans fill most of them: start with the default `max_pages` and raise
 `cert.names:"<domain>"`, `host.dns.names:"<domain>"`,
 `host.services.endpoints.http.html_title="<title>"`; size a query with
 `by="host.autonomous_system.asn"` (one credit for the counts) before paging hits.
+Search sees the current index only: there is no point-in-time search, so a panel that is gone
+today is found through `censys_history` on IPs you already have, not through search. Host hits
+carry `matched_services` (port, title, body SHA256, script/stylesheet asset URLs with their
+`?v=` stamps, SHA256 of each loaded resource): compare those across hits to tell one kit build
+from another. `fields=[...]` returns any other CenQL field. In history spans a new span starts
+when the asset URLs change (a reinstall); `distinct_bodies` counts body hashes inside a span,
+which per-request nonces change on every scan. `censys_credits` reads the balance for free.
 
 **Shodan.** `shodan_search` always gets the total (and facets such as `country:5,org:5`)
 from Shodan's free count endpoint first; a page of 100 results costs one query credit for

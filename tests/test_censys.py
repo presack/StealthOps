@@ -317,3 +317,56 @@ class TestPlanningAndRendering:
         out = format_envelope({"tool": "censys_history", "target": TARGET_IP, "results": {"censys": {"ok": True, "data": {
             "ports": {"443/tcp": [{"first_seen": "2026-11-01", "last_seen": "2026-11-02", "title": "Sign in"}]}}}}})
         assert "443/tcp" in out and "title=Sign in" in out
+
+
+class TestResearchFeedback:
+    def test_search_hit_carries_matched_service_detail(self) -> None:
+        body = ("<html><script src='/static/app.js?v=1733000000'></script>"
+                "<link href='/static/site.css?v=1733000000' rel='stylesheet'></html>")
+        hit = {"host_v1": {"matched_services": [{"port": 8443, "transport_protocol": "tcp"}], "resource": {
+            "ip": TARGET_IP, "services": [
+                {"port": 22, "protocol": "SSH"},
+                {"port": 8443, "protocol": "HTTP", "transport_protocol": "tcp", "endpoints": [{"http": {
+                    "html_title": "Panel", "status_code": 200, "body": body, "body_hash_sha256": "cd" * 32,
+                    "network_log": {"resources": [{"url": "/static/app.js?v=1733000000", "sha256": "ef" * 32,
+                                                   "mime_type": "application/javascript"}]}}}]}]}}}
+        out = censys.normalize_hit(hit)
+        [svc] = out["matched_services"]
+        assert svc["port"] == 8443 and svc["title"] == "Panel" and svc["body_sha256"] == "cd" * 32
+        assert "/static/app.js?v=1733000000" in svc["html_assets"]
+        assert svc["resources"][0]["sha256"] == "ef" * 32
+
+    def test_fields_passthrough_and_validation(self, netjail, svc_keyed, org) -> None:  # noqa: ANN001
+        bodies: list[dict] = []
+
+        def responder(method, url, kw):  # noqa: ANN001, ANN202
+            if "/credits" in url:
+                return _credits(url)
+            bodies.append(kw["json"])
+            return make_response(url, 200, {"result": {"total_hits": 0, "hits": []}})
+        netjail.responder = responder
+        svc_keyed.censys_search("host.services.port=8443", fields=["host.ip", "host.services.endpoints.http.body"])
+        assert bodies[-1]["fields"] == ["host.ip", "host.services.endpoints.http.body"]
+        assert "fields" in svc_keyed.censys_search("x", fields=["bad field!"])["error"]
+
+    def test_history_spans_split_on_assets_not_body(self) -> None:
+        def ep(when: str, body_hash: str, stamp: str) -> dict:
+            return _event(when, "endpoint_scanned", {"scan": {"port": 443, "transport_protocol": "tcp", "http": {
+                "status_code": 200, "html_tags": ["<title>Panel</title>"], "body_hash_sha256": body_hash,
+                "body": f"<script src='/static/app.js?v={stamp}'></script>"}}})
+        out = censys.summarize_timeline([
+            ep("2026-11-01T00:00:00Z", "a" * 64, "100"),
+            ep("2026-11-02T00:00:00Z", "b" * 64, "100"),   # nonce changes the hash only: same span
+            ep("2026-11-03T00:00:00Z", "c" * 64, "200"),   # new install stamp: new span
+        ])
+        spans = out["ports"]["443/tcp"]
+        assert [s["observations"] for s in spans] == [2, 1]
+        assert spans[0]["distinct_bodies"] == 2 and spans[0]["html_assets"] == ["/static/app.js?v=100"]
+
+    def test_credits_accessor(self, netjail, svc_keyed, org) -> None:  # noqa: ANN001
+        netjail.responder = lambda m, url, kw: _credits(url)
+        out = svc_keyed.censys_credits()
+        assert out["credits_left"] == 500 and not out.get("credit_cost")
+        assert budget.limits_for("censys") == {"month": 500}
+        from stealthops.service import STABLE_METHODS
+        assert "censys_credits" in STABLE_METHODS

@@ -40,7 +40,7 @@ class TestCT:
         monkeypatch.setattr(crtsh.time, "sleep", lambda s: None)
         netjail.responder = lambda m, url, kw: make_response(url, 502, "bad gateway", content_type="text/html")
         out = svc_keyed.ct_search(TARGET_DOMAIN)
-        assert out["error"] == "crt.sh: http 502" and len(netjail.calls) == 2
+        assert out["error"] == "crt.sh: http 502; certspotter: http 502" and len(netjail.calls) == 3
         assert svc_keyed.ct_search("198.51.100.1")["error"] == "ct_search needs a domain"
 
 
@@ -76,3 +76,69 @@ def test_ct_email_sans(netjail, svc) -> None:  # noqa: ANN001
     ents = {e["value"]: e["type"] for e in svc.ct_search(TARGET_DOMAIN)["entities"]}
     assert ents.get(f"admin@{TARGET_DOMAIN}") == "email"
     assert ents.get(TARGET_DOMAIN) == "domain"
+
+
+class TestCrtshProvider:
+    def test_adapter_payload_and_entities(self, netjail) -> None:  # noqa: ANN001
+        from stealthops import entities
+        from stealthops.enrichment.providers import crtsh
+        netjail.responder = lambda m, url, kw: make_response(url, 200, CRT_ROWS)
+        out = crtsh.run(f"https://www.{TARGET_DOMAIN}/login", None)
+        assert "q=%25.www." in netjail.calls[0].url  # the URL's host
+        assert out["name_count"] >= 1 and "names" not in out
+        row = out["ct_names"][0]
+        assert isinstance(row["issuers"], str) and row["cert"].startswith("https://crt.sh/?id=")
+        assert "crtsh certs=" in crtsh.summary(out)
+        assert crtsh.run("198.51.100.1", None) == {"error": "unsupported_target_type:ip"}
+
+    def test_entities(self, netjail) -> None:  # noqa: ANN001
+        from stealthops import entities
+        from stealthops.enrichment.providers import crtsh
+        netjail.responder = lambda m, url, kw: make_response(url, 200, CRT_ROWS)
+        out = crtsh.run(TARGET_DOMAIN, None)
+        found = {e["value"]: e["relation"] for e in entities.extract("crtsh", out)}
+        assert "crt.sh" in found[f"mail.{TARGET_DOMAIN}"]
+        assert found["sister-brand.example"].startswith("shares a certificate")
+
+    def test_free_and_in_all(self) -> None:
+        from stealthops.enrichment import PROVIDER_SPECS, EnrichmentManager
+        assert PROVIDER_SPECS["crtsh"].env_vars == () and "bgpview" not in PROVIDER_SPECS
+        assert "crtsh" in EnrichmentManager().resolve_requested("all-enabled")
+        assert EnrichmentManager().resolve_requested("crt") == ["crtsh"]
+
+
+CERTSPOTTER_ROWS = [
+    {"id": "17", "cert_sha256": "ab" * 32, "dns_names": [TARGET_DOMAIN, f"api.{TARGET_DOMAIN}"],
+     "issuer": {"friendly_name": "Let's Encrypt", "name": "C=US, O=Let's Encrypt, CN=R11"},
+     "not_before": "2026-11-01T00:00:00Z", "not_after": "2027-01-30T00:00:00Z"},
+]
+
+
+class TestCertSpotterFallback:
+    def test_fallback_after_crtsh_502(self, netjail, monkeypatch) -> None:  # noqa: ANN001
+        from stealthops.enrichment.providers import crtsh
+        monkeypatch.setattr(crtsh.time, "sleep", lambda s: None)
+        netjail.responder = lambda m, url, kw: (make_response(url, 200, CERTSPOTTER_ROWS) if "certspotter" in url
+                                                else make_response(url, 502, {}))
+        out = crtsh.run(TARGET_DOMAIN, None)
+        assert out["source"] == "certspotter" and out["crtsh_error"] == "crt.sh: http 502"
+        assert len([c for c in netjail.calls if "crt.sh" in c.url]) == 2  # one retry after a fast failure
+        api = next(n for n in out["ct_names"] if n["name"] == f"api.{TARGET_DOMAIN}")
+        assert api["cert"] == "https://crt.sh/?sha256=" + "ab" * 32 and api["issuers"] == "Let's Encrypt"
+        assert api["first_seen"] == "2026-11-01T00:00:00"
+
+    def test_both_fail(self, netjail, monkeypatch) -> None:  # noqa: ANN001
+        from stealthops.enrichment.providers import crtsh
+        monkeypatch.setattr(crtsh.time, "sleep", lambda s: None)
+        netjail.responder = lambda m, url, kw: make_response(url, 429 if "certspotter" in url else 503, {})
+        out = crtsh.search(TARGET_DOMAIN)
+        assert out["error"] == "crt.sh: http 503; certspotter: rate limited (keyless quota), retry later"
+
+    def test_service_warns_on_fallback(self, netjail, svc_keyed, monkeypatch) -> None:  # noqa: ANN001
+        from stealthops.enrichment.providers import crtsh
+        monkeypatch.setattr(crtsh.time, "sleep", lambda s: None)
+        netjail.responder = lambda m, url, kw: (make_response(url, 200, CERTSPOTTER_ROWS) if "certspotter" in url
+                                                else make_response(url, 502, {}))
+        out = svc_keyed.ct_search(TARGET_DOMAIN)
+        assert any("Cert Spotter" in w for w in out["warnings"])
+        assert any(e.get("link", "").startswith("https://crt.sh/?sha256=") for e in out["entities"])

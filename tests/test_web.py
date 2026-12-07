@@ -69,3 +69,86 @@ def test_web_honours_mode(netjail, isolated_env, monkeypatch) -> None:  # noqa: 
     monkeypatch.setenv("TRAINING_AUTH_USER", "u")
     monkeypatch.setenv("TRAINING_AUTH_PASS", "p")
     assert web_ui.build_app(route_mode="strict")  # training stays public whatever is asked
+
+
+def _run_job(app, form: dict) -> tuple[str, dict]:  # noqa: ANN001
+    import json
+    job_id = json.loads(_call(app, "/query/start", form=form).body)["job_id"]
+    route = next(r for r in app.routes if getattr(r, "path", "") == "/query/status/{job_id}")
+    for _ in range(300):
+        status = json.loads(asyncio.run(route.endpoint(job_id)).body)
+        if status.get("done"):
+            return job_id, status
+        time.sleep(0.01)
+    raise AssertionError("job never finished")
+
+
+class TestProviderSelection:
+    def test_free_providers_always_added(self) -> None:
+        from stealthops import web_ui
+        free = web_ui.free_providers()
+        assert {"ipinfo", "ripestat", "spamhaus", "wayback"} <= set(free) and "bgpview" not in free
+        assert "validin" not in free  # opt-in providers never ride along
+        assert web_ui.web_enrich_selection(True, ["virustotal"]) == "all-enabled"
+        sel = web_ui.web_enrich_selection(False, ["virustotal"]).split(",")
+        assert sel[0] == "virustotal" and set(free) <= set(sel)
+
+    def test_page_defaults_to_all_applicable(self, netjail, isolated_env, monkeypatch) -> None:  # noqa: ANN001
+        from stealthops import web_ui
+        monkeypatch.setattr(web_ui.TorEngine, "warm_up_async", lambda self, **k: False)
+        page = app_page(web_ui.build_app())
+        assert "id='enrich-all' name='enrich_all' value='1' checked" in page
+        assert "Domain, URL, IP, or ASN" in page and "run for every indicator they support" in page
+        assert "value='ipinfo'" not in page  # free providers aren't checkboxes
+
+
+class TestAsnAndLinks:
+    def test_asn_result_panel_and_retry_hidden(self, netjail, isolated_env, monkeypatch) -> None:  # noqa: ANN001
+        from stealthops import web_ui
+        from stealthops.core_ops import StealthQueryEngine
+
+        def fake_staged(self, target, on_update=None, include_headers=True):  # noqa: ANN001
+            return {"asn_query": "64500", "asn_rdap": {"name": "EXAMPLE-NET", "org_name": "Example Org",
+                                                       "asn_rdap_record": "Handle: AS64500"},
+                    "headers": {"url": target, "skipped": True}}
+        monkeypatch.setattr(StealthQueryEngine, "run_all_staged", fake_staged)
+        monkeypatch.setattr(web_ui, "internet_available", lambda timeout=1.0: True)
+        monkeypatch.setattr(web_ui.TorEngine, "warm_up_async", lambda self, **k: False)
+        app = web_ui.build_app()
+        _, status = _run_job(app, {"target": "AS64500", "route_mode": "public"})
+        assert "ASN lookup: AS64500" in status["html"] and "Example Org" in status["html"]
+        assert "ASN RDAP record" in status["html"] and "HTTP Headers" not in status["html"]
+
+    def test_links_only_for_provider_pages(self) -> None:
+        from stealthops import web_ui
+        assert web_ui.is_provider_page("https://urlscan.io/result/abc/")
+        assert web_ui.is_provider_page("https://www.virustotal.com/gui/domain/x")
+        assert not web_ui.is_provider_page("https://evil-target.example/urlscan.io")
+        assert not web_ui.is_provider_page("http://urlscan.io/")
+
+    def test_header_retry(self, netjail, isolated_env, monkeypatch) -> None:  # noqa: ANN001
+        import json
+        from stealthops import web_ui
+        from stealthops.core_ops import StealthQueryEngine
+
+        monkeypatch.setattr(StealthQueryEngine, "run_all_staged", lambda self, t, on_update=None, include_headers=True: {
+            "address": {"query": t}, "headers": {"url": f"https://{t}", "header_error": "Tor circuit failed"}})
+        fetched: list[str] = []
+
+        def fake_headers(self, url):  # noqa: ANN001
+            fetched.append(self.config.route_mode)
+            return {"url": f"https://{url}", "status_code": 200, "headers": {"Server": "nginx"}, "tor_routed": False}
+        monkeypatch.setattr(StealthQueryEngine, "header_inspect", fake_headers)
+        monkeypatch.setattr(web_ui, "internet_available", lambda timeout=1.0: True)
+        monkeypatch.setattr(web_ui.TorEngine, "warm_up_async", lambda self, **k: False)
+        app = web_ui.build_app()
+        job_id, status = _run_job(app, {"target": "evil-target.example", "route_mode": "public"})
+        assert f"data-headers-retry='{job_id}'" in status["html"]
+        from starlette.requests import Request
+        route = next(r for r in app.routes if getattr(r, "path", "") == "/query/headers/{job_id}")
+        scope = {"type": "http", "method": "POST", "path": "/", "query_string": b"", "client": ("127.0.0.1", 1),
+                 "headers": []}
+        out = json.loads(asyncio.run(route.endpoint(job_id, Request(scope))).body)
+        assert out["ok"] and fetched == ["public"] and "nginx" in out["html"] and "data-headers-retry" not in out["html"]
+        missing = asyncio.run(route.endpoint("nope", Request(scope)))
+        assert missing.status_code == 404

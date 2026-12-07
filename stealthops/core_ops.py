@@ -713,7 +713,7 @@ class StealthQueryEngine:
         lines: list[str] = []
         lines.append(f"Domain Name: {str(domain_name).upper()}")
         if registrar:
-            lines.append(f"Registrar:                   {registrar}")
+            lines.append(f"{'Registrar:':<12} {registrar}")
         lines.append("")
         lines.extend(
             cls._build_contact_block(

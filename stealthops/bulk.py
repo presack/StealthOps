@@ -203,10 +203,10 @@ def flatten_result(target: str, result: dict) -> dict[str, str]:
             curated = otx.get("curated_pulse_count")
             row["OTX Pulses"] = f"{count} ({curated} curated)" if curated is not None else str(count)
 
-    # BGPView (ASN only — prefix count signals network size)
-    bgpview = providers.get("bgpview") or {}
-    if bgpview and not bgpview.get("error") and not bgpview.get("unsupported_target_type"):
-        pfx = bgpview.get("ipv4_prefix_count")
+    # RIPEstat (ASN only — prefix count signals network size; BGPView, the old source, shut down)
+    ripestat = providers.get("ripestat") or {}
+    if ripestat and not ripestat.get("error") and not ripestat.get("unsupported_target_type"):
+        pfx = ripestat.get("ipv4_prefix_count")
         if pfx is not None:
             row["IPv4 Prefixes"] = str(pfx)
 

@@ -21,6 +21,7 @@ from typing import Any
 import requests
 
 from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, extract_domain_from_url, short_http_error
+from .shodan import html_assets as _html_assets
 
 API_ROOT = "https://api.platform.censys.io/v3"
 PLATFORM_UI = "https://platform.censys.io"
@@ -352,6 +353,29 @@ def _header(http: dict[str, Any], name: str) -> str | None:
     return None
 
 
+NETWORK_LOG_CAP = 20
+
+
+def _http_detail(http: dict[str, Any]) -> dict[str, Any]:
+    """Page detail that identifies a build: title, body hash, script/link asset URLs (query strings
+    kept: ?v=<epoch> install stamps) and the SHA256 of every resource the scanner loaded."""
+    if not isinstance(http, dict) or not http:
+        return {}
+    resources = [r for r in ((http.get("network_log") or {}).get("resources") or []) if isinstance(r, dict)]
+    assets = _html_assets(http.get("body"))
+    if not assets:  # no body in this view: fall back to the loaded resources' paths
+        assets = [str(r.get("url")) for r in resources if r.get("url")][:50]
+    out = {
+        "title": http.get("html_title"),
+        "status": http.get("status_code"),
+        "body_sha256": http.get("body_hash_sha256"),
+        "html_assets": assets,
+        "resources": [{"url": r.get("url"), "sha256": r.get("sha256"), "mime": r.get("mime_type")}
+                      for r in resources[:NETWORK_LOG_CAP]],
+    }
+    return {k: v for k, v in out.items() if v not in (None, "", [])}
+
+
 def _service_row(svc: dict[str, Any]) -> dict[str, Any]:
     http = _first_http(svc.get("endpoints"))
     tls = svc.get("tls") if isinstance(svc.get("tls"), dict) else {}
@@ -461,11 +485,24 @@ def normalize_hit(hit: dict[str, Any]) -> dict[str, Any]:
         loc = r.get("location") or {}
         services = [s for s in r.get("services") or [] if isinstance(s, dict)]
         names = list((r.get("dns") or {}).get("names") or [])
-        return {"kind": "host", "ip": r.get("ip"), "asn": asys.get("asn"), "as_name": asys.get("name"),
-                "country": loc.get("country_code") or loc.get("country"),
-                "ports": sorted({s.get("port") for s in services if isinstance(s.get("port"), int)}),
-                "protocols": sorted({str(s.get("protocol")) for s in services if s.get("protocol")}),
-                "dns_names": names, "link": _host_link(r["ip"]) if r.get("ip") else None}
+        wanted = {(m.get("port"), m.get("transport_protocol") or "tcp")
+                  for m in hit["host_v1"].get("matched_services") or [] if isinstance(m, dict)}
+        matched = []
+        for svc in services:
+            if (svc.get("port"), svc.get("transport_protocol") or "tcp") not in wanted:
+                continue
+            row = {"port": svc.get("port"), "transport": svc.get("transport_protocol") or "tcp",
+                   "protocol": svc.get("protocol"), "scan_time": _ts(svc.get("scan_time")),
+                   **_http_detail(_first_http(svc.get("endpoints")))}
+            matched.append({k: v for k, v in row.items() if v not in (None, "", [])})
+        out = {"kind": "host", "ip": r.get("ip"), "asn": asys.get("asn"), "as_name": asys.get("name"),
+               "country": loc.get("country_code") or loc.get("country"),
+               "ports": sorted({s.get("port") for s in services if isinstance(s.get("port"), int)}),
+               "protocols": sorted({str(s.get("protocol")) for s in services if s.get("protocol")}),
+               "dns_names": names, "link": _host_link(r["ip"]) if r.get("ip") else None}
+        if matched:
+            out["matched_services"] = matched
+        return out
     if isinstance(hit.get("webproperty_v1"), dict):
         r = hit["webproperty_v1"].get("resource") or {}
         http = _first_http(r.get("endpoints"))
@@ -473,7 +510,8 @@ def normalize_hit(hit: dict[str, Any]) -> dict[str, Any]:
                 "title": http.get("html_title"), "status": http.get("status_code"),
                 "software": ", ".join(_software_label(r.get("software"))) or None,
                 "cert_sha256": (r.get("cert") or {}).get("fingerprint_sha256"),
-                "scan_time": _ts(r.get("scan_time"))}
+                "scan_time": _ts(r.get("scan_time")),
+                **{k: v for k, v in _http_detail(http).items() if k not in ("title", "status")}}
     if isinstance(hit.get("certificate_v1"), dict):
         r = hit["certificate_v1"].get("resource") or {}
         parsed = r.get("parsed") or {}
@@ -606,7 +644,10 @@ def _pat_asn(asn: str, credentials: str) -> dict[str, Any]:
 
 # ------------------------------------------------------------------ timeline (history)
 
-_SPAN_ATTRS = ("protocol", "title", "status", "server", "software", "cert_sha256", "jarm", "ssh")
+# A change in any of these starts a new span.  html_assets (script/link URLs with ?v= stamps) marks a
+# new build behind the same title; the body hash is kept per span but doesn't split it: pages with
+# per-visit tokens or nonces would otherwise start a span on every scan (`distinct_bodies` counts them).
+_SPAN_ATTRS = ("protocol", "title", "status", "server", "software", "cert_sha256", "jarm", "ssh", "html_assets")
 MAX_SPANS_PER_PORT = 20
 
 
@@ -642,6 +683,11 @@ def _event_attrs(kind: str, body: dict[str, Any]) -> tuple[str | None, dict[str,
             server = _header(http, "Server")
             if server:
                 attrs["server"] = server
+            detail = _http_detail(http)
+            if detail.get("body_sha256"):
+                attrs["body_sha256"] = detail["body_sha256"]
+            if detail.get("html_assets"):
+                attrs["html_assets"] = detail["html_assets"]
     elif kind == "jarm_scanned":
         fp = str(scan.get("fingerprint") or "")
         if fp and set(fp) != {"0"}:
@@ -710,10 +756,16 @@ def summarize_timeline(events: list[dict[str, Any]]) -> dict[str, Any]:
             span = {"first_seen": when, "last_seen": when, "observations": 0, **carried}
             spans.append(span)
         span.update(attrs)
+        if attrs.get("body_sha256"):
+            span.setdefault("_bodies", set()).add(attrs["body_sha256"])
         span["last_seen"] = when
         span["observations"] += 1
     for key in list(ports):
         spans = ports[key]
+        for span in spans:
+            bodies = span.pop("_bodies", None)
+            if bodies:
+                span["distinct_bodies"] = len(bodies)
         if len(spans) > MAX_SPANS_PER_PORT:
             ports[key] = spans[-MAX_SPANS_PER_PORT:]
     return {"event_counts": counts, "ports": ports,

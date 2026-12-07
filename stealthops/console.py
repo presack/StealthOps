@@ -555,8 +555,10 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                     except (EOFError, KeyboardInterrupt):
                         ans = ""
                     if ans == "y":
-                        import os as _os
-                        _os.execv(sys.executable, sys.argv)
+                        from stealthops.updater import restart
+                        shutdown_web()
+                        sys.stdout.flush()
+                        return restart()
             except KeyboardInterrupt:
                 _print_interrupted()
             continue

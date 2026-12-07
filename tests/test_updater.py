@@ -48,3 +48,31 @@ def test_cleanup_removes_what_it_can(tmp_path, monkeypatch) -> None:  # noqa: AN
     monkeypatch.setattr(updater, "_current_exe", lambda: exe)
     updater.cleanup_old_binary()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["stealthops.exe", "stealthops.exe.old2"]
+
+
+class TestRestart:
+    def test_env_drops_pyinstaller_state(self) -> None:
+        env = updater.restart_env({"PATH": "x", "_PYI_ARCHIVE_FILE": "a", "_PYI_APPLICATION_HOME_DIR": "b",
+                                   "_MEIPASS2": "c", "STEALTHOPS_KEYS_DIR": "k"})
+        assert env == {"PATH": "x", "STEALTHOPS_KEYS_DIR": "k", "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+
+    def test_command_frozen_and_source(self, monkeypatch) -> None:  # noqa: ANN001
+        import sys
+        monkeypatch.setattr(sys, "executable", "C:/x/stealthops.exe")
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        assert updater.restart_command(["C:/x/stealthops.exe", "--console"]) == ["C:/x/stealthops.exe", "--console"]
+        monkeypatch.setattr(sys, "frozen", False)
+        assert updater.restart_command(["main.py", "--console"]) == ["C:/x/stealthops.exe", "main.py", "--console"]
+
+    def test_windows_waits_for_child(self, monkeypatch) -> None:  # noqa: ANN001
+        import subprocess
+        import sys
+        seen: dict = {}
+
+        class Done:
+            returncode = 3
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setenv("_PYI_ARCHIVE_FILE", "old")
+        monkeypatch.setattr(subprocess, "run", lambda cmd, env: seen.update(cmd=cmd, env=env) or Done())
+        assert updater.restart(["main.py"]) == 3
+        assert "_PYI_ARCHIVE_FILE" not in seen["env"] and seen["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"

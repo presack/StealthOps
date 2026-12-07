@@ -247,8 +247,8 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
 
     @server.tool(annotations=passive)
     async def censys_search(query: str, page_size: int = 25, cursor: str | None = None, count_only: bool = False,
-                            by: str | None = None, buckets: int = 10, fresh: bool = False,
-                            defang: bool = False) -> dict[str, Any]:
+                            by: str | None = None, buckets: int = 10, fields: list[str] | None = None,
+                            fresh: bool = False, defang: bool = False) -> dict[str, Any]:
         """Search Censys (CenQL, passive: never contacts the hosts). Hosts, web properties and
         certificates, e.g. web.hostname:"example.com", cert.names:"example.com",
         host.dns.names:"example.com", host.autonomous_system.asn=64500,
@@ -256,9 +256,12 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         counts instead of hits (e.g. by="host.services.port", "host.autonomous_system.asn",
         "web.endpoints.http.html_title"). Every call costs 1 Censys credit (count_only fetches
         one hit for the total; cached results cost nothing); `credit_cost` and credits left are
-        reported. next_cursor pages on. Needs the Censys organization ID."""
+        reported. next_cursor pages on. Host hits carry `matched_services` (title, scan_time,
+        body_sha256, html_assets with ?v= stamps, loaded resources' SHA256s); fields=[...] trims
+        the response. Current index only: Censys has no historical search (use censys_history
+        per IP). Needs the Censys organization ID."""
         return await call(service.censys_search, query, page_size=page_size, cursor=cursor, count_only=count_only,
-                          by=by, buckets=buckets, fresh=fresh, defang=defang)
+                          by=by, buckets=buckets, fields=fields, fresh=fresh, defang=defang)
 
     @server.tool(annotations=passive)
     async def censys_history(ip: str, days: int = 90, max_pages: int = 6, fresh: bool = False,
@@ -270,6 +273,13 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         which names pointed here and when. 1 credit per 100 events; walks back `days` and stops
         after max_pages (report says how far it got). Never contacts the IP."""
         return await call(service.censys_history, ip, days=days, max_pages=max_pages, fresh=fresh, defang=defang)
+
+    @server.tool(annotations=passive)
+    async def censys_credits(fresh: bool = False) -> dict[str, Any]:
+        """Censys organization credit balance and expiry dates (free call, cached 10 minutes).
+        Check it before a long censys_history / censys_search run; the balance also caps the
+        Censys budget."""
+        return await call(service.censys_credits, fresh=fresh)
 
     @server.tool(annotations=passive)
     async def fingerprint_search(kind: str, value: str | None = None, evidence_sha256: str | None = None,

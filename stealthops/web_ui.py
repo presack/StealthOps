@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import html
 import ipaddress
@@ -15,6 +16,7 @@ import time
 import uuid
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -33,6 +35,36 @@ from stealthops.utils import refang
 
 
 TAILWIND_CDN = "https://cdn.tailwindcss.com"
+
+
+def free_providers() -> list[str]:
+    """Keyless providers that run on every web query (they cost nothing and need no account)."""
+    return [n for n, spec in sorted(PROVIDER_SPECS.items()) if not spec.env_vars and not spec.opt_in]
+
+
+def web_enrich_selection(enrich_all: bool, values: list[str]) -> str:
+    """'all-enabled' for the default switch; otherwise the boxes ticked plus every free provider."""
+    if enrich_all:
+        return "all-enabled"
+    chosen = [v for v in values if v]
+    return selection_to_csv(chosen + [f for f in free_providers() if f not in chosen])
+
+# Hosts whose pages are provider reports about an indicator (safe to open: they never contact the
+# target).  Anything else that looks like a URL in a result is treated as an indicator and not linked.
+PROVIDER_PAGE_HOSTS = (
+    "urlscan.io", "virustotal.com", "shodan.io", "censys.io", "otx.alienvault.com", "web.archive.org",
+    "crt.sh", "abuseipdb.com", "greynoise.io", "securitytrails.com", "viewdns.info", "ripe.net",
+    "dnsdumpster.com", "ipinfo.io", "spur.us", "validin.com", "mxtoolbox.com", "spamhaus.org",
+)
+
+
+def is_provider_page(url: str) -> bool:
+    try:
+        parsed = urlparse(str(url))
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and any(host == h or host.endswith("." + h) for h in PROVIDER_PAGE_HOSTS)
 
 
 def human_label(key: str) -> str:
@@ -240,6 +272,27 @@ def build_app(
             + "</pre>"
         )
 
+    _EXT_ICON = ("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 16 16' "
+                 "fill='currentColor' class='inline ml-0.5 -mt-0.5' aria-hidden='true'><path d='M9 2h5v5h-1.5V4.6"
+                 "L7.3 9.8 6.2 8.7l5.2-5.2H9V2zM3 4h4v1.5H4.5v6h6V9H12v4H3V4z'/></svg>")
+
+    def ext_link(url: str, label: str | None = None) -> str:
+        """An external link with the arrow icon; opens in a new tab without a referrer."""
+        return (f"<a href='{html.escape(url, quote=True)}' target='_blank' rel='noopener noreferrer' "
+                f"class='text-cyan-300 hover:text-cyan-200 hover:underline' title='Opens {html.escape(url)}'>"
+                f"{html.escape(label if label is not None else url)}{_EXT_ICON}</a>")
+
+    def linkify(text: str, row: dict | None = None, col: str = "") -> str:
+        """Provider pages become links.  A URL that is itself an indicator (a scanned page, a
+        phishing link) is never linked directly: one click would reach the target from this
+        browser, outside Tor.  When its row carries the provider's report page, the text links there."""
+        value = str(text)
+        if row and col in ("url", "page_url", "task_url") and isinstance(row.get("result_url"), str):
+            return ext_link(row["result_url"], value) if is_provider_page(row["result_url"]) else html.escape(value)
+        if value.startswith("https://") and " " not in value and is_provider_page(value):
+            return ext_link(value)
+        return html.escape(value)
+
     def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: int = 0) -> str:
         address_data = results.get("address", {})
         dns_data = results.get("dns", {})
@@ -432,9 +485,15 @@ def build_app(
                 f"{html.escape(str(header_data['header_warning']))}</td></tr>"
             )
         if header_data.get("header_error"):
+            retry = (
+                f" <button type='button' data-headers-retry='{html.escape(job_id)}' "
+                "class='ml-2 text-cyan-400 underline hover:text-cyan-300' title='Fetch the headers again "
+                "(through Tor when the mode routes target contact through Tor)'>Retry</button>"
+                if job_id else ""
+            )
             headers_rows += (
                 "<tr><td class='py-1 pr-3 text-red-400 text-xs' colspan='2'>"
-                f"{html.escape(str(header_data['header_error']))}</td></tr>"
+                f"{html.escape(str(header_data['header_error']))}{retry}</td></tr>"
             )
         for key, value in header_data.get("headers", {}).items():
             headers_rows += (
@@ -506,6 +565,8 @@ def build_app(
                     ("dnsdumpster", "ns"): ["host", "ip", "asn", "asn_name", "country"],
                     ("dnsdumpster", "mx"): ["host", "ip", "asn", "asn_name", "country"],
                     ("ripestat", "announced_prefixes"): ["prefix", "first_seen", "last_seen", "events"],
+                    ("crtsh", "ct_names"): ["name", "first_seen", "last_seen", "certificates", "issuers", "cert"],
+                    ("crtsh", "ct_co_certificate_names"): ["name", "shared_cert_names", "first_seen", "last_seen", "issuers"],
                 }
                 curated = provider_specific.get((provider_key, field_key_l))
                 keys_seen: list[str] = []
@@ -561,7 +622,7 @@ def build_app(
                             else:
                                 cell = html.escape(str(raw))
                         else:
-                            cell = html.escape(str(raw))
+                            cell = linkify(str(raw), item, col)
                         cell_class = "py-1 pr-3 align-top whitespace-nowrap" if col in _nowrap_cols else "py-1 pr-3 align-top break-all"
                         cells.append(f"<td class='{cell_class}'>{cell}</td>")
                     body_rows.append(f"<tr class='{extra.strip()}'>" + "".join(cells) + "</tr>")
@@ -612,14 +673,14 @@ def build_app(
                 items = []
                 for i, entry in enumerate(value):
                     extra = " xmore hidden" if i >= cap else ""
-                    items.append(f"<li class='break-all{extra}'>{html.escape(str(entry))}</li>")
+                    items.append(f"<li class='break-all{extra}'>{linkify(str(entry))}</li>")
                 more_count = len(value) - cap
                 more_btn = (
                     f"<li class='list-none'><button onclick=\"{_expand_js}\" "
                     f"class='text-cyan-400 text-[11px] cursor-pointer hover:text-cyan-300'>&#8595; Show {more_count} more</button></li>"
                 ) if more_count > 0 else ""
                 return "<ul class='list-disc ml-4 space-y-1 xpand'>" + "".join(items) + more_btn + "</ul>"
-            return html.escape(str(value))
+            return linkify(str(value))
 
         enrichment_html = ""
         if enrichment_data.get("enabled"):
@@ -639,16 +700,21 @@ def build_app(
             selection_text = ", ".join(enrichment_data.get("selection", []) or ["-"])
             resolved_text = ", ".join(enrichment_data.get("resolved", []) or ["-"])
             skipped_lines = ""
+            not_applicable = sorted(str(i.get("provider", "-")) for i in skipped
+                                    if i.get("reason") == "unsupported_target_type")
+            other_skips = [i for i in skipped if i.get("reason") != "unsupported_target_type"]
             if skipped:
                 skipped_lines = (
                     "<div class='mt-2 space-y-1'>"
+                    + (f"<p class='text-xs text-slate-500'>Not applicable to this target type: "
+                       f"{html.escape(', '.join(not_applicable))}</p>" if not_applicable else "")
                     + "".join(
                         "<p class='text-xs text-amber-300'>Skipped "
                         + html.escape(str(item.get("provider", "-")))
                         + ": "
                         + html.escape(str(item.get("reason", "-")))
                         + "</p>"
-                        for item in skipped
+                        for item in other_skips
                     )
                     + "</div>"
                 )
@@ -839,6 +905,39 @@ def build_app(
             if context_lines else ""
         )
 
+        if results.get("asn_query"):
+            # ASN targets: the engine runs only the RDAP autnum lookup (no DNS/WHOIS/headers), so show
+            # that instead of empty address panels; the free ASN providers fill the enrichment tabs.
+            asn_rdap = results.get("asn_rdap") or {}
+            asn_rows = "".join(
+                "<tr>"
+                f"<td class='py-1 pr-3 text-slate-400 align-top whitespace-nowrap'>{html.escape(label)}</td>"
+                f"<td class='py-1 break-all'>{linkify(str(asn_rdap.get(field)))}</td>"
+                "</tr>"
+                for field, label in (
+                    ("handle", "Handle"), ("name", "Name"), ("org_name", "Organization"), ("type", "Type"),
+                    ("country", "Country"), ("autnum_range", "Autnum range"), ("creation_date", "Registered"),
+                    ("updated_date", "Last updated"), ("abuse_email", "Abuse e-mail"), ("abuse_phone", "Abuse phone"),
+                    ("rdap_url", "RDAP source"),
+                )
+                if asn_rdap.get(field) not in (None, "")
+            )
+            asn_error = (f"<p class='text-amber-300 text-xs mb-2 break-words'>{html.escape(str(asn_rdap['asn_rdap_error']))}</p>"
+                         if asn_rdap.get("asn_rdap_error") else "")
+            asn_record = str(asn_rdap.get("asn_rdap_record") or "").strip()
+            asn_html = (
+                "<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-2'>"
+                f"<h3 class='font-semibold mb-2' title='RDAP autnum/{html.escape(str(results.get('asn_query')))}'>"
+                f"ASN lookup: AS{html.escape(str(results.get('asn_query')))}</h3>"
+                + asn_error
+                + (f"<table class='text-sm w-full'><tbody>{asn_rows}</tbody></table>" if asn_rows else "")
+                + "</section>"
+                + ("<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>"
+                   "<h3 class='font-semibold mb-2'>ASN RDAP record</h3>"
+                   + render_pre_block(asn_record, compact=True) + "</section>" if asn_record else "")
+            )
+            return cache_banner + download_bar + passive_banner + asn_html + enrichment_html + json_panel
+
         return cache_banner + download_bar + passive_banner + context_html + f"""
 <section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-2'>
   <h3 class='font-semibold mb-2'>Address lookup</h3>
@@ -1001,30 +1100,48 @@ def build_app(
                 + "</div>"
             )
         else:
+            free = free_providers()
+            # The default is "all applicable"; an explicit list from the last query keeps the boxes.
+            explicit = [p for p in parsed_selection if p not in ("all-enabled", "all") and p not in free]
+            use_all = all_enabled_selected or not explicit
             provider_labels: list[str] = []
             for name in sorted(PROVIDER_SPECS.keys()):
+                if name in free:
+                    continue
                 item = providers.get(name, {})
                 has_key = bool(item.get("has_key"))
                 adapter_ready = bool(item.get("adapter_ready"))
                 opt_in = bool(item.get("opt_in"))
-                checked = "checked" if (all_enabled_selected and has_key and adapter_ready and not opt_in) or (name in selected_enrich) else ""
+                checked = "checked" if (use_all and has_key and adapter_ready and not opt_in) or (name in selected_enrich) else ""
                 disabled = "" if has_key and adapter_ready else "disabled"
+                usable = "1" if has_key and adapter_ready else "0"
                 chip_class = (
                     "border-emerald-500 bg-emerald-900/30 text-emerald-200"
                     if has_key and adapter_ready
                     else ("border-amber-500 bg-amber-900/20 text-amber-200" if has_key else "border-slate-700 bg-slate-900/50 text-slate-400")
                 )
+                opt_in_note = " title='On demand only: not part of All applicable'" if opt_in else ""
                 provider_labels.append(
-                    "<label data-provider-chip='1' class='inline-flex items-center gap-2 px-2 py-1 rounded-md border transition "
+                    f"<label data-provider-chip='1'{opt_in_note} class='inline-flex items-center gap-2 px-2 py-1 rounded-md border transition "
                     + chip_class
                     + "'>"
-                    + f"<input type='checkbox' name='enrich' value='{html.escape(name)}' {checked} {disabled} class='accent-cyan-500' />"
+                    + f"<input type='checkbox' name='enrich' value='{html.escape(name)}' data-usable='{usable}' "
+                    f"{checked} {disabled} class='accent-cyan-500' />"
                     + f"<span class='text-xs'>{html.escape(name)}</span>"
                     + "</label>"
                 )
             provider_strip = (
-                "<div class='mt-3 flex flex-wrap gap-2'>"
+                "<div class='mt-3'>"
+                "<label class='inline-flex items-center gap-2 text-sm text-slate-200' title='Run every provider "
+                "with a key that supports this kind of indicator (IP, domain, URL or ASN); unticked, pick "
+                "providers below'>"
+                f"<input type='checkbox' id='enrich-all' name='enrich_all' value='1' {'checked' if use_all else ''} "
+                "class='accent-cyan-500' /> All applicable providers</label>"
+                "<div id='provider-strip' class='mt-2 flex flex-wrap gap-2'>"
                 + "".join(provider_labels)
+                + "</div>"
+                + (f"<p class='mt-2 text-xs text-slate-400'>Free providers ({html.escape(', '.join(free))}) run "
+                   "for every indicator they support.</p>" if free else "")
                 + "</div>"
             )
 
@@ -1126,7 +1243,7 @@ def build_app(
     <section class='bg-slate-800/70 rounded-xl p-5 shadow-xl'>
       <form id='query-form' method='post' action='/query' class='space-y-4'>
         <div>
-          <label class='block text-sm mb-1'>Domain or URL</label>
+          <label class='block text-sm mb-1'>Domain, URL, IP, or ASN</label>
           <input name='target' value='{html.escape(target)}' required class='w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2' />
         </div>
         {provider_strip}
@@ -1241,8 +1358,43 @@ def build_app(
         pollJob(data.job_id);
       }}
 
+      const allBox = document.getElementById('enrich-all');
+      function syncProviderStrip() {{
+        if (!allBox) return;
+        const strip = document.getElementById('provider-strip');
+        form.querySelectorAll('input[name="enrich"]').forEach(function(box) {{
+          box.disabled = allBox.checked || box.getAttribute('data-usable') !== '1';
+        }});
+        if (strip) strip.classList.toggle('opacity-40', allBox.checked);
+      }}
+      if (allBox) {{
+        allBox.addEventListener('change', syncProviderStrip);
+        syncProviderStrip();
+      }}
+
+      async function retryHeaders(btn) {{
+        const jobId = btn.getAttribute('data-headers-retry');
+        btn.disabled = true;
+        btn.textContent = 'Retrying...';
+        try {{
+          const res = await fetch(`/query/headers/${{jobId}}`, {{ method: 'POST' }});
+          const data = await res.json();
+          if (res.ok && typeof data.html === 'string') {{
+            panel.innerHTML = data.html;
+            initEnrichmentTabs(panel);
+            return;
+          }}
+          btn.textContent = (data && data.error) ? ('Retry failed: ' + data.error) : 'Retry failed';
+        }} catch (_) {{
+          btn.textContent = 'Retry failed';
+        }}
+        btn.disabled = false;
+      }}
+
       panel.addEventListener('click', function(ev) {{
         if (ev.target && ev.target.id === 'refresh-btn') runQuery(true);
+        const retry = ev.target && ev.target.closest ? ev.target.closest('[data-headers-retry]') : null;
+        if (retry) retryHeaders(retry);
       }});
 
       form.addEventListener('submit', function(ev) {{
@@ -1304,7 +1456,7 @@ def build_app(
         target = refang(target.strip())
         enrich_all = str(form.get("enrich_all", "")).strip().lower() in {"1", "true", "on", "yes"}
         enrich_values = [str(v) for v in form.getlist("enrich")]
-        enrich_selection = "all-enabled" if enrich_all else selection_to_csv(enrich_values)
+        enrich_selection = web_enrich_selection(enrich_all, enrich_values)
         ip = client_ip(request)
         rate_limit_error = enforce_rate_limit(ip)
         if rate_limit_error:
@@ -1361,7 +1513,7 @@ def build_app(
         form = await request.form()
         enrich_all = str(form.get("enrich_all", "")).strip().lower() in {"1", "true", "on", "yes"}
         enrich_values = [str(v) for v in form.getlist("enrich")]
-        enrich_selection = "all-enabled" if (training_mode or enrich_all) else selection_to_csv(enrich_values)
+        enrich_selection = web_enrich_selection(training_mode or enrich_all, enrich_values)
         ip = client_ip(request)
         rate_limit_error = enforce_rate_limit(ip)
         if rate_limit_error:
@@ -1571,6 +1723,46 @@ def build_app(
             html_fragment += render_enrichment_pending(enrich_selection)
 
         return JSONResponse({"done": done, "error": error, "html": html_fragment})
+
+    @app.post("/query/headers/{job_id}", response_class=JSONResponse)
+    async def query_headers_retry(job_id: str, request: Request) -> JSONResponse:
+        """Re-run only the header fetch for a finished query (the Retry link next to a failed fetch).
+        Same route policy as the query: through Tor in stealth/strict, never falling back to direct."""
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if not job:
+                return JSONResponse({"error": "query not found (results expire; run it again)"}, status_code=404)
+            if not job.get("done") or job.get("bulk"):
+                return JSONResponse({"error": "query still running"}, status_code=409)
+            results = dict(job.get("results") or {})
+            target_value = str(job.get("target") or "")
+            selected_mode = _form_mode(str(job.get("route_mode") or "stealth"))
+        if results.get("passive_only") or results.get("asn_query"):
+            return JSONResponse({"error": "no header fetch for this query"}, status_code=400)
+        ip = client_ip(request)
+        rate_limit_error = enforce_rate_limit(ip)
+        if rate_limit_error:
+            return JSONResponse({"error": rate_limit_error}, status_code=429)
+
+        def fetch() -> dict:
+            engine = StealthQueryEngine(
+                tor_engine,
+                QueryConfig(block_non_tor=selected_mode != "public", route_mode=selected_mode),
+            )
+            if engine.uses_tor("target"):
+                tor_engine.ensure_tor()
+            return engine.header_inspect(target_value)
+
+        headers = await asyncio.to_thread(fetch)
+        results["headers"] = headers
+        with jobs_lock:
+            if job_id in jobs:
+                jobs[job_id]["results"] = results
+                jobs[job_id]["updated_at"] = time.time()
+        if not headers.get("header_error") and not training_mode:
+            full_scope = "full-passive" if results.get("passive_only") else "full"
+            _cache_module.put(target_value, full_scope, results)
+        return JSONResponse({"html": render_results(results, False, job_id=job_id), "ok": not headers.get("header_error")})
 
     @app.get("/query/report/{job_id}")
     async def query_report(job_id: str) -> Response:
