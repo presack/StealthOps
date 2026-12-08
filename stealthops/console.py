@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import threading
+from typing import Any
 
 try:
     import readline  # noqa: F401  enables arrow-key history for input() on Linux
@@ -17,6 +18,7 @@ except ImportError:
     _READLINE = False
 
 from stealthops._version import __version__
+from stealthops.winconsole import read_line
 from stealthops.core_ops import (
     DEFAULT_ROUTE_MODE,
     default_block_non_tor,
@@ -48,6 +50,7 @@ def render_console_banner(
     emit_json: bool,
     use_color: bool,
     headers: bool = False,
+    enrichment: Any = None,
 ) -> str:
     title = _c(use_color, f"[ PRIVACY-CENTRIC NETWORK INTELLIGENCE ]  v{__version__}", "92")
     rule = _c(use_color, "  _____________________________________________________________", "90")
@@ -64,7 +67,7 @@ def render_console_banner(
         f"{art}\n"
         f"   {title}\n"
         "\n"
-        f"{render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=headers)}\n"
+        f"{render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=headers, enrichment=enrichment)}\n"
         f"{rule}"
     )
     from stealthops.updater import get_update_notice
@@ -112,6 +115,7 @@ def render_status_lines(
     emit_json: bool,
     use_color: bool,
     headers: bool = False,
+    enrichment: Any = None,
 ) -> str:
     mode = query_engine.config.route_mode
     route = f"{mode.capitalize()} - {ROUTE_MODE_SUMMARY.get(mode, '')}"
@@ -120,6 +124,10 @@ def render_status_lines(
         tor_status = "Not used (Public Mode)"
     elif tor_ok:
         tor_status = f"Socks Proxy {tor_engine.socks_host}:{tor_engine.socks_port}"
+        if tor_engine.last_exit_ip:
+            # The exit seen by check.torproject.org at the last circuit check; Tor rotates circuits
+            # (about every 10 minutes), so this is the recent exit, not a promise for the next request.
+            tor_status += f" · exit {tor_engine.last_exit_ip}"
     elif tor_engine.is_warming():
         tor_status = tor_engine.status_text()
     elif not tor_engine.has_tor_binary():
@@ -139,13 +147,24 @@ def render_status_lines(
     contact_disp = _c(use_color, contact_text, contact_color)
     output_disp = _c(use_color, output_mode, "95" if output_mode == "JSON" else "97")
 
-    return (
+    lines = (
         f"  > Route Mode ...................... [{route_disp}]\n"
         f"  > TOR Routing ..................... [{tor_disp}]\n"
         f"  > If Tor Fails .................... [{fallback_disp}]\n"
         f"  > Target Contact .................. [{contact_disp}]\n"
         f"  > Output Mode ..................... [{output_disp}]"
     )
+    if enrichment is not None:
+        try:
+            ready, total = enrichment.readiness()
+        except Exception:
+            ready = total = 0
+        if total:
+            text = f"{ready}/{total} providers ready - 'providers' for details"
+            if ready < total:
+                text += ", 'set-key' to add keys"
+            lines += "\n  > Enrichment ...................... [" + _c(use_color, text, "92" if ready == total else "97") + "]"
+    return lines
 
 
 def target_contact_status(query_engine: StealthQueryEngine, headers: bool) -> tuple[str, str]:
@@ -217,7 +236,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
     enrichment_manager = EnrichmentManager()
 
     os.system("cls" if os.name == "nt" else "clear")
-    print(render_console_banner(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers))
+    print(render_console_banner(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers, enrichment=enrichment_manager))
     print("")
     print("Type 'help' for commands.")
     print("")
@@ -415,7 +434,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
         try:
             with bg_lock:
                 at_prompt = True
-            raw_in = input(_prompt())
+            raw_in = read_line(_prompt())
         except EOFError:
             shutdown_web()
             print("")
@@ -434,7 +453,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
 
         raw = raw_in.strip()
         if not raw:
-            continue
+            raw = "status"  # Enter on an empty line shows the routing / Tor / provider status
 
         # Re-sync keystore file → os.environ and rebuild the enrichment manager
         # so keys saved externally (web UI, another terminal) take effect
@@ -534,8 +553,9 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("    web [host] [port]              start web server in background")
             print("    mcp [setup|test|remove]        MCP server for Claude: registration + flags, setup asks about")
             print("                                     active tools/downloads/mode, test = start-up self-test")
-            print("    status                         print console status")
-            print("    clear / version / update       utility commands")
+            print("    status  (or Enter)             routing, Tor (proxy + exit IP), provider readiness")
+            print("    clear  (or Ctrl-L)             clear the screen")
+            print("    version / update               utility commands")
             print("    exit                           quit")
             print("")
             continue
@@ -756,12 +776,12 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             continue
 
         if cmd == "banner":
-            print(render_console_banner(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers))
+            print(render_console_banner(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers, enrichment=enrichment_manager))
             print("")
             continue
 
         if cmd == "status":
-            print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers))
+            print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers, enrichment=enrichment_manager))
             print("")
             continue
 
@@ -959,7 +979,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             query_engine.config.route_mode = route_mode
             block_non_tor = query_engine.config.block_non_tor
             tor_ok = _ensure_tor_for_mode()
-            print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers))
+            print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers, enrichment=enrichment_manager))
             print("")
             continue
 
@@ -975,12 +995,12 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 else:
                     tor_engine.warm_up_async(install_missing=True, force_update=True)
                     print("[privacy] managed Tor install/update running in the background; a notice follows")
-                print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers))
+                print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers, enrichment=enrichment_manager))
             else:
                 if query_engine.config.route_mode != "public" and not tor_engine.is_warming() and (
                         tor_engine.has_tor_binary() or tor_engine.is_proxy_running()):
                     tor_ok = tor_engine.ensure_tor()
-                print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers))
+                print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers, enrichment=enrichment_manager))
                 if tor_engine.last_update_message:
                     print(f"[privacy] tor_runtime={tor_engine.last_update_message}")
                 if tor_engine.last_error:
@@ -994,7 +1014,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 print("")
                 continue
             query_engine.config.passive_only = parts[1].lower() == "on"
-            print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers))
+            print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers, enrichment=enrichment_manager))
             print("")
             continue
 
@@ -1005,7 +1025,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 continue
             block_non_tor = parts[1].lower() == "on"
             query_engine.config.block_non_tor = block_non_tor
-            print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers))
+            print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers, enrichment=enrichment_manager))
             print("")
             continue
 
@@ -1015,7 +1035,7 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                 print("")
                 continue
             emit_json = parts[1].lower() == "on"
-            print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers))
+            print(render_status_lines(query_engine, tor_engine, tor_ok, emit_json, use_color, headers=include_headers, enrichment=enrichment_manager))
             print("")
             continue
 

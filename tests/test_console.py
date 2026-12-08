@@ -335,3 +335,60 @@ class TestTargetContactLine:
         text = console.render_status_lines(eng, FakeTor(up=True), True, False, False, headers=headers)
         assert "PASSIVE ONLY" not in text
         assert expected in next(x for x in text.splitlines() if "Target Contact" in x)
+
+
+class TestStatusShortcuts:
+    def test_empty_enter_shows_status(self, monkeypatch, capsys, isolated_env) -> None:  # noqa: ANN001
+        out = _console(monkeypatch, capsys, FakeTor(up=True), ["", "exit"])
+        after_banner = out.split("Type 'help' for commands.", 1)[1]
+        assert "> Route Mode" in after_banner and "> Enrichment" in after_banner
+
+    def test_exit_ip_and_readiness(self, isolated_env) -> None:  # noqa: ANN001
+        from stealthops.core_ops import QueryConfig, StealthQueryEngine
+        from stealthops.enrichment import EnrichmentManager
+        tor = FakeTor(up=True)
+        tor.last_exit_ip = "203.0.113.9"
+        eng = StealthQueryEngine(tor, QueryConfig(route_mode="stealth"))
+        text = console.render_status_lines(eng, tor, True, False, False, enrichment=EnrichmentManager())
+        assert "exit 203.0.113.9" in next(x for x in text.splitlines() if "TOR Routing" in x)
+        line = next(x for x in text.splitlines() if "Enrichment" in x)
+        ready, total = EnrichmentManager().readiness()
+        assert f"{ready}/{total} providers ready" in line and ready >= 5  # the free providers
+        public = StealthQueryEngine(tor, QueryConfig(route_mode="public"))
+        assert "exit" not in console.render_status_lines(public, tor, True, False, False)
+
+
+class TestCtrlL:
+    def test_clears_and_keeps_typed_text(self) -> None:
+        import io
+        from stealthops.winconsole import read_line
+        reads = iter(["exam\x0c", "example.com\r\n"])
+        seen: list[str] = []
+        cleared: list[int] = []
+        out = io.StringIO()
+        line = read_line("p> ", reader=lambda initial: seen.append(initial) or next(reads),
+                         clear=lambda: cleared.append(1), out=out)
+        assert line == "example.com" and seen == ["", "exam"] and cleared == [1]
+        assert out.getvalue() == "p> p> exam"  # prompt and typed text redrawn after the clear
+
+    def test_eof_and_interrupt(self, monkeypatch) -> None:  # noqa: ANN001
+        import io
+        from stealthops import winconsole
+        monkeypatch.setattr(winconsole.time, "sleep", lambda s: None)
+        with pytest.raises(EOFError):
+            winconsole.read_line("> ", reader=lambda i: "\x1a\r\n", out=io.StringIO())
+        with pytest.raises(KeyboardInterrupt):
+            winconsole.read_line("> ", reader=lambda i: None, out=io.StringIO())
+
+    def test_falls_back_to_input_without_console(self, monkeypatch) -> None:  # noqa: ANN001
+        from stealthops import winconsole
+        monkeypatch.setattr(winconsole, "_console_reader", lambda: None)
+        monkeypatch.setattr("builtins.input", lambda prompt="": "typed")
+        assert winconsole.read_line("> ") == "typed"
+
+
+def test_providers_lists_key_help(isolated_env) -> None:  # noqa: ANN001
+    from stealthops.enrichment import EnrichmentManager
+    text = "\n".join(EnrichmentManager().format_provider_status_lines(use_color=False))
+    assert "set-key <provider> <key>" in text and "VIRUSTOTAL_API_KEY" in text and "keys.env" in text
+    assert "IP · Domain · URL · ASN" in text  # Censys label no longer cut

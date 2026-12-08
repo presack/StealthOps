@@ -257,8 +257,9 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         "web.endpoints.http.html_title"). Every call costs 1 Censys credit (count_only fetches
         one hit for the total; cached results cost nothing); `credit_cost` and credits left are
         reported. next_cursor pages on. Host hits carry `matched_services` (title, scan_time,
-        body_sha256, html_assets with ?v= stamps, loaded resources' SHA256s); fields=[...] trims
-        the response. Current index only: Censys has no historical search (use censys_history
+        body_sha256, html_assets with ?v= stamps, loaded resources' SHA256s, SSH host key).
+        fields=[...] returns those CenQL fields per hit as `fields: {path: [values]}` (values
+        inside a service carry its port), e.g. host.services.ssh.server_host_key.fingerprint_sha256. Current index only: Censys has no historical search (use censys_history
         per IP). Needs the Censys organization ID."""
         return await call(service.censys_search, query, page_size=page_size, cursor=cursor, count_only=count_only,
                           by=by, buckets=buckets, fields=fields, fresh=fresh, defang=defang)

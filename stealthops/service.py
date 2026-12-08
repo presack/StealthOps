@@ -2607,8 +2607,10 @@ class StealthService:
         (aggregate, 1 credit), e.g. by="host.services.port" or "host.autonomous_system.asn".
         Host hits carry `matched_services`: per matched service the port, scan_time, title,
         body_sha256, html_assets (script/link URLs, ?v= stamps kept) and the loaded resources'
-        SHA256s.  fields=[...] limits what Censys returns (smaller pages; leave out
-        host.services.endpoints.* and the service detail goes with it)."""
+        SHA256s, SSH host key).  fields=[...] asks Censys for those fields only and adds
+        `fields: {path: values}` to every hit (values inside a service carry its port), e.g.
+        host.services.ssh.server_host_key.fingerprint_sha256; leave out host.services.endpoints.*
+        and the matched-service detail goes with it."""
         def run() -> dict[str, Any]:
             from stealthops.enrichment.providers import censys
             self._refresh_keys()

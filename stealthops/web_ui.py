@@ -565,6 +565,9 @@ def build_app(
                     ("dnsdumpster", "ns"): ["host", "ip", "asn", "asn_name", "country"],
                     ("dnsdumpster", "mx"): ["host", "ip", "asn", "asn_name", "country"],
                     ("ripestat", "announced_prefixes"): ["prefix", "first_seen", "last_seen", "events"],
+                    ("ripestat", "networks"): ["range", "name", "org", "status", "country", "created", "source"],
+                    ("ripestat", "route_objects"): ["route", "origin", "maintainer", "source", "created", "last_modified"],
+                    ("ripestat", "origin_history"): ["origin", "prefix", "first_seen", "last_seen", "periods", "current"],
                     ("crtsh", "ct_names"): ["name", "first_seen", "last_seen", "certificates", "issuers", "cert"],
                     ("crtsh", "ct_co_certificate_names"): ["name", "shared_cert_names", "first_seen", "last_seen", "issuers"],
                 }

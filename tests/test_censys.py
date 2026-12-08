@@ -370,3 +370,42 @@ class TestResearchFeedback:
         assert budget.limits_for("censys") == {"month": 500}
         from stealthops.service import STABLE_METHODS
         assert "censys_credits" in STABLE_METHODS
+
+
+class TestFieldsAndSshKeys:
+    HIT = {"host_v1": {"matched_services": [{"port": 22, "transport_protocol": "tcp"}], "resource": {
+        "ip": TARGET_IP, "services": [
+            {"port": 22, "protocol": "SSH", "transport_protocol": "tcp",
+             "ssh": {"endpoint_id": {"raw": "SSH-2.0-OpenSSH_9.6"}, "hassh_fingerprint": "aa" * 16,
+                     "server_host_key": {"fingerprint_sha256": "11" * 32}}},
+            {"port": 2222, "protocol": "SSH", "ssh": {"server_host_key": {"fingerprint_sha256": "22" * 32}}},
+            {"port": 443, "protocol": "HTTP"}]}}}
+
+    def test_requested_fields_are_returned(self, netjail, org) -> None:  # noqa: ANN001
+        netjail.responder = lambda m, url, kw: make_response(url, 200, {"result": {"total_hits": 1, "hits": [self.HIT]}})
+        f = ["host.ip", "host.services.ssh.server_host_key.fingerprint_sha256", "host.services.nope", "web.hostname"]
+        out = censys.search("x", CRED, fields=f)
+        got = out["hits"][0]["fields"]
+        assert got["host.ip"] == [TARGET_IP]
+        assert got[f[1]] == [{"port": 22, "value": "11" * 32}, {"port": 2222, "value": "22" * 32}]
+        assert got["host.services.nope"] == [] and got["web.hostname"] == []
+        assert out["hits"][0]["matched_services"][0]["ssh_host_key_sha256"] == "11" * 32
+
+    def test_no_fields_key_without_request(self, netjail, org) -> None:  # noqa: ANN001
+        netjail.responder = lambda m, url, kw: make_response(url, 200, {"result": {"total_hits": 1, "hits": [self.HIT]}})
+        assert "fields" not in censys.search("x", CRED)["hits"][0]
+
+    def test_ip_service_rows_carry_ssh_key(self) -> None:
+        row = censys._service_row(self.HIT["host_v1"]["resource"]["services"][0])
+        assert row["ssh_host_key_sha256"] == "11" * 32 and row["ssh_hassh"] == "aa" * 16
+
+    def test_host_key_change_splits_history(self) -> None:
+        def ssh(when: str, key: str) -> dict:
+            return _event(when, "service_scanned", {"scan": {"port": 22, "transport_protocol": "tcp", "protocol": "SSH",
+                          "ssh": {"endpoint_id": {"raw": "SSH-2.0-OpenSSH_9.6"}, "server_host_key": {"fingerprint_sha256": key}}}})
+        out = censys.summarize_timeline([ssh("2026-11-01T00:00:00Z", "11" * 32), ssh("2026-11-02T00:00:00Z", "11" * 32),
+                                         ssh("2026-11-05T00:00:00Z", "33" * 32)])
+        spans = out["ports"]["22/tcp"]
+        assert [(s["ssh_host_key"][:2], s["observations"]) for s in spans] == [("11", 2), ("33", 1)]
+        change = next(c for c in out["changes"] if c["type"] == "service_changed")
+        assert change["after"] == {"ssh_host_key": "33" * 32}

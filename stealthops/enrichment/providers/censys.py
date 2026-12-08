@@ -376,6 +376,59 @@ def _http_detail(http: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in out.items() if v not in (None, "", [])}
 
 
+def _ssh_host_key(svc: dict[str, Any]) -> str | None:
+    """SHA256 fingerprint of an SSH service's host key: a new key on the same port means the
+    server was reinstalled (or replaced), even when the banner/version stays the same.  Censys
+    has it for some SSH services only (verified 2026-12-08); HASSH is there more often but names
+    the SSH software/configuration, not the machine."""
+    ssh = svc.get("ssh") if isinstance(svc.get("ssh"), dict) else {}
+    key = ssh.get("server_host_key") if isinstance(ssh.get("server_host_key"), dict) else {}
+    value = key.get("fingerprint_sha256")
+    return str(value) if value else None
+
+
+_RECORD_ROOTS = {"host": "host_v1", "web": "webproperty_v1", "cert": "certificate_v1"}
+FIELD_VALUES_CAP = 50
+
+
+def _field_values(hit: dict[str, Any], path: str) -> list[Any]:
+    """Values of a CenQL field path (host.services.ssh.server_host_key.fingerprint_sha256) in one
+    raw search hit.  Lists are walked; values found inside a service carry its port."""
+    root, _, rest = path.partition(".")
+    record = hit.get(_RECORD_ROOTS.get(root, ""))
+    node = record.get("resource") if isinstance(record, dict) else None
+    if node is None or not rest:
+        return []
+    found: list[Any] = []
+
+    def walk(value: Any, parts: list[str], port: Any) -> None:
+        if len(found) >= FIELD_VALUES_CAP or value is None:
+            return
+        if isinstance(value, list):
+            for item in value:
+                walk(item, parts, port)
+            return
+        if not parts:
+            if value not in ("", {}, []):
+                found.append({"port": port, "value": value} if port is not None else value)
+            return
+        if isinstance(value, dict):
+            head = parts[0]
+            if head == "services" and isinstance(value.get(head), list):
+                for svc in value[head]:
+                    if isinstance(svc, dict):
+                        walk(svc, parts[1:], svc.get("port", port))
+                return
+            walk(value.get(head), parts[1:], port)
+
+    walk(node, rest.split("."), None)
+    unique: list[Any] = []
+    for item in found:
+        if item not in unique:
+            unique.append(item)
+    return unique
+
+
 def _service_row(svc: dict[str, Any]) -> dict[str, Any]:
     http = _first_http(svc.get("endpoints"))
     tls = svc.get("tls") if isinstance(svc.get("tls"), dict) else {}
@@ -393,6 +446,8 @@ def _service_row(svc: dict[str, Any]) -> dict[str, Any]:
         "cert_sha256": cert.get("fingerprint_sha256") or tls.get("fingerprint_sha256"),
         "favicon_hash": next((f.get("hash_shodan") for f in http.get("favicons") or [] if isinstance(f, dict)), None),
         "body_sha256": http.get("body_hash_sha256"),
+        "ssh_host_key_sha256": _ssh_host_key(svc),
+        "ssh_hassh": (svc.get("ssh") or {}).get("hassh_fingerprint") if isinstance(svc.get("ssh"), dict) else None,
         "vulns": len(vulns),
         "kev": len([v for v in vulns if v["kev"]]),
         "scan_time": _ts(svc.get("scan_time")),
@@ -472,7 +527,11 @@ def search(query: str, credentials: str, page_size: int = SAMPLE_SIZE, page_toke
     rows: list[dict[str, Any]] = []
     for hit in result.get("hits") or []:
         if isinstance(hit, dict):
-            rows.append(normalize_hit(hit))
+            row = normalize_hit(hit)
+            if fields:
+                # The fields asked for, as found in the raw hit (normalize_hit keeps a fixed set).
+                row["fields"] = {f: _field_values(hit, f) for f in fields}
+            rows.append(row)
     total = result.get("total_hits")
     return {"source": "censys", "query": query, "total": int(total) if isinstance(total, (int, float)) else None,
             "hits": rows, "next_page_token": result.get("next_page_token") or None, "calls_made": 1}
@@ -493,6 +552,7 @@ def normalize_hit(hit: dict[str, Any]) -> dict[str, Any]:
                 continue
             row = {"port": svc.get("port"), "transport": svc.get("transport_protocol") or "tcp",
                    "protocol": svc.get("protocol"), "scan_time": _ts(svc.get("scan_time")),
+                   "ssh_host_key_sha256": _ssh_host_key(svc),
                    **_http_detail(_first_http(svc.get("endpoints")))}
             matched.append({k: v for k, v in row.items() if v not in (None, "", [])})
         out = {"kind": "host", "ip": r.get("ip"), "asn": asys.get("asn"), "as_name": asys.get("name"),
@@ -647,7 +707,8 @@ def _pat_asn(asn: str, credentials: str) -> dict[str, Any]:
 # A change in any of these starts a new span.  html_assets (script/link URLs with ?v= stamps) marks a
 # new build behind the same title; the body hash is kept per span but doesn't split it: pages with
 # per-visit tokens or nonces would otherwise start a span on every scan (`distinct_bodies` counts them).
-_SPAN_ATTRS = ("protocol", "title", "status", "server", "software", "cert_sha256", "jarm", "ssh", "html_assets")
+_SPAN_ATTRS = ("protocol", "title", "status", "server", "software", "cert_sha256", "jarm", "ssh", "ssh_host_key",
+               "html_assets")
 MAX_SPANS_PER_PORT = 20
 
 
@@ -665,6 +726,9 @@ def _event_attrs(kind: str, body: dict[str, Any]) -> tuple[str | None, dict[str,
         ident = ssh.get("endpoint_id") if isinstance(ssh.get("endpoint_id"), dict) else {}
         if ident.get("raw"):
             attrs["ssh"] = ident["raw"]
+        host_key = _ssh_host_key(scan)
+        if host_key:  # a new key on the same port = reinstall / replaced server (splits the span)
+            attrs["ssh_host_key"] = host_key
     elif kind == "endpoint_scanned":
         http = scan.get("http") if isinstance(scan.get("http"), dict) else {}
         if http:

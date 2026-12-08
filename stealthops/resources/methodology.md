@@ -224,9 +224,27 @@ Search sees the current index only: there is no point-in-time search, so a panel
 today is found through `censys_history` on IPs you already have, not through search. Host hits
 carry `matched_services` (port, title, body SHA256, script/stylesheet asset URLs with their
 `?v=` stamps, SHA256 of each loaded resource): compare those across hits to tell one kit build
-from another. `fields=[...]` returns any other CenQL field. In history spans a new span starts
+from another. `fields=[...]` adds the requested CenQL fields to each hit as `fields` (values
+inside a service carry its port). The SSH host key (`ssh_host_key_sha256`; Censys has it for
+some SSH services only) is a machine identity: the same key on two IPs is usually one server (check the
+key's host count first: keys baked into images or device firmware are shared by thousands), and a new
+key on the same port means a reinstall. HASSH (`ssh_hassh`) only names the SSH software and
+configuration, so it clusters loosely. In history spans a new span starts
 when the asset URLs change (a reinstall); `distinct_bodies` counts body hashes inside a span,
 which per-request nonces change on every scan. `censys_credits` reads the balance for free.
+
+**IP registration and routing history (RIPEstat, free).** A `lookup` on an IP includes, from
+the `ripestat` provider: the registered networks (most specific first), the registrant, abuse
+contact, IRR route objects with created / last-modified dates and maintainer
+(`proxy_registered` ones were mirrored by a third party, not filed by the holder), the origin-AS
+history per covering prefix (`first_seen` / `last_seen`, current origins first; leak-sized
+announcements are dropped) and the GeoLite country. When an address is announced by an AS
+whose holder does not match the registrant, or the current origin / a route object is less
+than a year old, or another AS announced it recently, it gets `possible_leased_space` with the
+reasons: leased, sub-delegated or customer-brought (BYOIP) space, where the user of the
+address is usually not in any registration record. Date the tenant's arrival from the current
+origin's `first_seen` and the newest route object's `created`. `country_disagreement` and
+`geofeed_url` explain GeoLite vs. registration mismatches; the geofeed itself is not fetched.
 
 **Shodan.** `shodan_search` always gets the total (and facets such as `country:5,org:5`)
 from Shodan's free count endpoint first; a page of 100 results costs one query credit for

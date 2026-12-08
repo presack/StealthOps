@@ -79,6 +79,35 @@ _PROVIDER_ADAPTERS = {
 }
 
 
+def target_types_label(types: list[str] | tuple[str, ...]) -> str:
+    """('ip', 'domain', 'url', 'asn') -> 'IP · Domain · URL · ASN' (spec order, display case)."""
+    return " · ".join(t.upper() if t in ("ip", "url", "asn") else t.capitalize() for t in types)
+
+
+def key_help_lines(width: int = 100) -> list[str]:
+    """How to add keys, for the `providers` table (console and --providers)."""
+    try:
+        from stealthops.keystore import _keys_file
+        where = str(_keys_file())
+    except Exception:
+        where = "keys.env in the StealthOps key folder"
+    names = sorted({spec.env_vars[0] for spec in PROVIDER_SPECS.values() if spec.env_vars})
+    lines = [
+        "  Add or change keys: 'set-key' (guided) or 'set-key <provider> <key>' in the console,",
+        "  'stealthops --set-key <provider> <key>' from a shell. Saved to " + where + ".",
+        "  Environment variables work too and win at startup (several keys: comma-separated):",
+    ]
+    row = "   "
+    for name in names:
+        if len(row) + len(name) + 1 > width:
+            lines.append(row)
+            row = "   "
+        row += " " + name
+    lines.append(row)
+    lines.append("  Censys also needs the organization ID: set-key censys_org <uuid> (or CENSYS_ORGANIZATION_ID).")
+    return lines
+
+
 @dataclass(frozen=True)
 class ProviderSpec:
     name: str
@@ -116,7 +145,7 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
     "urlscan": ProviderSpec("urlscan", "urlscan.io", ("URLSCAN_API_KEY",), True, ("ip", "domain", "url")),
     "securitytrails": ProviderSpec("securitytrails", "SecurityTrails", ("SECURITYTRAILS_API_KEY",), True, ("domain", "url")),
     "spamhaus": ProviderSpec("spamhaus", "Spamhaus ASN-DROP", (), True, ("asn",)),
-    "ripestat": ProviderSpec("ripestat", "RIPEstat", (), True, ("asn",)),
+    "ripestat": ProviderSpec("ripestat", "RIPEstat", (), True, ("ip", "asn")),
     "wayback": ProviderSpec("wayback", "Wayback Machine", (), True, ("domain",)),
     # Certificate transparency (crt.sh): slow (5-30 s) but free and never touches the target.
     "crtsh": ProviderSpec("crtsh", "crt.sh (CT logs)", (), True, ("domain", "url")),
@@ -306,16 +335,12 @@ class EnrichmentManager:
             }
         return status
 
+    def readiness(self) -> tuple[int, int]:
+        """(providers usable now, providers available in this mode) for the console banner."""
+        names = [n for n in PROVIDER_SPECS if provider_available_in_mode(n)]
+        return sum(1 for n in names if self._provider_accessible(n)), len(names)
+
     def format_provider_status_lines(self, use_color: bool = True, key_data: dict | None = None) -> list[str]:
-        _TARGET_LABEL: dict[tuple[str, ...], str] = {
-            ("ip", "domain", "url"): "IP · Domain · URL",
-            ("ip", "domain"):        "IP · Domain",
-            ("ip", "asn"):           "IP · ASN",
-            ("ip", "domain", "url", "asn"): "IP · Domain · URL · ASN",
-            ("ip",):                 "IP",
-            ("domain", "url"):       "Domain · URL",
-            ("asn",):                "ASN",
-        }
 
         def _c(text: str, code: str) -> str:
             return f"\033[{code}m{text}\033[0m" if use_color else text
@@ -332,7 +357,7 @@ class EnrichmentManager:
                 if prov not in short_alias or len(alias) < len(short_alias[prov]):
                     short_alias[prov] = alias
 
-        C_NAME, C_ALIAS, C_TARGETS, C_CLASS, C_STATUS, C_KEY, C_CALLS = 20, 5, 18, 8, 12, 22, 5
+        C_NAME, C_ALIAS, C_TARGETS, C_CLASS, C_STATUS, C_KEY, C_CALLS = 20, 5, 23, 8, 12, 22, 5
 
         hdr = (
             f"  {_c('Provider'.ljust(C_NAME), '1;97')}"
@@ -359,10 +384,7 @@ class EnrichmentManager:
             item = status_map.get(name, {})
             has_key = item.get("has_key", False)
             display = item.get("display_name", name)
-            target_label = _TARGET_LABEL.get(
-                tuple(item.get("target_types", [])),
-                " · ".join(item.get("target_types", [])),
-            )
+            target_label = target_types_label(item.get("target_types", []))
             alias_str = short_alias.get(name, "—")
             calls = item.get("usage", {}).get("attempts", 0)
             calls_str = str(calls) if calls else "—"
@@ -411,6 +433,11 @@ class EnrichmentManager:
         lines.append(_c("  Class: passive = only the provider sees it; resolver = provider queries the"
                         " target's nameservers (skipped by --passive-only)", "90"))
         lines.extend(self._budget_lines(_c))
+        lines.append("")
+        if os.environ.get("SERVER_MODE"):
+            lines.append(_c("  SERVER_MODE: keys are per user, set on the web settings page (/settings).", "90"))
+        else:
+            lines.extend(_c(line, "90") for line in key_help_lines())
         lines.append("")
         return lines
 

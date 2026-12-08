@@ -733,6 +733,9 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
             ("dnsdumpster", "ns"): ["host", "ip", "asn", "asn_name", "country"],
             ("dnsdumpster", "mx"): ["host", "ip", "asn", "asn_name", "country"],
             ("ripestat", "announced_prefixes"): ["prefix", "first_seen", "last_seen", "events"],
+            ("ripestat", "networks"): ["range", "name", "org", "status", "country", "created", "source"],
+            ("ripestat", "route_objects"): ["route", "origin", "maintainer", "source", "created", "last_modified"],
+            ("ripestat", "origin_history"): ["origin", "prefix", "first_seen", "last_seen", "periods", "current"],
             ("validin", "history"): ["type", "value", "first_seen", "last_seen"],
             ("validin", "resolved_domains"): ["type", "value", "first_seen", "last_seen"],
             ("validin", "pivots"): ["type", "value", "first_seen", "last_seen"],
@@ -1488,6 +1491,28 @@ def format_enrichment_report(enrichment_data: dict, full: bool = False) -> str:
         append_summary(payload, lines)
         if payload.get("error"):
             lines.append(f"- error: {payload.get('error')}")
+            return
+        if payload.get("target_type") == "ip":
+            for key in ("ip", "announced_prefix", "current_origins", "current_origin_holders", "registrant",
+                        "geolite_country", "geolite_city", "country_disagreement", "geofeed_url", "authorities"):
+                value = payload.get(key)
+                if value in (None, "", []):
+                    continue
+                if key == "current_origins":
+                    value = ", ".join(f"AS{v}" for v in value)
+                elif isinstance(value, list):
+                    value = ", ".join(map(str, value))
+                lines.append(f"- {key}: {value}")
+            if payload.get("possible_leased_space"):
+                lines.append(f"- {color_severity('possible_leased_space', 'medium', use_color)}: "
+                             f"{payload.get('leasing_note')}")
+            render_list_field(lines, "leasing_signals", payload.get("leasing_signals", []), cap=10, provider=provider)
+            render_list_field(lines, "abuse_contacts", payload.get("abuse_contacts", []), cap=10, provider=provider)
+            render_list_field(lines, "networks", payload.get("networks", []), cap=10, provider=provider)
+            render_list_field(lines, "route_objects", payload.get("route_objects", []), cap=10, provider=provider)
+            render_list_field(lines, "origin_history", payload.get("origin_history", []), cap=15, provider=provider)
+            for key in sorted(k for k in payload if k.endswith("_error")):
+                lines.append(f"- {key}: {payload.get(key)}")
             return
         risk_level = str(payload.get("risk_level", "low"))
         sev = "high" if risk_level == "high" else ("medium" if risk_level == "medium" else "low")
