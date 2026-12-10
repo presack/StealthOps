@@ -42,7 +42,9 @@ Rules this server enforces:
   list_providers) use
   third-party data only and never contact the target or its nameservers. evidence_list / evidence_get
   read the local evidence store and use no network.
-- ns_lookup and tor_status use Tor only (DNS over HTTPS through Tor; never a direct fallback).
+- ns_lookup, tor_status and tor_new_circuit use Tor only (DNS over HTTPS through Tor; never a direct
+  fallback). This server has Tor circuits of its own; tor_new_circuit (or new_circuit=true on an
+  active call) gets another exit when a target seems blocked through Tor.
 - Active tools (active_fetch, asset_hash), when enabled, contact the target through a verified Tor
   circuit only. If Tor is unavailable they return {"error": "tor_unavailable", "sent": false}.
   Ask the user before each active call.
@@ -448,12 +450,21 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         report the exit IP and check age. Contacts the Tor network and check.torproject.org only."""
         return await call(service.tor_status)
 
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True, destructive_hint=False,
+                                             idempotent_hint=False))
+    async def tor_new_circuit() -> dict[str, Any]:
+        """Switch this server to new Tor circuits (normally a new exit IP) and report old and new
+        exit. Affects only this server, not other programs using the same Tor. Use it when targets
+        time out or refuse through Tor: some sites block particular exits. Contacts the local Tor
+        and check.torproject.org only."""
+        return await call(service.tor_new_circuit)
+
     if allow_active:
         @server.tool(annotations=active)
         async def active_fetch(url: str, max_bytes: int = 524288, include_body: bool = False,
                                save_evidence: bool = True, follow_redirects: bool = True,
                                verify_tls: bool = True, evidence_tag: str | None = None,
-                               user_agent: str | None = None) -> dict[str, Any]:
+                               user_agent: str | None = None, new_circuit: bool = False) -> dict[str, Any]:
             """CONTACTS THE TARGET. One HTTP GET to the URL through a verified Tor circuit (no
             fallback, no cookies, no forms). Ask the user first. Returns status, redirects,
             headers, page title, SHA-256 of the body, asset URLs, analytics/ad IDs and contact
@@ -466,20 +477,24 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
             reported either way. Failures carry error_class (tor_unavailable with sent=false,
             connection_refused, timeout, tls_error, unreachable; http_error for 4xx/5xx).
             evidence_tag labels the saved record (evidence_list tag=...). user_agent replaces the
-            default browser User-Agent (some kits serve decoys by browser). The operator can still
-            see that the URL was visited."""
+            default browser User-Agent (some kits serve decoys by browser). new_circuit=true sends this
+            call on a one-off Tor circuit (normally another exit): retry that way before calling a
+            target down, since some sites block particular exits. route.exit_ip / exit_checked_at say
+            which exit the circuit check saw. The operator can still see that the URL was visited."""
             return await call(service.active_fetch, url, max_bytes=max_bytes, include_body=include_body,
                               save_evidence=save_evidence, follow_redirects=follow_redirects,
-                              verify_tls=verify_tls, evidence_tag=evidence_tag, user_agent=user_agent)
+                              verify_tls=verify_tls, evidence_tag=evidence_tag, user_agent=user_agent,
+                              new_circuit=new_circuit)
 
         @server.tool(annotations=active)
-        async def asset_hash(url: str, save_evidence: bool = False) -> dict[str, Any]:
+        async def asset_hash(url: str, save_evidence: bool = False, new_circuit: bool = False) -> dict[str, Any]:
             """CONTACTS THE TARGET. Downloads one asset (JS, CSS, image, kit archive) through a
             verified Tor circuit, up to 20 MB, and returns its SHA-256 and size (with a truncation
             flag). Use the hash to pivot in urlscan_search (hash:<sha256>) or Shodan. Ask the user
             first. save_evidence=true also stores the file in the local evidence store (read-only,
-            never executed); off by default because assets can be malware."""
-            return await call(service.asset_hash, url, save_evidence=save_evidence)
+            never executed); off by default because assets can be malware. new_circuit=true uses a
+            one-off Tor circuit for this call."""
+            return await call(service.asset_hash, url, save_evidence=save_evidence, new_circuit=new_circuit)
 
     if allow_downloads:
         download = ToolAnnotations(read_only_hint=False, open_world_hint=True, destructive_hint=False,

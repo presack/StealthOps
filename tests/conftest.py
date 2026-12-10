@@ -146,6 +146,36 @@ class FakeTor:
         self.verify_calls += 1
         return self.up
 
+    circuit_key = "so-test"
+    _exits = iter(f"185.220.101.{n}" for n in range(2, 250))
+
+    @staticmethod
+    def new_key() -> str:
+        import secrets
+        return "so-" + secrets.token_hex(8)
+
+    def proxy_url_for(self, key=None) -> str:  # noqa: ANN001
+        return f"socks5h://{key}:x@127.0.0.1:9150" if key else "socks5h://127.0.0.1:9150"
+
+    def check_exit(self, key=None, timeout: int = 12) -> dict:  # noqa: ANN001
+        self.checked_keys = getattr(self, "checked_keys", []) + [key]
+        if not self.up:
+            return {"ok": False, "exit_ip": None, "error": "tor down (test)"}
+        return {"ok": True, "exit_ip": next(self._exits), "error": None}
+
+    def new_circuit(self, timeout: int = 12) -> dict:
+        if not self.up:
+            return {"ok": False, "changed": False, "old_exit": None, "new_exit": None, "error": "tor down (test)",
+                    "scope": "this process"}
+        old, self.last_exit_ip = self.last_exit_ip, next(self._exits)
+        return {"ok": True, "changed": True, "old_exit": old, "new_exit": self.last_exit_ip, "attempts": 1,
+                "error": None, "scope": "this process"}
+
+    def newnym(self, timeout: int = 12) -> dict:
+        out = self.new_circuit(timeout)
+        out["scope"] = "every program using this Tor"
+        return out
+
     def ensure_tor(self) -> bool:
         return self.up
 

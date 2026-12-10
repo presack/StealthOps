@@ -603,6 +603,8 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("    passive <on|off>               third-party sources only: skip live DNS, PTR, headers and")
             print("                                     providers that query the target's nameservers (MXToolbox)")
             print("    tor install|status             Tor runtime management")
+            print("    tor new                        new Tor circuits (normally a new exit) for this console only")
+            print("    tor new all                    NEWNYM: new circuits for every program using this Tor")
             print("")
             print(f"  {_h('Session')}")
             print("    web [host] [port]              start web server in background")
@@ -1056,11 +1058,24 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             continue
 
         if cmd == "tor":
-            if len(parts) != 2 or parts[1].lower() not in {"install", "status"}:
-                print("usage: tor <install|status>")
+            action = " ".join(p.lower() for p in parts[1:])
+            if action not in {"install", "status", "new", "new all"}:
+                print("usage: tor <install|status|new|new all>")
                 print("")
                 continue
-            action = parts[1].lower()
+            if action in ("new", "new all"):
+                if action == "new all":
+                    print("[privacy] NEWNYM: new circuits for every program using this Tor (can take ~10 s)")
+                try:
+                    change = tor_engine.newnym() if action == "new all" else tor_engine.new_circuit()
+                except KeyboardInterrupt:
+                    _print_interrupted()
+                    continue
+                if change.get("ok"):
+                    tor_ok = True
+                print(tor_change_text(change))
+                print("")
+                continue
             if action == "install":
                 if tor_engine.is_warming():
                     print(f"[privacy] Tor is already busy: {tor_engine.status_text()}")
@@ -1412,6 +1427,19 @@ def _split_options(tokens: list[str], allowed: set[str]) -> tuple[list[str], dic
         else:
             words.append(token)
     return words, opts
+
+
+def tor_change_text(change: dict) -> str:
+    """One or two lines for `tor new` / `tor new all`: old exit -> new exit, or why it failed."""
+    scope = change.get("scope") or "this process"
+    if not change.get("ok"):
+        return f"[privacy] no new circuit ({scope}): {change.get('error') or 'Tor unavailable'}; nothing sent outside Tor"
+    old = change.get("old_exit") or "unknown"
+    new = change.get("new_exit") or "unknown"
+    line = f"[privacy] Tor exit {old} -> {new}  ({scope})"
+    if not change.get("changed") and change.get("old_exit"):
+        line += "\n[privacy] same exit by chance (busy exits are picked often): run it again"
+    return line
 
 
 SHODAN_SCAN_USAGE = ("usage: shodan scan <ip|domain> [wait] [cdn]   (asks first; 1 scan credit per IP)\n"

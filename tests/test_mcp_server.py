@@ -48,7 +48,7 @@ async def _mcp_calls(service, calls, allow_active=False):  # noqa: ANN001
     return out
 
 
-PASSIVE_TOOLS = {"lookup", "list_providers", "rdap_domain", "dns_history", "ns_lookup", "tor_status", "urlscan_search",
+PASSIVE_TOOLS = {"lookup", "list_providers", "rdap_domain", "dns_history", "ns_lookup", "tor_status", "tor_new_circuit", "urlscan_search",
                  "vt_relations", "evidence_list", "evidence_get",
                  "reverse_lookup", "record_search", "shodan_search", "shodan_history", "censys_search", "censys_history", "censys_credits", "fingerprint_search", "bulk_lookup", "bulk_status", "urlscan_result",
                  "ct_search", "baseline_check"}

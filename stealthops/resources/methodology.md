@@ -22,6 +22,10 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
   operator: a hit on a unique phishing URL or a tokenised link tells them someone is
   looking, even though Tor hides who. Ask the user before each active step and prefer
   URLs the operator expects to be visited (landing pages, not per-victim links).
+- **Down through Tor is not down.** Some sites block particular Tor exits. Before reporting
+  a target as down, retry once with `new_circuit=true` (a one-off circuit, normally another
+  exit) and compare `route.exit_ip` between the attempts; `tor_new_circuit` moves the whole
+  server to new circuits.
 - **Evidence is kept locally.** Each `active_fetch` saves the body and its metadata (URL,
   time, Tor exit, headers, flags) to the user's evidence folder; `evidence.record_path` and
   `evidence.sha256` in the result are what to cite. Saved files are read-only `.bin` files

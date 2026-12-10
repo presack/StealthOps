@@ -3095,6 +3095,7 @@ class StealthService(ShodanScanMixin):
                 "exit_ip": getattr(self.tor, "last_exit_ip", None) if ok else None,
                 "checked_seconds_ago": round(age, 1) if age is not None else None,
                 "active_tools_reuse_checks_for_seconds": TOR_MAX_AGE,
+                "circuit": "isolated: this process has its own circuits (tor_new_circuit changes them)",
                 "error": None if ok else getattr(self.tor, "last_error", None) or "unverified",
             }
             return self._envelope("tor_status", None, results={"tor": {"ok": ok, "class": None, "cached_at": None,
@@ -3102,6 +3103,57 @@ class StealthService(ShodanScanMixin):
                                   route={"mode": "tor-only", "passive_only": False, "tor_verified": ok,
                                          "fallback_used": False})
         return self._safe("tor_status", None, run)
+
+    def tor_new_circuit(self) -> dict[str, Any]:
+        """New Tor circuits (normally a new exit) for this process only: other programs on the same
+        Tor are not affected.  Contacts the local Tor and check.torproject.org only."""
+        def run() -> dict[str, Any]:
+            return self._tor_change("tor_new_circuit", self.tor.new_circuit())
+        return self._safe("tor_new_circuit", None, run)
+
+    def tor_new_identity(self) -> dict[str, Any]:
+        """Tor NEWNYM via the local control port: new circuits for EVERY program using this Tor
+        (library and console only; not offered over MCP)."""
+        def run() -> dict[str, Any]:
+            return self._tor_change("tor_new_identity", self.tor.newnym())
+        return self._safe("tor_new_identity", None, run)
+
+    def _tor_change(self, tool: str, data: dict[str, Any]) -> dict[str, Any]:
+        ok = bool(data.get("ok"))
+        warnings = []
+        if ok and not data.get("changed") and data.get("old_exit"):
+            warnings.append("the new circuit uses the same exit (busy exits are picked often): try again")
+        return self._envelope(tool, None, results={"tor": {"ok": ok, "class": None, "cached_at": None, "data": data,
+                                                          "error": data.get("error")}},
+                              error=None if ok else (data.get("error") or "tor_unavailable"), warnings=warnings,
+                              route={"mode": "tor-only", "passive_only": False, "tor_verified": ok,
+                                     "fallback_used": False, "exit_ip": data.get("new_exit")})
+
+    def _open_circuit(self, new_circuit: bool) -> dict[str, Any] | None:
+        """Circuit for one active call: the process's own (verified, reused for TOR_MAX_AGE) or, with
+        new_circuit, a one-off isolation key whose exit is checked first.  None = Tor unavailable."""
+        if new_circuit and hasattr(self.tor, "check_exit"):
+            if not self._tor_ready():
+                return None
+            key = self.tor.new_key()
+            got = self.tor.check_exit(key)
+            if not got.get("ok"):
+                return None
+            return {"key": key, "exit_ip": got.get("exit_ip"), "exit_checked_at": _utcnow(), "circuit": "one-off"}
+        if not self._tor_ready():
+            return None
+        age = self.tor.verification_age() if hasattr(self.tor, "verification_age") else None
+        checked = (datetime.now(timezone.utc).timestamp() - age) if isinstance(age, (int, float)) else None
+        return {"key": None, "exit_ip": getattr(self.tor, "last_exit_ip", None),
+                "exit_checked_at": _iso(checked) if checked else None, "circuit": "process"}
+
+    @staticmethod
+    def _active_route(circuit: dict[str, Any] | None) -> dict[str, Any]:
+        route = {"mode": "tor-only", "passive_only": False, "tor_verified": True, "fallback_used": False}
+        if circuit:
+            route.update(exit_ip=circuit.get("exit_ip"), exit_checked_at=circuit.get("exit_checked_at"),
+                         circuit=circuit.get("circuit"))
+        return route
 
     def ns_lookup(self, domain: str, types: list[str] | str | None = None) -> dict[str, Any]:
         """Current DNS via DoH *through Tor* (resolver class), never direct."""
@@ -3158,10 +3210,12 @@ class StealthService(ShodanScanMixin):
         return self._safe("ns_lookup", domain, run)
 
     def _tor_fetch(self, url: str, max_bytes: int, follow_redirects: bool = True,
-                   verify_tls: bool = True, headers: dict[str, str] | None = None) -> dict[str, Any]:
+                   verify_tls: bool = True, headers: dict[str, str] | None = None,
+                   circuit_key: str | None = None) -> dict[str, Any]:
         """One GET through a verified Tor circuit.  Caller has already verified Tor.  Thread-safe:
-        each call has its own session (no shared cookies or connections)."""
-        proxy = self.tor.proxy_url
+        each call has its own session (no shared cookies or connections).  circuit_key: a one-off
+        SOCKS isolation key (its own circuit) instead of the process's."""
+        proxy = self.tor.proxy_url_for(circuit_key) if circuit_key else self.tor.proxy_url
         if not str(proxy).startswith("socks5h://"):
             raise RuntimeError("refusing: Tor proxy must be socks5h (remote DNS)")
         session = requests.Session()
@@ -3224,7 +3278,8 @@ class StealthService(ShodanScanMixin):
                               detail="this tool contacts the target; create StealthService(allow_active=True) "
                                      "(MCP: start the server with --allow-active) to enable it")
 
-    def _fetch_failed(self, tool: str, url: str, exc: BaseException) -> dict[str, Any]:
+    def _fetch_failed(self, tool: str, url: str, exc: BaseException,
+                      circuit: dict[str, Any] | None = None) -> dict[str, Any]:
         """A fetch that raised: classified, and Tor itself blamed only if its proxy is gone."""
         running = getattr(self.tor, "is_proxy_running", None)
         if callable(running) and not running():
@@ -3240,14 +3295,18 @@ class StealthService(ShodanScanMixin):
         if cls == "unreachable" and port not in (None, 80, 443):
             extra["detail"] = (f"many Tor exits refuse ports other than 80/443 (Tor reports that as a general "
                                f"failure): port {port} may be open; retry later on another circuit")
+        if circuit and cls in ("timeout", "unreachable", "connection_refused"):
+            extra.setdefault("hint", "some sites block particular Tor exits: retry with new_circuit=true "
+                                     "(console: tor new) before calling it down")
         return self._envelope(tool, url, target_type="url", error=f"{cls}: {msg}", error_class=cls, sent=True, **extra,
-                              route={"mode": "tor-only", "passive_only": False, "tor_verified": True,
-                                     "fallback_used": False})
+                              route=self._active_route(circuit))
 
     def active_fetch(self, url: str, max_bytes: int = DEFAULT_FETCH_BYTES, include_body: bool = False,
                      save_evidence: bool = True, follow_redirects: bool = True, verify_tls: bool = True,
-                     evidence_tag: str | None = None, user_agent: str | None = None) -> dict[str, Any]:
-        """One GET through a verified Tor circuit.  follow_redirects=False returns the first response
+                     evidence_tag: str | None = None, user_agent: str | None = None,
+                     new_circuit: bool = False) -> dict[str, Any]:
+        """One GET through a verified Tor circuit (new_circuit=True: a one-off circuit, normally another
+        exit, for this call only; route.exit_ip says which exit the circuit check saw).  follow_redirects=False returns the first response
         (a 30x with its Location).  verify_tls=False accepts self-signed certificates (still Tor-only,
         GET-only); the certificate is reported either way.  Failures carry error_class:
         tor_unavailable (sent=false) | connection_refused | timeout | tls_error | unreachable | error;
@@ -3266,16 +3325,18 @@ class StealthService(ShodanScanMixin):
             except ValueError as exc:
                 return self._envelope("active_fetch", clean, error=str(exc), sent=False)
             cap = max(1024, min(int(max_bytes or DEFAULT_FETCH_BYTES), MAX_FETCH_BYTES))
-            if not self._tor_ready():
+            circuit = self._open_circuit(new_circuit)
+            if circuit is None:
                 out = self._tor_unavailable("active_fetch", clean)
                 out["error_class"] = "tor_unavailable"
                 return out
             started = time.monotonic()
             try:
                 got = self._tor_fetch(clean, cap, follow_redirects=follow_redirects, verify_tls=verify_tls,
-                                      headers=req_headers)
+                                      headers=req_headers, circuit_key=circuit["key"])
             except Exception as exc:
-                return self._fetch_failed("active_fetch", clean, exc)
+                return self._fetch_failed("active_fetch", clean, exc, circuit)
+            got["exit_ip"] = circuit.get("exit_ip")
             resp: requests.Response = got["response"]
             ctype = resp.headers.get("content-type", "")
             text, encoding = _decode_page(got["body"], ctype, truncated=got["truncated"])
@@ -3362,8 +3423,7 @@ class StealthService(ShodanScanMixin):
                                   results={"fetch": {"ok": True, "class": "active-target", "cached_at": None,
                                                      "data": data, "error": None}},
                                   entities=ent.dedupe(found), warnings=warnings, sent=True, cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP,
-                                  route={"mode": "tor-only", "passive_only": False, "tor_verified": True,
-                                         "fallback_used": False}, **extra)
+                                  route=self._active_route(circuit), **extra)
         return self._safe("active_fetch", url, run)
 
     def _save_evidence(self, tool: str, url: str, got: dict[str, Any], data: dict[str, Any],
@@ -3374,7 +3434,7 @@ class StealthService(ShodanScanMixin):
                      "tor_challenge_suspected", "obfuscated_inline_script", "obfuscation_signals",
                      "noscript_decoy_suspected", "noscript_signals", "trackers", "contacts", "asset_url_count")
         metadata = {k: data[k] for k in meta_keys if k in data}
-        metadata["route"] = {"via": "tor", "exit_ip": getattr(self.tor, "last_exit_ip", None)}
+        metadata["route"] = {"via": "tor", "exit_ip": got.get("exit_ip", getattr(self.tor, "last_exit_ip", None))}
         if tag:
             metadata["tag"] = str(tag)[:200]
         try:
@@ -3419,8 +3479,9 @@ class StealthService(ShodanScanMixin):
 
     def asset_hash(self, url: str, max_bytes: int = ASSET_MAX_BYTES, save_evidence: bool = False,
                    copy_to: str | None = None, user_agent: str | None = None,
-                   evidence_tag: str | None = None) -> dict[str, Any]:
-        """SHA-256 (and favicon hash for images) of one asset through Tor.  save_evidence keeps the
+                   evidence_tag: str | None = None, new_circuit: bool = False) -> dict[str, Any]:
+        """SHA-256 (and favicon hash for images) of one asset through Tor (new_circuit=True: a one-off
+        circuit for this call).  save_evidence keeps the
         bytes in the evidence store (read-only blob; path in evidence.body_path).  copy_to=<folder>
         (library use) also writes a read-only copy named after the URL's file name, checked
         against the SHA-256.  Needs StealthService(allow_active=True)."""
@@ -3435,14 +3496,16 @@ class StealthService(ShodanScanMixin):
             except ValueError as exc:
                 return self._envelope("asset_hash", clean, error=str(exc), sent=False)
             cap = max(1024, min(int(max_bytes or ASSET_MAX_BYTES), ASSET_MAX_BYTES))
-            if not self._tor_ready():
+            circuit = self._open_circuit(new_circuit)
+            if circuit is None:
                 out = self._tor_unavailable("asset_hash", clean)
                 out["error_class"] = "tor_unavailable"
                 return out
             try:
-                got = self._tor_fetch(clean, cap, headers=headers)
+                got = self._tor_fetch(clean, cap, headers=headers, circuit_key=circuit["key"])
             except Exception as exc:
-                return self._fetch_failed("asset_hash", clean, exc)
+                return self._fetch_failed("asset_hash", clean, exc, circuit)
+            got["exit_ip"] = circuit.get("exit_ip")
             resp = got["response"]
             data = {"requested_url": clean, "final_url": resp.url, "status_code": resp.status_code,
                     "content_type": resp.headers.get("content-type", ""), "sha256": got["sha256"],
@@ -3468,8 +3531,7 @@ class StealthService(ShodanScanMixin):
                                                      "data": data, "error": None}},
                                   entities=[ent._entity("hash", got["sha256"], "asset_hash", f"sha256 of {clean}")]
                                   if not got["truncated"] else [],
-                                  warnings=warnings, sent=True, route={"mode": "tor-only", "passive_only": False, "tor_verified": True,
-                                                    "fallback_used": False})
+                                  warnings=warnings, sent=True, route=self._active_route(circuit))
         return self._safe("asset_hash", url, run)
 
 

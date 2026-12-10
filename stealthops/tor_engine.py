@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import requests
+from stem import Signal
+from stem.control import Controller
 from stem.process import launch_tor_with_config
 
 from stealthops.tor_updater import TorUpdater
@@ -55,6 +58,14 @@ class TorEngine:
         # never launch two Tor processes.
         self._ensure_lock = threading.Lock()
         self.last_exit_ip: Optional[str] = None
+        # Circuit isolation (v1.1.51): Tor's SocksPort isolates streams by SOCKS credentials
+        # (IsolateSOCKSAuth, on by default), so every StealthOps process sends a random key
+        # and gets circuits of its own: the console, MCP server, CLI runs and web UI don't
+        # share exits with each other or with other programs on the same Tor.
+        # new_circuit() swaps the key; newnym() is Tor's global NEWNYM.
+        self.circuit_key: str = self.new_key()
+        self._circuit_lock = threading.Lock()
+        self._newnym_at = 0.0
         self._warm_thread: Optional[threading.Thread] = None
         # Background warm-up state for status lines: what Tor is doing right now
         # ("downloading Tor (45%)", "starting Tor", "available", "not installed", ...).
@@ -91,7 +102,117 @@ class TorEngine:
 
     @property
     def proxy_url(self) -> str:
-        return f"socks5h://{self.socks_host}:{self.socks_port}"
+        return self.proxy_url_for(self.circuit_key)
+
+    @staticmethod
+    def new_key() -> str:
+        return "so-" + secrets.token_hex(8)
+
+    def proxy_url_for(self, key: str | None = None) -> str:
+        """SOCKS URL for a circuit key: requests with the same key share circuits, a new key gets
+        new ones (the password is ignored by Tor; only the pair isolates)."""
+        base = f"{self.socks_host}:{self.socks_port}"
+        return f"socks5h://{key}:x@{base}" if key else f"socks5h://{base}"
+
+    NEWNYM_SPACING = 10.0   # Tor ignores NEWNYM more often than about every 10 s
+    NEW_CIRCUIT_ATTEMPTS = 3
+
+    def check_exit(self, key: str | None = None, timeout: int = 12) -> dict:
+        """{ok, exit_ip, error} for one circuit key (default: this process's key), via
+        check.torproject.org through that circuit.  Never touches the shared verification cache."""
+        if not self._discover_active_proxy():
+            return {"ok": False, "exit_ip": None, "error": "tor proxy unavailable"}
+        proxy = self.proxy_url_for(key or self.circuit_key)
+        try:
+            resp = requests.get("https://check.torproject.org/api/ip", proxies={"http": proxy, "https": proxy},
+                                timeout=timeout)
+            resp.raise_for_status()
+            payload = resp.json()
+        except (Exception, KeyboardInterrupt) as exc:  # pragma: no cover - network dependent
+            return {"ok": False, "exit_ip": None, "error": f"tor circuit check failed: {type(exc).__name__}"}
+        ip = str(payload.get("IP") or "") or None
+        if not payload.get("IsTor"):
+            return {"ok": False, "exit_ip": ip, "error": "proxy reachable but did not verify as tor"}
+        return {"ok": True, "exit_ip": ip, "error": None}
+
+    def _local_only(self) -> str | None:
+        if self.socks_host not in ("127.0.0.1", "localhost", "::1"):
+            return f"refusing: Tor at {self.socks_host} is not local"
+        return None
+
+    def new_circuit(self, timeout: int = 12) -> dict:
+        """New circuits for this process only: swap the SOCKS isolation key and check the new exit.
+        No rate limit, no effect on other programs.  A new circuit can land on the same exit by
+        chance: up to NEW_CIRCUIT_ATTEMPTS keys are tried, then changed=False is reported.  On
+        failure the old key stays (nothing is ever sent outside Tor)."""
+        problem = self._local_only()
+        if problem:
+            return {"ok": False, "changed": False, "old_exit": self.last_exit_ip, "new_exit": None,
+                    "error": problem, "scope": "this process"}
+        with self._circuit_lock:
+            old = self.last_exit_ip
+            if old is None:
+                first = self.check_exit(self.circuit_key, timeout)
+                old = first.get("exit_ip") if first.get("ok") else None
+            result = {"ok": False, "changed": False, "old_exit": old, "new_exit": None, "attempts": 0,
+                      "error": None, "scope": "this process"}
+            for attempt in range(1, self.NEW_CIRCUIT_ATTEMPTS + 1):
+                key = self.new_key()
+                got = self.check_exit(key, timeout)
+                result["attempts"] = attempt
+                if not got.get("ok"):
+                    result["error"] = got.get("error")
+                    continue
+                self.circuit_key = key
+                self.last_exit_ip = got["exit_ip"]
+                self.last_error = None
+                with self._verify_lock:
+                    self._verify_state = (time.monotonic(), True)
+                result.update(ok=True, error=None, new_exit=got["exit_ip"],
+                              changed=bool(old) and got["exit_ip"] != old)
+                if result["changed"] or old is None:
+                    break
+            return result
+
+    def newnym(self, timeout: int = 12) -> dict:
+        """Tor's NEWNYM over the local control port (cookie auth): new circuits for EVERY program
+        using this Tor.  Spaced at least NEWNYM_SPACING s apart; if the exit is unchanged it waits and
+        tries once more, then reports changed=False.  Never raises; never opens a non-Tor route."""
+        out = {"ok": False, "changed": False, "old_exit": self.last_exit_ip, "new_exit": None, "signals": 0,
+               "error": None, "scope": "every program using this Tor"}
+        problem = self._local_only()
+        if problem or not self._discover_active_proxy():
+            out["error"] = problem or "tor proxy unavailable"
+            return out
+        try:
+            with Controller.from_port(address="127.0.0.1", port=self.control_port) as controller:
+                controller.authenticate()
+                for attempt in (1, 2):
+                    wait = self.NEWNYM_SPACING - (time.monotonic() - self._newnym_at)
+                    try:
+                        wait = max(wait, float(controller.get_newnym_wait()))
+                    except Exception:
+                        pass
+                    if wait > 0:
+                        time.sleep(min(wait, self.NEWNYM_SPACING))
+                    controller.signal(Signal.NEWNYM)
+                    self._newnym_at = time.monotonic()
+                    out["signals"] = attempt
+                    self.invalidate_verification()
+                    ok = self.verify_circuit(timeout=timeout)
+                    out.update(ok=ok, new_exit=self.last_exit_ip if ok else None,
+                               error=None if ok else self.last_error)
+                    if not ok:
+                        break
+                    out["changed"] = bool(out["old_exit"]) and out["new_exit"] != out["old_exit"]
+                    if out["changed"] or not out["old_exit"]:
+                        break
+        except Exception as exc:
+            out["error"] = (f"control port 127.0.0.1:{self.control_port}: {type(exc).__name__}: "
+                            f"{str(exc)[:200]}")
+        return out
+
+    new_identity = newnym  # Tor Browser's "New Identity" is NEWNYM
 
     @staticmethod
     def _default_data_dir() -> Path:
