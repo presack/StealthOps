@@ -1,6 +1,6 @@
 """StealthOps MCP server (stdio only).
 
-    stealthops mcp [--allow-active] [--allow-downloads] [--mode stealth|strict|public]
+    stealthops mcp [--allow-active] [--allow-downloads] [--allow-scans] [--mode stealth|strict|public]
 
 Exposes the service layer (service.py) as MCP tools.  Local only: stdio
 transport, no network listener, no telemetry.  Passive tools are always
@@ -9,7 +9,9 @@ available; the two tools that contact the target (`active_fetch`,
 through a verified Tor circuit with no fallback.  `vt_download` (malware
 samples from VirusTotal into the evidence store) is registered only with
 --allow-downloads: it never touches the target, but it brings live malware
-onto this machine, so it has its own switch.
+onto this machine, so it has its own switch.  `shodan_scan` / `shodan_scan_status` are
+registered only with --allow-scans: Shodan's scanners (not this machine) contact the target,
+each IP spends a paid scan credit, and the results become public in Shodan.
 
 MCP tool annotations are hints a client may ignore or auto-approve; the
 --allow-active switch is the real gate.
@@ -46,6 +48,9 @@ Rules this server enforces:
   Ask the user before each active call.
 - vt_download, when enabled, saves a malware sample from VirusTotal to the local evidence store
   (read-only, never executed, never returned). Ask the user before each download.
+- shodan_scan, when enabled, asks Shodan to scan an IP now: it SPENDS SCAN CREDITS (one per IP),
+  Shodan's scanners contact the target and the results become public. Run it with dry_run=true
+  first, show the user the IPs and the cost, and submit only after they agree.
 - Provider quotas are enforced: "budget_exhausted" means stop using that provider until resets_at.
 
 Results use one shape (schema_version 1). Prefer the `entities` list (type, value, source, relation(s),
@@ -80,7 +85,8 @@ class _RedactingFilter(logging.Filter):
         return True
 
 
-def build_server(service: Any, allow_active: bool = False, allow_downloads: bool = False):
+def build_server(service: Any, allow_active: bool = False, allow_downloads: bool = False,
+                 allow_scans: bool = False):
     """Create the MCPServer bound to *service* (a service.StealthService)."""
     import anyio
     from mcp.server.mcpserver import MCPServer
@@ -489,6 +495,36 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
             first. Returns hashes, size and evidence paths."""
             return await call(service.vt_download, file_hash, max_bytes=max_bytes)
 
+    if allow_scans:
+        scan = ToolAnnotations(read_only_hint=False, open_world_hint=True, destructive_hint=False,
+                               idempotent_hint=False)
+
+        @server.tool(annotations=scan)
+        async def shodan_scan(target: str, dry_run: bool = True, wait: bool = False, timeout: int = 60,
+                              include_cdn: bool = False, max_ips: int | None = None,
+                              defang: bool = False) -> dict[str, Any]:
+            """SPENDS SHODAN SCAN CREDITS and makes Shodan's scanners contact the target. Asks Shodan to
+            scan one public IP (or a domain's A records, at most max_ips, default 4; CDN edges skipped
+            unless include_cdn) now; one scan credit per IP; the results go into Shodan's public index.
+            Ask the user first: call with dry_run=true (the default) to get the IPs, the credits needed
+            and the credits left, show that to the user, and only after they agree call again with
+            dry_run=false. Refused in passive-only mode. Returns scan_id; wait=true polls up to timeout
+            seconds (max 60 here) and then returns the services Shodan now reports (ports, products,
+            titles, certificates, CVEs; banners from this scan are marked new_in_scan). Otherwise use
+            shodan_scan_status. Shodan won't rescan an IP crawled in the last 24 hours."""
+            return await call(service.shodan_scan, target, wait=wait, timeout=max(1, min(int(timeout or 60), 60)),
+                              include_cdn=include_cdn, max_ips=max_ips, dry_run=dry_run, defang=defang)
+
+        @server.tool(annotations=passive)
+        async def shodan_scan_status(scan_id: str, include_results: bool = True, ip: str | None = None,
+                                     defang: bool = False) -> dict[str, Any]:
+            """Status of a Shodan on-demand scan (SUBMITTING, QUEUE, PROCESSING, DONE). Free. When DONE,
+            also the services Shodan now reports for the scanned IPs (fresh host lookups; banners from
+            this scan marked new_in_scan). IPs of scans from this machine are remembered for 48 hours;
+            for others pass ip=. Results can lag a few minutes behind DONE."""
+            return await call(service.shodan_scan_status, scan_id, include_results=include_results, ip=ip,
+                              defang=defang)
+
     @server.resource("stealthops://methodology", name="methodology", title="Investigation methodology",
                      mime_type="text/markdown",
                      description="Passive-first workflow, pivot techniques and attribution language")
@@ -528,6 +564,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="Register active_fetch / asset_hash (contact the target, Tor-only, no fallback)")
     parser.add_argument("--allow-downloads", action="store_true",
                         help="Register vt_download (malware samples from VirusTotal into the evidence store)")
+    parser.add_argument("--allow-scans", action="store_true",
+                        help="Register shodan_scan / shodan_scan_status (Shodan scans the target on demand; "
+                             "spends scan credits; results become public)")
     parser.add_argument("--mode", default="stealth", choices=["public", "stealth", "strict"],
                         help="Routing for registry/Microsoft lookups (strict = via Tor, no fallback). "
                              "Default: stealth")
@@ -545,7 +584,8 @@ def main(argv: list[str] | None = None) -> int:
 
     from stealthops.service import StealthService
 
-    service = StealthService(route_mode=args.mode, allow_active=bool(args.allow_active))
+    service = StealthService(route_mode=args.mode, allow_active=bool(args.allow_active),
+                             allow_scans=bool(args.allow_scans))
     redactor = _RedactingFilter(service.manager.secret_values)
     for handler in logging.getLogger().handlers:
         handler.addFilter(redactor)
@@ -557,7 +597,8 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
-    server = build_server(service, allow_active=args.allow_active, allow_downloads=args.allow_downloads)
+    server = build_server(service, allow_active=args.allow_active, allow_downloads=args.allow_downloads,
+                          allow_scans=args.allow_scans)
     server.run("stdio")
     return 0
 

@@ -46,12 +46,15 @@ def base_command() -> list[str]:
     return [sys.executable, "-m", "stealthops", "mcp"]
 
 
-def server_argv(allow_active: bool = False, allow_downloads: bool = False, mode: str = "stealth") -> list[str]:
+def server_argv(allow_active: bool = False, allow_downloads: bool = False, mode: str = "stealth",
+                allow_scans: bool = False) -> list[str]:
     argv = base_command()
     if allow_active:
         argv.append("--allow-active")
     if allow_downloads:
         argv.append("--allow-downloads")
+    if allow_scans:
+        argv.append("--allow-scans")
     if mode and mode != "stealth":
         argv += ["--mode", mode]
     return argv
@@ -66,7 +69,8 @@ def parse_flags(args: list[str]) -> dict[str, Any]:
             mode = args[i + 1]
         elif a.startswith("--mode="):
             mode = a.split("=", 1)[1]
-    return {"allow_active": "--allow-active" in args, "allow_downloads": "--allow-downloads" in args, "mode": mode}
+    return {"allow_active": "--allow-active" in args, "allow_downloads": "--allow-downloads" in args,
+            "allow_scans": "--allow-scans" in args, "mode": mode}
 
 
 def desktop_json(argv: list[str]) -> dict[str, Any]:
@@ -342,7 +346,8 @@ USAGE = "usage: mcp [status] | mcp setup | mcp test | mcp remove"
 
 def _flags_text(e: dict[str, Any]) -> str:
     return (f"active tools: {'ON' if e.get('allow_active') else 'off'}   "
-            f"downloads: {'ON' if e.get('allow_downloads') else 'off'}   mode: {e.get('mode', 'stealth')}")
+            f"downloads: {'ON' if e.get('allow_downloads') else 'off'}   "
+            f"scans: {'ON' if e.get('allow_scans') else 'off'}   mode: {e.get('mode', 'stealth')}")
 
 
 def _cmdline(argv: list[str]) -> str:
@@ -398,12 +403,15 @@ def setup(ask: Callable[[str], str] = input, say: Callable[[str], None] = print,
     say("  Downloads (vt_download) save LIVE MALWARE samples from VirusTotal to the evidence store")
     say("  (needs a VT key with download rights; 20/day budget).")
     allow_downloads = _ask_yes(ask, "  Allow sample downloads? [y/N] ")
+    say("  Shodan scans (shodan_scan) ask Shodan to scan an IP now: Shodan's scanners contact the")
+    say("  target, each IP spends a paid scan credit, and the results become public in Shodan.")
+    allow_scans = _ask_yes(ask, "  Allow Shodan on-demand scans? [y/N] ")
     mode = ""
     while mode not in MODES:
         mode = (ask("  Route mode for the server: public / stealth / strict [stealth] ").strip().lower() or "stealth")
         if mode not in MODES:
             say("    pick public, stealth or strict")
-    argv = server_argv(allow_active, allow_downloads, mode)
+    argv = server_argv(allow_active, allow_downloads, mode, allow_scans)
 
     have_cli = bool(claude_cli())
     say("")

@@ -250,8 +250,10 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
         if not _svc_holder:
             from stealthops.service import StealthService
             _svc_holder.append(StealthService(tor_engine=tor_engine, route_mode=query_engine.config.route_mode,
-                                              manager=enrichment_manager, load_keystore=False))
+                                              manager=enrichment_manager, load_keystore=False,
+                                              allow_scans=True))  # the console asks before each scan
         _svc_holder[0].route_mode = query_engine.config.route_mode
+        _svc_holder[0].passive_only = bool(query_engine.config.passive_only)
         return _svc_holder[0]
 
     def _capture(target_value: str, data: dict) -> None:
@@ -265,6 +267,56 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             return
         if added:
             print(f"[case {_svc_holder[0].active_case}] +{added} entities")
+
+    def _run_shodan_scan(scan_cmd) -> None:  # noqa: ANN001
+        """shodan scan <target> [wait] / shodan scan status <id>: dry run, [y/N], submit, optional
+        background wait (the prompt never blocks on a scan)."""
+        import json as _json
+        from stealthops.formatter import format_shodan_scan
+        if isinstance(scan_cmd, str):
+            print(scan_cmd)
+            return
+        svc = _service()
+
+        def _show(res: dict) -> None:
+            print(_json.dumps(res, indent=2, default=str) if emit_json else format_shodan_scan(res, use_color))
+
+        try:
+            if scan_cmd["action"] == "status":
+                _show(svc.shodan_scan_status(scan_cmd["scan_id"]))
+                return
+            plan = svc.shodan_scan(scan_cmd["target"], dry_run=True, include_cdn=scan_cmd["include_cdn"])
+            if plan.get("error"):
+                _show(plan)
+                return
+            print(shodan_scan_prompt_text(plan))
+            answer = input("  Submit the scan? [y/N] ").strip().lower()
+            if answer not in {"y", "yes"}:
+                print("cancelled: nothing was sent")
+                return
+            result = svc.shodan_scan(scan_cmd["target"], _planned_ips=plan["plan"]["ips"])
+        except KeyboardInterrupt:
+            _print_interrupted()
+            return
+        _show(result)
+        scan_id = result.get("scan_id")
+        if not scan_cmd["wait"] or result.get("error") or not scan_id:
+            return
+        print(f"[shodan] waiting for scan {scan_id} in the background; a notice appears when it is done")
+
+        def _wait_scan() -> None:
+            try:
+                done = svc.shodan_scan_status(scan_id, wait=True, timeout=900)
+            except Exception as exc:  # never kill the console from a worker
+                _post_notice(f"[shodan] scan {scan_id}: {type(exc).__name__}")
+                return
+            status = done.get("scan_status") or done.get("error") or "unknown"
+            hosts = ((done.get("results") or {}).get("shodan") or {}).get("data", {}).get("hosts") or {}
+            count = sum(len(h.get("services") or []) for h in hosts.values() if isinstance(h, dict))
+            tail = f": {count} services on {len(hosts)} IP(s)" if status == "DONE" else ""
+            _post_notice(f"[shodan] scan {scan_id} {status}{tail} - 'shodan scan status {scan_id}' shows it")
+
+        threading.Thread(target=_wait_scan, name=f"shodan-scan-{scan_id}", daemon=True).start()
 
     # Background HTTP headers: when headers go through Tor, the report prints
     # immediately and headers are fetched on a worker thread.  When they land
@@ -506,6 +558,9 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             print("    ct [domain] [expired]          certificate transparency (crt.sh): names + issuers")
             print("    shodan history [ip]            per-port history (free)")
             print("    shodan search|count <query>    Shodan search (count is free; a page may cost a credit)")
+            print("    shodan scan <ip|domain> [wait] ask Shodan to scan now (asks first; 1 scan credit per IP;")
+            print("                                     Shodan contacts the target; results become public)")
+            print("    shodan scan status <id>        scan progress, and the services found once DONE (free)")
             print("    censys history [ip] [days=90]  Censys timeline: port spans, names that resolved here")
             print("                                     (1 credit per 100 events; pages=N caps it, default 6)")
             print("    censys search <query>          Censys hosts / web properties / certs (1 credit a page)")
@@ -684,8 +739,19 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
             if not _os.environ.get("SERVER_MODE"):
                 from stealthops.keystore import get_all as _ks_all
                 _key_data = _ks_all()
+            _shodan_line = None
+            if enrichment_manager._keys.get("shodan"):
+                try:  # free /api-info (cached 1 h): also sets the search / scan budgets from the account
+                    _accounts = _service()._shodan_budget_sync()
+                    _service()._shodan_scan_budget_sync(_accounts)
+                    _shodan_line = shodan_account_line(_accounts)
+                except Exception:
+                    _shodan_line = None
             for line in enrichment_manager.format_provider_status_lines(use_color=use_color, key_data=_key_data):
                 print(line)
+            if _shodan_line:
+                print(_shodan_line)
+                print("")
             continue
 
         if cmd == "enrich":
@@ -888,6 +954,12 @@ def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
                     del session_history[next(iter(session_history))]
             elif rc == 0:
                 last_target = target
+            print("")
+            continue
+
+        scan_cmd = parse_shodan_scan(parts, last_target)
+        if scan_cmd is not None:
+            _run_shodan_scan(scan_cmd)
             print("")
             continue
 
@@ -1315,7 +1387,8 @@ PIVOT_USAGE = {
     "reverse": "usage: reverse <ns|mx|whois> <value> [value2 ...] [since=YYYY-MM-DD] [first=YYYY-MM-DD]",
     "record": "usage: record <txt|ns|mx> <value> [since=YYYY-MM-DD]   (quote TXT values with spaces)",
     "ct": "usage: ct <domain> [expired]",
-    "shodan": "usage: shodan history <ip> | shodan search <query> [page=N] | shodan count <query>",
+    "shodan": ("usage: shodan history <ip> | shodan search <query> [page=N] | shodan count <query>\n"
+               "       shodan scan <ip|domain> [wait] [cdn] | shodan scan status <id>"),
     "censys": ("usage: censys history <ip> [days=N] [pages=N] | censys search <query> [size=N] | "
                "censys count <query> [by=<field>] [n=N]"),
     "fp": ("usage: fp <favicon|html|title|headers|dom|jarm|cert|serial> <value> [count] [page=N]\n"
@@ -1339,6 +1412,57 @@ def _split_options(tokens: list[str], allowed: set[str]) -> tuple[list[str], dic
         else:
             words.append(token)
     return words, opts
+
+
+SHODAN_SCAN_USAGE = ("usage: shodan scan <ip|domain> [wait] [cdn]   (asks first; 1 scan credit per IP)\n"
+                     "       shodan scan status <scan id>")
+
+
+def parse_shodan_scan(parts: list[str], last_target: str = "") -> dict | str | None:
+    """`shodan|sh scan ...` -> {"action": "submit", target, wait, include_cdn} | {"action": "status",
+    scan_id} | usage string; None when the line isn't a scan command."""
+    if len(parts) < 2 or parts[0].lower() not in ("shodan", "sh") or parts[1].lower() != "scan":
+        return None
+    rest = parts[2:]
+    if rest and rest[0].lower() == "status":
+        return {"action": "status", "scan_id": rest[1]} if len(rest) == 2 else SHODAN_SCAN_USAGE
+    flags = {w.lower() for w in rest if w.lower() in ("wait", "cdn")}
+    words = [w for w in rest if w.lower() not in ("wait", "cdn")]
+    if len(words) > 1:
+        return SHODAN_SCAN_USAGE
+    target = refang(words[0]) if words else last_target
+    if not target:
+        return SHODAN_SCAN_USAGE
+    return {"action": "submit", "target": target, "wait": "wait" in flags, "include_cdn": "cdn" in flags}
+
+
+def shodan_scan_prompt_text(plan: dict) -> str:
+    """The consent text shown before a scan is submitted (from a dry-run result)."""
+    info = plan.get("plan") or {}
+    ips = info.get("ips") or []
+    left = info.get("scan_credits_left")
+    budget_left = info.get("budget_remaining")
+    lines = [f"Shodan on-demand scan of {len(ips)} IP(s): {', '.join(ips)}"]
+    for item in info.get("skipped") or []:
+        lines.append(f"  skipped {item.get('ip')}: {item.get('reason')}")
+    lines.append(f"  cost: {info.get('credits_needed')} scan credit(s); account has "
+                 f"{left if left is not None else 'unknown'} left"
+                 + (f"; StealthOps budget {budget_left} left this month" if budget_left is not None else ""))
+    lines.append("  Shodan's scanners (not this machine) contact the target, and the results go into")
+    lines.append("  Shodan's public index. An out-of-schedule probe can tell a careful operator someone is looking.")
+    return "\n".join(lines)
+
+
+def shodan_account_line(accounts: list[dict]) -> str | None:
+    """One line per Shodan key for the providers command: plan, query and scan credits left."""
+    parts = []
+    for a in accounts:
+        if a.get("error"):
+            parts.append(f"key {a.get('index')}: {a['error']}")
+        else:
+            parts.append(f"key {a.get('index')}: plan {a.get('plan') or '?'}, query credits {a.get('query_credits')}, "
+                         f"scan credits {a.get('scan_credits')}")
+    return ("  Shodan account: " + "; ".join(parts)) if parts else None
 
 
 def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, dict] | str | None:

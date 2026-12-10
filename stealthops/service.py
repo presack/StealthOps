@@ -69,6 +69,7 @@ from stealthops.enrichment.manager import (
     provider_available_in_mode,
 )
 from stealthops.enrichment.providers._shared import classify_target
+from stealthops.shodan_scan import ShodanScanMixin
 from stealthops.tor_engine import TorEngine
 from stealthops.utils import redact, redact_obj, refang
 
@@ -445,7 +446,7 @@ def _ct_link(item: dict) -> str:
         return f"https://crt.sh/?sha256={item['last_cert_sha256']}"
     return f"https://crt.sh/?id={item.get('last_cert_id')}"
 
-class StealthService:
+class StealthService(ShodanScanMixin):
     def __init__(
         self,
         tor_engine: TorEngine | Any | None = None,
@@ -455,15 +456,23 @@ class StealthService:
         load_keystore: bool = True,
         max_result_bytes: int | None = MAX_RESULT_BYTES,
         allow_active: bool = False,
+        allow_scans: bool = False,
+        passive_only: bool = False,
     ) -> None:
         """max_result_bytes: results are shaped for an LLM context by default (lists inside provider
         data capped, anything over ~40 KB shrunk with a warning).  Library callers pass None to get
         every row unshrunk; entity paging (cap/offset) still applies.
         allow_active: active_fetch / asset_hash contact the target (through Tor); they refuse with
         error "active_disabled" and send nothing unless this is True (the MCP server passes its
-        --allow-active flag)."""
+        --allow-active flag).
+        allow_scans: shodan_scan spends Shodan scan credits and makes Shodan's scanners contact the
+        target; it refuses with error "scans_disabled" unless this is True (MCP: --allow-scans).
+        passive_only: refuse anything that makes someone contact the target on our behalf
+        (shodan_scan); the console keeps it in step with 'passive on|off'."""
         self.max_result_bytes = max_result_bytes
         self.allow_active = bool(allow_active)
+        self.allow_scans = bool(allow_scans)
+        self.passive_only = bool(passive_only)
         if load_keystore:
             try:
                 from stealthops import keystore
@@ -715,6 +724,9 @@ class StealthService:
                 providers["shodan"]["accounts"] = accounts
                 providers["shodan"]["key_order"] = ("most query credits first" if len(accounts) > 1 else None)
                 providers["shodan"]["search_budget"] = budget.snapshot("shodan_search")
+                self._shodan_scan_budget_sync(accounts)
+                providers["shodan"]["scan_budget"] = budget.snapshot("shodan_scan")
+                providers["shodan"]["scans_enabled"] = self.allow_scans
             core = {name: cls for name, cls in COLLECTOR_TRAFFIC_CLASSES.items()}
             return self._envelope("list_providers", None, results={"providers": providers, "core_collectors": core},
                                   cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP)

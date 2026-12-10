@@ -196,7 +196,9 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # noqa: AN
     """No real keys, no keystore, no cache file outside tmp."""
     for name in list(os.environ):
         upper = name.upper()
-        if upper.endswith(("_API_KEY", "_API_ID", "_API_SECRET", "_TOKEN")) or upper.startswith(("URLSCAN_", "VALIDIN_", "DNSDB_", "VIEWDNS_", "MXTOOLBOX_")):
+        if (upper.endswith(("_API_KEY", "_API_ID", "_API_SECRET", "_TOKEN"))
+                or upper.startswith(("URLSCAN_", "VALIDIN_", "DNSDB_", "VIEWDNS_", "MXTOOLBOX_", "CENSYS_"))
+                or upper.startswith("STEALTHOPS_BUDGET") or upper == "STEALTHOPS_SHODAN_SCAN_MAX_IPS"):
             monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CACHE_PATH", str(tmp_path / "cache.db"))
     monkeypatch.setenv("STEALTHOPS_KEYS_DIR", str(tmp_path / "keys"))

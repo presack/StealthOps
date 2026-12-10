@@ -479,3 +479,72 @@ def history(ip: str, key: str) -> dict[str, Any]:
             "last_seen": max((s[-1]["last_seen"] for s in ports.values() if s), default=None),
             "hostnames": body.get("hostnames") or [], "org": body.get("org"), "asn": body.get("asn"),
             "ports": ports}
+
+
+# ---------------------------------------------------------------------------
+# On-demand scans (scan credits, not query credits).  The key travels in the URL like every other
+# call; errors report the HTTP status and Shodan's message only.
+SCAN_STATUSES = ("SUBMITTING", "QUEUE", "PROCESSING", "DONE")
+
+
+def scan_submit(ips: list[str], key: str) -> dict[str, Any]:
+    """POST /shodan/scan for these IPs (form body `ips=a,b`).  Shodan answers {id, count, credits_left};
+    each IP costs one scan credit."""
+    for attempt in (1, 2):  # one retry on 429, like _call
+        try:
+            r = requests.post(f"{_API}/shodan/scan", params={"key": key}, data={"ips": ",".join(ips)},
+                              timeout=SEARCH_TIMEOUT, headers={"accept": "application/json"})
+        except requests.RequestException as exc:
+            return {"source": "shodan", "error": f"shodan: {type(exc).__name__}"}
+        if r.status_code != 429 or attempt == 2:
+            break
+        time.sleep(1.2)
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    if r.status_code >= 400 or body.get("error"):
+        message = body.get("error")
+        code = r.status_code if r.status_code >= 400 else 400
+        return {"source": "shodan", "error": f"http {code}: {message}" if message else short_http_error(r)}
+    return {"source": "shodan", "id": body.get("id"), "count": body.get("count"),
+            "credits_left": body.get("credits_left")}
+
+
+def scan_status(scan_id: str, key: str) -> dict[str, Any]:
+    """GET /shodan/scan/{id}: {id, status (SUBMITTING|QUEUE|PROCESSING|DONE), count, created}."""
+    body, error = _call(f"/shodan/scan/{scan_id}", key)
+    if error:
+        return {"source": "shodan", "id": scan_id, "error": error}
+    return {"source": "shodan", "id": body.get("id") or scan_id, "status": body.get("status"),
+            "count": body.get("count"), "created": body.get("created")}
+
+
+def host_now(ip: str, key: str) -> dict[str, Any]:
+    """Current banners for one IP (no history; free): one service row per port, CVEs per banner."""
+    body, error = _call(f"/shodan/host/{ip}", key)
+    if error:
+        if "404" in error:
+            return {"source": "shodan", "ip": ip, "services": [], "note": "Shodan has no data for this IP yet"}
+        return {"source": "shodan", "ip": ip, "error": error}
+    services: list[dict[str, Any]] = []
+    for raw in body.get("data") or []:
+        if not isinstance(raw, dict):
+            continue
+        row = banner(raw)
+        for drop in ("ip", "org", "asn", "country", "hostnames", "domains"):
+            row.pop(drop, None)
+        vulns = raw.get("vulns")
+        if isinstance(vulns, dict) and vulns:
+            row["vulns"] = sorted(vulns)[:20]
+        first = str(raw.get("data") or "").strip().splitlines()
+        if first and not row.get("title"):
+            row["banner"] = first[0][:120]
+        services.append(row)
+    services.sort(key=lambda s: (int(s.get("port") or 0), str(s.get("transport") or "")))
+    vulns = body.get("vulns") if isinstance(body.get("vulns"), list) else []
+    return {"source": "shodan", "ip": ip, "last_update": body.get("last_update"), "org": body.get("org"),
+            "asn": body.get("asn"), "hostnames": body.get("hostnames") or [], "ports": body.get("ports") or [],
+            "vulns": sorted(vulns)[:50], "services": services}

@@ -35,6 +35,13 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
   malware on the user's machine: ask before each download. The sample is saved read-only
   to the evidence folder, verified against the hash, never returned in the result and never
   opened. Analysis belongs in an isolated VM; endpoint antivirus may quarantine the file.
+- **Scans only with approval.** `shodan_scan` exists only when the server was started with
+  `--allow-scans`. Shodan's scanners (not this machine) contact the target, each IP spends a
+  paid scan credit, and the results become public in Shodan; an unscheduled probe right
+  after other activity can tip off a careful operator. Call it with `dry_run=true` first,
+  show the user the IPs and the cost, and submit only after they agree. Prefer
+  `shodan_history` and `censys_history` (free, already indexed); scan when you need to know
+  what is open now. Results arrive through `shodan_scan_status` once the scan is DONE.
 - **Page flags are leads.** `obfuscated_inline_script` (packers, javascript-obfuscator,
   eval of decoded data) and `noscript_decoy_suspected` (different content for clients
   without JavaScript, i.e. scanners) are common on phishing kits but also on legitimate

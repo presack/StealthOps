@@ -646,6 +646,93 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
     return colorize_report("\n".join(lines), use_color)
 
 
+def format_shodan_scan(result: dict[str, Any], use_color: bool = False, full: bool = False) -> str:
+    """Console rendering of service.shodan_scan / shodan_scan_status: plan or scan state, then the
+    services Shodan reports per scanned IP (port, product, title, certificate, CVEs)."""
+    tool = str(result.get("tool") or "shodan_scan")
+    lines = [f"=== {tool.upper().replace('_', ' ')} ===  [{result.get('target') or '-'}]"]
+    if result.get("error"):
+        lines.append(f"error: {result['error']}")
+        if result.get("detail"):
+            lines.append(f"  {result['detail']}")
+    for item in result.get("skipped") or []:
+        if isinstance(item, dict):
+            lines.append(f"  skipped {item.get('ip')}: {item.get('reason')}")
+    if result.get("candidate_ips"):
+        lines.append(f"  candidate IPs: {', '.join(result['candidate_ips'])}")
+    plan = result.get("plan") or {}
+    if plan and result.get("dry_run"):
+        lines.append(f"plan: {len(plan.get('ips') or [])} IP(s) {', '.join(plan.get('ips') or [])}; "
+                     f"{plan.get('credits_needed')} scan credit(s); account left {plan.get('scan_credits_left')}")
+    data = ((result.get("results") or {}).get("shodan") or {}).get("data") or {}
+    scan = data.get("scan") or {}
+    if scan:
+        bits = [f"scan {scan.get('id')}", f"status {scan.get('status') or '?'}"]
+        if scan.get("count") is not None:
+            bits.append(f"{scan['count']} IP(s)")
+        if scan.get("credits_left") is not None:
+            bits.append(f"scan credits left {scan['credits_left']}")
+        if scan.get("created") or scan.get("submitted_at"):
+            bits.append(f"created {str(scan.get('created') or scan.get('submitted_at'))[:19]}")
+        lines.append("  ".join(bits))
+    for ip, host in (data.get("hosts") or {}).items():
+        if not isinstance(host, dict):
+            continue
+        lines.append("")
+        if host.get("error"):
+            lines.append(f"[{ip}] error: {host['error']}")
+            continue
+        head = f"[{ip}]"
+        if host.get("org"):
+            head += f" {host['org']}"
+        if host.get("last_update"):
+            head += f"  updated {str(host['last_update'])[:19]}"
+        if host.get("services_seen_by_scan") is not None:
+            head += f"  ({host['services_seen_by_scan']} banner(s) from this scan)"
+        lines.append(head)
+        if host.get("hostnames"):
+            lines.append(f"  hostnames: {', '.join(str(h) for h in host['hostnames'][:8])}")
+        services = host.get("services") or []
+        if not services:
+            lines.append("  no services reported")
+        for row in services if full else services[:25]:
+            port = f"{row.get('port')}/{row.get('transport') or 'tcp'}"
+            what = " ".join(str(row[k]) for k in ("product", "version") if row.get(k)) or row.get("server") or ""
+            cells = [f"{port:<10}", ("* " if row.get("new_in_scan") else "  ") + _short(what, 40)]
+            if row.get("title"):
+                cells.append(f"title={_short(row['title'], 50)}")
+            elif row.get("banner"):
+                cells.append(f"banner={_short(row['banner'], 50)}")
+            if row.get("status"):
+                cells.append(f"http {row['status']}")
+            if row.get("cert_cn"):
+                cells.append(f"cert={_short(row['cert_cn'], 40)}")
+            if row.get("vulns"):
+                cells.append(f"CVEs: {', '.join(row['vulns'][:5])}" + (" ..." if len(row["vulns"]) > 5 else ""))
+            lines.append("  " + "  ".join(c for c in cells if c.strip()))
+        if not full and len(services) > 25:
+            lines.append(f"  ... {len(services) - 25} more ('full' or --json shows all)")
+        if host.get("vulns"):
+            lines.append(f"  host CVEs ({len(host['vulns'])}): {', '.join(host['vulns'][:10])}")
+        if any(r.get("new_in_scan") for r in services):
+            lines.append("  * = banner collected by this scan")
+    entities = result.get("entities") or []
+    if entities:
+        lines.append("")
+        lines.append(f"=== ENTITIES ===  [{len(entities)} of {result.get('entity_count') or len(entities)}]")
+        for item in entities[:50]:
+            lines.append(f"  {str(item.get('type', '')):<8} {_short(item.get('value', ''), 60)}  {_short(item.get('relation') or '', 70)}")
+    for warning in result.get("warnings") or []:
+        lines.append(f"[!] {warning}")
+    quota = result.get("quota") or {}
+    remaining = ((quota.get("shodan_scan") or {}).get("remaining") or {}).get("month")
+    if remaining is not None:
+        lines.append(f"budget: shodan_scan month {remaining} left")
+    if isinstance(result.get("case"), dict) and "added" in result["case"]:
+        lines.append(f"case '{result['case'].get('name')}': +{result['case'].get('added')} entities")
+    return colorize_report("\n".join(lines), use_color)
+
+
 def format_vt_relations(result: dict[str, Any], use_color: bool = False, full: bool = False) -> str:
     """Console rendering of a service.vt_relations / vt_download envelope."""
     lines = [f"=== VIRUSTOTAL {result.get('tool', '').upper().replace('_', ' ')} ===  [{result.get('target')}]"]

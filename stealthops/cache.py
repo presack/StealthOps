@@ -158,6 +158,20 @@ def put(target: str, scope: str, payload: dict) -> bool:
         return False
 
 
+def delete(target: str, scope: str) -> bool:
+    """Drop one (target, scope) entry so the next read fetches fresh.  Never raises."""
+    try:
+        conn = _open()
+        try:
+            conn.execute("DELETE FROM result_cache WHERE key = ?", (_cache_key(target, scope),))
+            conn.commit()
+        finally:
+            conn.close()
+        return True
+    except Exception:
+        return False
+
+
 def sweep() -> None:
     """Delete entries older than 48 hours. Called once at app startup."""
     cutoff = int(time.time()) - _SWEEP_AGE

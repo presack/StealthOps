@@ -32,11 +32,13 @@ class TestFlags:
     def test_server_argv(self) -> None:
         assert ms.server_argv() == ms.base_command()
         assert ms.server_argv(True, True, "strict")[-4:] == ["--allow-active", "--allow-downloads", "--mode", "strict"]
+        assert ms.server_argv(allow_scans=True)[-1] == "--allow-scans"
 
     @pytest.mark.parametrize("args,expected", [
-        (["mcp"], {"allow_active": False, "allow_downloads": False, "mode": "stealth"}),
-        (["mcp", "--allow-active", "--mode", "public"], {"allow_active": True, "allow_downloads": False, "mode": "public"}),
-        (["mcp", "--mode=strict", "--allow-downloads"], {"allow_active": False, "allow_downloads": True, "mode": "strict"}),
+        (["mcp"], {"allow_active": False, "allow_downloads": False, "allow_scans": False, "mode": "stealth"}),
+        (["mcp", "--allow-active", "--mode", "public"], {"allow_active": True, "allow_downloads": False, "allow_scans": False, "mode": "public"}),
+        (["mcp", "--mode=strict", "--allow-downloads"], {"allow_active": False, "allow_downloads": True, "allow_scans": False, "mode": "strict"}),
+        (["mcp", "--allow-scans"], {"allow_active": False, "allow_downloads": False, "allow_scans": True, "mode": "stealth"}),
     ])
     def test_parse(self, args, expected) -> None:  # noqa: ANN001
         assert ms.parse_flags(args) == expected
@@ -135,7 +137,7 @@ class TestSetupFlow:
     def test_desktop_with_flags(self, configs, monkeypatch) -> None:  # noqa: ANN001
         _, desktop, _ = configs
         monkeypatch.setattr(ms, "claude_cli", lambda: None)
-        rc, text, tested = self._run(["y", "", "strict", "3"])
+        rc, text, tested = self._run(["y", "", "", "strict", "3"])
         assert rc == 0 and "self-test OK" in text and "Restart Claude" in text
         args = json.loads(desktop.read_text())["mcpServers"]["stealthops"]["args"]
         assert args[-3:] == ["--allow-active", "--mode", "strict"] and "--allow-downloads" not in args
@@ -144,19 +146,27 @@ class TestSetupFlow:
     def test_defaults_are_safe_and_print_only(self, configs, monkeypatch) -> None:  # noqa: ANN001
         _, desktop, _ = configs
         monkeypatch.setattr(ms, "claude_cli", lambda: None)  # no CLI: default choice is "print"
-        rc, text, tested = self._run(["", "", "", ""])
+        rc, text, tested = self._run(["", "", "", "", ""])
         assert rc == 0 and tested[0] == ms.base_command() and not desktop.exists()
         assert "claude mcp add -s user stealthops --" in text and '"mcpServers"' in text
 
+    def test_scans_flag_registered(self, configs, monkeypatch) -> None:  # noqa: ANN001
+        _, desktop, _ = configs
+        monkeypatch.setattr(ms, "claude_cli", lambda: None)
+        rc, text, tested = self._run(["", "", "y", "", "3"])
+        assert rc == 0 and "scan credit" in text
+        args = json.loads(desktop.read_text())["mcpServers"]["stealthops"]["args"]
+        assert "--allow-scans" in args and "--allow-active" not in args and "--allow-downloads" not in args
+
     def test_bad_mode_asked_again(self, configs, monkeypatch) -> None:  # noqa: ANN001
         monkeypatch.setattr(ms, "claude_cli", lambda: None)
-        rc, text, _ = self._run(["", "", "stelth", "public", "4"])
+        rc, text, _ = self._run(["", "", "", "stelth", "public", "4"])
         assert rc == 0 and "pick public, stealth or strict" in text
 
     def test_failed_self_test_not_registered_by_default(self, configs, monkeypatch) -> None:  # noqa: ANN001
         _, desktop, _ = configs
         monkeypatch.setattr(ms, "claude_cli", lambda: None)
-        rc, text, _ = self._run(["", "", "", "3", ""], test_ok=False)
+        rc, text, _ = self._run(["", "", "", "", "3", ""], test_ok=False)
         assert rc == 1 and "FAILED" in text and "boom" in text and not desktop.exists()
 
     def test_remove(self, configs) -> None:  # noqa: ANN001
