@@ -135,11 +135,96 @@ def _primary_env_var(provider: str) -> str | None:
     return spec.env_vars[0] if spec and spec.env_vars else None
 
 
+# ---------------------------------------------------------------- WSL: Windows user env
+# Keys kept as Windows user environment variables (HKCU\Environment) are invisible
+# inside WSL. The Linux binary reads them through WSL interop (reg.exe), so every
+# distro sees them without WSLENV or copies in ~/.bashrc. Never on native Linux.
+# STEALTHOPS_WINDOWS_KEYS=off disables it.
+
+WINDOWS_ENV_TTL = 30.0  # seconds: long-running processes re-read at most this often
+_REG_LINE = re.compile(r"^\s{4}(\S+)\s{4}(REG_SZ|REG_EXPAND_SZ)\s{4}(.*)$")
+_win_env_cache: tuple[float, dict[str, str]] | None = None
+# Names this process took from the Windows user environment (for "key source" labels).
+FROM_WINDOWS: set[str] = set()
+
+
+def key_env_names() -> set[str]:
+    """Every environment variable StealthOps reads a key or key-like setting from."""
+    names = {v.upper() for spec in PROVIDER_SPECS.values() for v in spec.env_vars}
+    names.update(e["env_var"].upper() for e in CONFIG_ENTRIES)
+    return names
+
+
+def _wanted_windows_name(name: str, names: set[str]) -> bool:
+    return name in names or name.startswith("STEALTHOPS_BUDGET")
+
+
+def in_wsl() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        return "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower()
+    except Exception:
+        return False
+
+
+def _reg_exe() -> str | None:
+    import shutil
+    found = shutil.which("reg.exe")
+    if found:
+        return found
+    # appendWindowsPath=false in /etc/wsl.conf: try the usual mount point
+    for candidate in ("/mnt/c/Windows/System32/reg.exe", "/c/Windows/System32/reg.exe"):
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def windows_user_env(names: set[str] | None = None, fresh: bool = False) -> dict[str, str]:
+    """Key variables from the Windows user environment, read from inside WSL.
+    Empty outside WSL, when disabled, or on any error (never raises)."""
+    global _win_env_cache
+    if os.environ.get("STEALTHOPS_WINDOWS_KEYS", "").strip().lower() in ("off", "0", "false", "no"):
+        return {}
+    if not in_wsl():
+        return {}
+    names = {n.upper() for n in (names or key_env_names())}
+    import time
+    now = time.monotonic()
+    if not fresh and _win_env_cache and now - _win_env_cache[0] < WINDOWS_ENV_TTL:
+        allvars = _win_env_cache[1]
+    else:
+        allvars = {}
+        exe = _reg_exe()
+        if exe:
+            try:
+                import subprocess
+                proc = subprocess.run([exe, "query", r"HKCU\Environment"], capture_output=True,
+                                      timeout=5, stdin=subprocess.DEVNULL)
+                if proc.returncode == 0:
+                    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+                        m = _REG_LINE.match(line.rstrip("\r"))
+                        if m and m.group(3).strip():
+                            allvars[m.group(1).upper()] = m.group(3).strip()
+            except Exception:
+                allvars = {}
+        _win_env_cache = (now, allvars)
+    return {k: v for k, v in allvars.items() if _wanted_windows_name(k, names)}
+
+
 def load_into_environ() -> None:
-    """Inject file keys into os.environ. Existing env vars are not overwritten."""
+    """Inject file keys into os.environ. Existing env vars are not overwritten.
+    Inside WSL, keys still missing are then taken from the Windows user environment
+    (precedence: process environment > keys.env > Windows user environment)."""
     for env_var, value in _read_file().items():
         if env_var not in os.environ and value:
             os.environ[env_var] = value
+    for env_var, value in windows_user_env().items():
+        if env_var not in os.environ:
+            os.environ[env_var] = value
+            FROM_WINDOWS.add(env_var)
 
 
 def sync_into_environ() -> None:

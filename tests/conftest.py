@@ -235,6 +235,15 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # noqa: AN
 
 
 @pytest.fixture(autouse=True)
+def _no_windows_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests run under WSL must never read the developer's real Windows keys via reg.exe."""
+    from stealthops import keystore
+    monkeypatch.setenv("STEALTHOPS_WINDOWS_KEYS", "off")
+    monkeypatch.setattr(keystore, "_win_env_cache", None)
+    monkeypatch.setattr(keystore, "FROM_WINDOWS", set())
+
+
+@pytest.fixture(autouse=True)
 def _no_tranco_spacing(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # noqa: ANN001
     """Tranco calls are spaced ~1 s apart in production; tests never reach the real API.
     Case exports go to the test's tmp folder, never ~/Downloads."""

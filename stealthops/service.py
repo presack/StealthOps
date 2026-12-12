@@ -319,9 +319,16 @@ STABLE_METHODS = (
 
 def _read_user_env(names: set[str]) -> dict[str, str]:
     """User-level environment variables as stored now (Windows: HKCU\\Environment), so a long-running
-    process sees keys set after it started.  Empty elsewhere or on any error."""
-    if sys.platform != "win32" or not names:
+    process sees keys set after it started.  Inside WSL the same store is read through interop
+    (keystore.windows_user_env).  Empty elsewhere or on any error."""
+    if not names:
         return {}
+    if sys.platform != "win32":
+        try:
+            from stealthops import keystore
+            return keystore.windows_user_env(names)
+        except Exception:
+            return {}
     try:
         import winreg
         out: dict[str, str] = {}
@@ -487,6 +494,7 @@ class StealthService(ShodanScanMixin):
         self._keys_lock = threading.Lock()
         self._key_env_names = {v.upper() for spec in PROVIDER_SPECS.values() for v in spec.env_vars}
         self._key_env_names.add("CENSYS_ORGANIZATION_ID")  # unlocks Censys search/history: picked up like a key
+        self._key_env_names.add("DNSDB_API_ROOT")  # FSI-only DNSDB keys are useless without it
         self._user_env_at_start = _read_user_env(self._key_env_names)
         self._env_from_user_store: set[str] = set()
         self._last_key = threading.local()
@@ -529,14 +537,16 @@ class StealthService(ShodanScanMixin):
         try:
             from stealthops import keystore
             file_vars = {k.upper() for k, v in keystore._read_file().items() if v}
+            from_windows = set(keystore.FROM_WINDOWS)
         except Exception:
-            file_vars = set()
+            file_vars, from_windows = set(), set()
         source = None
         for name in names:
             if not os.environ.get(name):
                 continue
             source = ("keys.env" if name in file_vars
                       else "user environment (changed since start)" if name in self._env_from_user_store
+                      else "Windows user environment (via WSL)" if name in from_windows
                       else "process environment")
             break
         return {"keys_configured": len(self.manager._keys.get(provider, [])), "key_source": source}

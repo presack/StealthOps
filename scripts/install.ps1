@@ -147,15 +147,31 @@ try {
     $Type::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, "Environment", 2, 5000, [ref]$result) | Out-Null
 } catch { }
 
+# Installed WSL distros. `wsl -l -q` prints UTF-16 unless WSL_UTF8 is set;
+# stripping NULs covers older WSL builds that ignore it. Docker's internal
+# distros are not user shells.
+function Get-WslDistros {
+    $env:WSL_UTF8 = "1"
+    $Names = @(wsl -l -q 2>$null | ForEach-Object { ($_ -replace "`0", "").Trim() } |
+        Where-Object { $_ -and $_ -notlike "docker-desktop*" })
+    return $Names
+}
+
 # WSL2: chmod, symlink into ~/.local/bin, ensure ~/.local/bin is in PATH
+# (every installed distro, not only the default one)
 $WslConfigured = $false
 if (-not $NoWsl -and $LinuxDest -and (Get-Command wsl -ErrorAction SilentlyContinue)) {
     Write-Step "Configuring WSL2..."
+    $Distros = @(Get-WslDistros)
+    if (-not $Distros) { Write-Warn "No WSL distros found -- Linux binary is installed but not linked." }
+    foreach ($Distro in $Distros) {
     try {
-        # Convert Windows paths to their WSL2 mount equivalents
-        $WslSrc     = (wsl wslpath -u ($LinuxDest -replace '\\', '/')).Trim()
+        # Convert Windows paths to this distro's mount equivalents (automount
+        # root can differ per distro via /etc/wsl.conf)
+        $WslSrc     = (wsl -d $Distro -- wslpath -u ($LinuxDest -replace '\\', '/')).Trim()
         $WinKeysDir = Join-Path $env:LOCALAPPDATA "StealthOps"
-        $WslKeysDir = (wsl wslpath -u ($WinKeysDir -replace '\\', '/')).Trim()
+        $WslKeysDir = (wsl -d $Distro -- wslpath -u ($WinKeysDir -replace '\\', '/')).Trim()
+        if (-not $WslSrc -or -not $WslKeysDir) { throw "wslpath failed" }
 
         # `wsl env VAR=val bash -c <script>` does not actually pass VAR into the
         # script's bash environment -- wsl.exe rebuilds the command line when
@@ -190,14 +206,15 @@ fi
 '@
         $TempScript = Join-Path $env:TEMP "stealthops-wsl-setup.sh"
         Set-Content -Path $TempScript -Value ($VarLines + $BashBody) -NoNewline -Encoding utf8
-        $WslScriptPath = (wsl wslpath -u ($TempScript -replace '\\', '/')).Trim()
-        wsl bash $WslScriptPath
+        $WslScriptPath = (wsl -d $Distro -- wslpath -u ($TempScript -replace '\\', '/')).Trim()
+        wsl -d $Distro -- bash $WslScriptPath
+        if ($LASTEXITCODE -ne 0) { throw "setup script exited with $LASTEXITCODE" }
         Remove-Item $TempScript -Force -ErrorAction SilentlyContinue
-        Write-Ok "Symlinked in WSL2 ~/.local/bin/stealthops"
-        Write-Ok "WSL2 will share API keys with Windows ($WslKeysDir)"
+        Write-Ok "${Distro}: symlinked ~/.local/bin/stealthops, key store $WslKeysDir"
         $WslConfigured = $true
     } catch {
-        Write-Warn "WSL2 setup skipped: $_"
+        Write-Warn "WSL2 setup skipped for ${Distro}: $_"
+    }
     }
 } elseif (-not $NoWsl -and -not (Get-Command wsl -ErrorAction SilentlyContinue)) {
     Write-Warn "WSL2 not detected -- Linux binary is installed but not linked."
@@ -217,6 +234,7 @@ Write-Host "    stealthops --configure-keys" -ForegroundColor Cyan
 Write-Host ""
 if ($WslConfigured) {
     Write-Host "  WSL2: open a new WSL terminal (or run 'source ~/.bashrc')" -ForegroundColor Gray
-    Write-Host "        to use stealthops there." -ForegroundColor Gray
+    Write-Host "        to use stealthops there. API keys set as Windows user" -ForegroundColor Gray
+    Write-Host "        environment variables are read automatically." -ForegroundColor Gray
     Write-Host ""
 }
