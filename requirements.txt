@@ -7,7 +7,7 @@ stem
 pysocks
 python-multipart
 colorama
-fpdf2
+fpdf2>=2.7.6
 bcrypt
 cryptography
 mcp>=2.3,<3

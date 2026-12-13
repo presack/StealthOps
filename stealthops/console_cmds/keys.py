@@ -1,0 +1,115 @@
+"""Console commands: API keys, provider status, persistent enrichment selection.
+
+Mixed into console.ConsoleSession; handlers take (raw, parts, cmd) and return None
+(not this command), _HANDLED or _Exit(code)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from stealthops.console_parse import _HANDLED, shodan_account_line
+
+
+class KeyCommandsMixin:
+    def _cmd_keys(self, raw: str, parts: list[str], cmd: str) -> Any:
+        import os as _os
+        if _os.environ.get("SERVER_MODE"):
+            print("In SERVER_MODE — manage keys via the web UI at /settings")
+            print("")
+            return _HANDLED
+        from stealthops.keystore import get_all as _ks_all
+        _key_data = _ks_all()
+        for line in self.enrichment_manager.format_provider_status_lines(use_color=self.use_color, key_data=_key_data):
+            print(line)
+        return _HANDLED
+
+    def _cmd_set_key(self, raw: str, parts: list[str], cmd: str) -> Any:
+        import os as _os
+        if _os.environ.get("SERVER_MODE"):
+            print("In SERVER_MODE — manage keys via the web UI at /settings")
+            print("")
+            return _HANDLED
+        if len(parts) == 1:
+            from stealthops.keystore import run_setup_wizard
+            run_setup_wizard()
+        elif len(parts) == 3:
+            from stealthops.keystore import set_key as _ks_set, set_config as _ks_set_cfg, WIZARD_ORDER as _WO, _CONFIG_BY_NAME as _CFG
+            provider_arg = parts[1].lower()
+            if provider_arg in _CFG:
+                if _ks_set_cfg(provider_arg, parts[2]):
+                    print(f"config saved for {parts[1]}")
+                else:
+                    print(f"error: invalid value for '{parts[1]}'")
+            elif provider_arg not in _WO:
+                print(f"error: unknown provider or config '{parts[1]}'")
+                known = list(_WO) + list(_CFG.keys())
+                print(f"  known: {', '.join(known)}")
+            elif _ks_set(provider_arg, parts[2]):
+                print(f"key saved for {parts[1]}")
+            else:
+                print(f"error: could not save key for '{parts[1]}'")
+        else:
+            print("usage: set-key [provider key]")
+        print("")
+        return _HANDLED
+
+    def _cmd_delete_key(self, raw: str, parts: list[str], cmd: str) -> Any:
+        import os as _os
+        if _os.environ.get("SERVER_MODE"):
+            print("In SERVER_MODE — manage keys via the web UI at /settings")
+            print("")
+            return _HANDLED
+        if len(parts) != 2:
+            print("usage: delete-key <provider>")
+            print("")
+            return _HANDLED
+        from stealthops.keystore import delete_key as _ks_del, delete_config as _ks_del_cfg, WIZARD_ORDER as _WO, _CONFIG_BY_NAME as _CFG
+        provider_arg = parts[1].lower()
+        if provider_arg in _CFG:
+            _ks_del_cfg(provider_arg)
+            print(f"config cleared for {parts[1]}")
+            print("")
+            return _HANDLED
+        if provider_arg not in _WO:
+            print(f"error: unknown provider or config '{parts[1]}'")
+            known = list(_WO) + list(_CFG.keys())
+            print(f"  known: {', '.join(known)}")
+        elif _ks_del(provider_arg):
+            print(f"key removed for {parts[1]}")
+        else:
+            print(f"error: could not remove key for '{parts[1]}'")
+        print("")
+        return _HANDLED
+
+    def _cmd_providers(self, raw: str, parts: list[str], cmd: str) -> Any:
+        import os as _os
+        _key_data = None
+        if not _os.environ.get("SERVER_MODE"):
+            from stealthops.keystore import get_all as _ks_all
+            _key_data = _ks_all()
+        _shodan_line = None
+        if self.enrichment_manager._keys.get("shodan"):
+            try:  # free /api-info (cached 1 h): also sets the search / scan budgets from the account
+                _accounts = self._service()._shodan_budget_sync()
+                self._service()._shodan_scan_budget_sync(_accounts)
+                _shodan_line = shodan_account_line(_accounts)
+            except Exception:
+                _shodan_line = None
+        for line in self.enrichment_manager.format_provider_status_lines(use_color=self.use_color, key_data=_key_data):
+            print(line)
+        if _shodan_line:
+            print(_shodan_line)
+            print("")
+        return _HANDLED
+
+    def _cmd_enrich(self, raw: str, parts: list[str], cmd: str) -> Any:
+        if len(parts) != 2:
+            print("usage: enrich <all|off|provider,...>")
+            print("")
+            return _HANDLED
+        self.enrich_selection = parts[1].strip().lower()
+        resolved = self.enrichment_manager.resolve_requested(self.enrich_selection)
+        print(f"enrichment selection: {self.enrich_selection}")
+        print(f"resolved providers: {', '.join(resolved) if resolved else '-'}")
+        print("")
+        return _HANDLED

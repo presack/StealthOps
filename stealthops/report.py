@@ -109,7 +109,7 @@ def generate_report(
             self.set_y(-12)
             self.set_font("Helvetica", "", 7)
             self.set_text_color(150, 150, 150)
-            self.cell(0, 6, txt=_safe(f"Page {self.page_no()}  |  StealthOps  |  {target}"),
+            self.cell(0, 6, text=_safe(f"Page {self.page_no()}  |  StealthOps  |  {target}"),
                       align="C", new_x="LMARGIN", new_y="NEXT")
 
     pdf = _Doc(orientation="P", unit="mm", format="A4")
@@ -124,11 +124,11 @@ def generate_report(
     pdf.set_fill_color(*_NAVY)
     pdf.set_text_color(*_LIGHT)
     pdf.set_font(hdr_font, "B", 15)
-    pdf.cell(0, 11, txt="StealthOps  Intelligence Report", fill=True,
+    pdf.cell(0, 11, text="StealthOps  Intelligence Report", fill=True,
              new_x="LMARGIN", new_y="NEXT", align="C")
     pdf.set_font(hdr_font, "", 8)
     pdf.cell(0, 7,
-             txt=_safe(f"Target: {target}   |   Generated: {ts_str}   |   Route: {route_mode}"),
+             text=_safe(f"Target: {target}   |   Generated: {ts_str}   |   Route: {route_mode}"),
              fill=True, new_x="LMARGIN", new_y="NEXT", align="C")
     pdf.set_fill_color(255, 255, 255)
     pdf.set_text_color(*_BODY)
@@ -143,7 +143,7 @@ def generate_report(
             pdf.set_font(hdr_font, "B", 9)
             pdf.set_fill_color(*_TEAL)
             pdf.set_text_color(*_LIGHT)
-            pdf.cell(0, 6, txt=_section_label(line), fill=True,
+            pdf.cell(0, 6, text=_section_label(line), fill=True,
                      new_x="LMARGIN", new_y="NEXT")
             pdf.set_text_color(*_BODY)
             pdf.ln(1)
@@ -153,7 +153,7 @@ def generate_report(
             pdf.set_font(hdr_font, "B", 8)
             pdf.set_fill_color(*_TEAL_L)
             pdf.set_text_color(*_TEAL)
-            pdf.cell(0, 5, txt=line, fill=True, new_x="LMARGIN", new_y="NEXT")
+            pdf.cell(0, 5, text=line, fill=True, new_x="LMARGIN", new_y="NEXT")
             pdf.set_text_color(*_BODY)
             pdf.ln(0.5)
 
@@ -168,23 +168,23 @@ def generate_report(
                 prefix, label, _, value = lv.groups()
                 if prefix:
                     pdf.set_font(mono_font, "", 7.5)
-                    pdf.write(line_h, txt=prefix)
+                    pdf.write(line_h, text=prefix)
                 pdf.set_font(mono_font, "B", 7.5)
-                pdf.write(line_h, txt=label + ":")
+                pdf.write(line_h, text=label + ":")
                 pdf.set_font(mono_font, "", 7.5)
-                pdf.write(line_h, txt=" " + value)
+                pdf.write(line_h, text=" " + value)
                 pdf.ln(line_h)
             elif sl:
                 prefix, label = sl.groups()
                 if prefix:
                     pdf.set_font(mono_font, "", 7.5)
-                    pdf.write(line_h, txt=prefix)
+                    pdf.write(line_h, text=prefix)
                 pdf.set_font(mono_font, "B", 7.5)
-                pdf.write(line_h, txt=label + ":")
+                pdf.write(line_h, text=label + ":")
                 pdf.ln(line_h)
             else:
                 pdf.set_font(mono_font, "", 7.5)
-                pdf.cell(0, line_h, txt=line, new_x="LMARGIN", new_y="NEXT")
+                pdf.cell(0, line_h, text=line, new_x="LMARGIN", new_y="NEXT")
 
     dest = _resolve_path(target, out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)

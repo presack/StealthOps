@@ -129,7 +129,8 @@ class TestNewnym:
     def _controller(self, monkeypatch):  # noqa: ANN001
         FakeController.instances = []
         FakeController.fail_auth = False
-        monkeypatch.setattr(tor_mod, "Controller", FakeController)
+        import stem.control
+        monkeypatch.setattr(stem.control, "Controller", FakeController)  # tor_engine imports it at call time
 
     def test_newnym_signals_and_reverifies(self, netjail, tmp_path, monkeypatch) -> None:  # noqa: ANN001
         eng = _engine(tmp_path, monkeypatch)
@@ -138,7 +139,7 @@ class TestNewnym:
         out = eng.newnym()
         assert out["ok"] and out["changed"] and out["new_exit"] == "185.220.101.9" and out["signals"] == 1
         assert FakeController.last_address == ("127.0.0.1", eng.control_port)
-        assert FakeController.instances[0].signals == [tor_mod.Signal.NEWNYM]
+        assert FakeController.instances[0].signals == [__import__("stem").Signal.NEWNYM]
         assert out["scope"] == "every program using this Tor"
         assert eng.new_identity.__func__ is TorEngine.newnym  # tracker-facing alias
 

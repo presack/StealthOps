@@ -16,7 +16,6 @@ from stealthops.runner import execute_enrichment_only, execute_query
 from stealthops.tor_engine import TorEngine
 from stealthops.updater import check_for_update_background, cleanup_old_binary, do_update, get_update_notice
 from stealthops.utils import refang
-from stealthops.web_ui import build_app
 
 _SERVER_MODE  = bool(os.environ.get("SERVER_MODE"))
 _TRAINING_MODE = bool(os.environ.get("TRAINING_MODE"))
@@ -270,6 +269,8 @@ def run_web(args: argparse.Namespace, host_override: str | None = None, port_ove
         raise RuntimeError(
             "Web mode requires uvicorn. Rebuild with dependencies installed (python -m pip install -r requirements.txt)."
         ) from exc
+    from stealthops.web_ui import build_app  # FastAPI costs ~0.25 s to import: only when serving
+
     app = build_app(
         tor_update_mode=args.tor_update,
         tor_update_manifest=args.tor_update_manifest,

@@ -1,0 +1,327 @@
+"""Console command parsing and small text helpers: pure functions, no I/O, no state.
+
+Split out of console.py (whose run_console loop dispatches on these); console re-exports every
+name, so `from stealthops.console import parse_pivot_command` keeps working.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from stealthops.utils import refang
+
+
+PIVOT_USAGE = {
+    "reverse": "usage: reverse <ns|mx|whois> <value> [value2 ...] [since=YYYY-MM-DD] [first=YYYY-MM-DD]",
+    "record": "usage: record <txt|ns|mx> <value> [since=YYYY-MM-DD]   (quote TXT values with spaces)",
+    "ct": "usage: ct <domain> [expired]",
+    "shodan": ("usage: shodan history <ip> | shodan search <query> [page=N] | shodan count <query>\n"
+               "       shodan scan <ip|domain> [wait] [cdn] | shodan scan status <id>"),
+    "censys": ("usage: censys history <ip> [days=N] [pages=N] | censys search <query> [size=N] | "
+               "censys count <query> [by=<field>] [n=N]"),
+    "fp": ("usage: fp <favicon|html|title|headers|dom|jarm|cert|serial> <value> [count] [page=N]\n"
+           "       fp <favicon|html|title> file=<sha256>   (hash computed from an evidence-store file)"),
+    "urlscan": "usage: urlscan search <query> [distinct=domain|apex|ip] | urlscan result <uuid>",
+    "case": ("usage: case open <name> [description] | case close | case list | case [show] [name] [tier=..] "
+             "[type=..] [nonoise]\n       case tag <value> <pivot|detect|review|context> [note] | "
+             "case add <value ...> [tier=..] [note=..]"),
+    "export": "usage: export [json|csv] [tier=pivot,detect] [noise] [raw] [case=<name>]",
+    "baseline": "usage: baseline <name-pattern> [asn=N] [n=20] [observed=0.4] [since=YYYY-MM-DD] [max=N]",
+}
+
+
+def _split_options(tokens: list[str], allowed: set[str]) -> tuple[list[str], dict[str, str]]:
+    words: list[str] = []
+    opts: dict[str, str] = {}
+    for token in tokens:
+        key, sep, value = token.partition("=")
+        if sep and key.lower() in allowed and value:
+            opts[key.lower()] = value
+        else:
+            words.append(token)
+    return words, opts
+
+
+def tor_change_text(change: dict) -> str:
+    """One or two lines for `tor new` / `tor new all`: old exit -> new exit, or why it failed."""
+    scope = change.get("scope") or "this process"
+    if not change.get("ok"):
+        return f"[privacy] no new circuit ({scope}): {change.get('error') or 'Tor unavailable'}; nothing sent outside Tor"
+    old = change.get("old_exit") or "unknown"
+    new = change.get("new_exit") or "unknown"
+    line = f"[privacy] Tor exit {old} -> {new}  ({scope})"
+    if not change.get("changed") and change.get("old_exit"):
+        line += "\n[privacy] same exit by chance (busy exits are picked often): run it again"
+    return line
+
+
+SHODAN_SCAN_USAGE = ("usage: shodan scan <ip|domain> [wait] [cdn]   (asks first; 1 scan credit per IP)\n"
+                     "       shodan scan status <scan id>")
+
+
+def parse_shodan_scan(parts: list[str], last_target: str = "") -> dict | str | None:
+    """`shodan|sh scan ...` -> {"action": "submit", target, wait, include_cdn} | {"action": "status",
+    scan_id} | usage string; None when the line isn't a scan command."""
+    if len(parts) < 2 or parts[0].lower() not in ("shodan", "sh") or parts[1].lower() != "scan":
+        return None
+    rest = parts[2:]
+    if rest and rest[0].lower() == "status":
+        return {"action": "status", "scan_id": rest[1]} if len(rest) == 2 else SHODAN_SCAN_USAGE
+    flags = {w.lower() for w in rest if w.lower() in ("wait", "cdn")}
+    words = [w for w in rest if w.lower() not in ("wait", "cdn")]
+    if len(words) > 1:
+        return SHODAN_SCAN_USAGE
+    target = refang(words[0]) if words else last_target
+    if not target:
+        return SHODAN_SCAN_USAGE
+    return {"action": "submit", "target": target, "wait": "wait" in flags, "include_cdn": "cdn" in flags}
+
+
+def shodan_scan_prompt_text(plan: dict) -> str:
+    """The consent text shown before a scan is submitted (from a dry-run result)."""
+    info = plan.get("plan") or {}
+    ips = info.get("ips") or []
+    left = info.get("scan_credits_left")
+    budget_left = info.get("budget_remaining")
+    lines = [f"Shodan on-demand scan of {len(ips)} IP(s): {', '.join(ips)}"]
+    for item in info.get("skipped") or []:
+        lines.append(f"  skipped {item.get('ip')}: {item.get('reason')}")
+    lines.append(f"  cost: {info.get('credits_needed')} scan credit(s); account has "
+                 f"{left if left is not None else 'unknown'} left"
+                 + (f"; StealthOps budget {budget_left} left this month" if budget_left is not None else ""))
+    lines.append("  Shodan's scanners (not this machine) contact the target, and the results go into")
+    lines.append("  Shodan's public index. An out-of-schedule probe can tell a careful operator someone is looking.")
+    return "\n".join(lines)
+
+
+def shodan_account_line(accounts: list[dict]) -> str | None:
+    """One line per Shodan key for the providers command: plan, query and scan credits left."""
+    parts = []
+    for a in accounts:
+        if a.get("error"):
+            parts.append(f"key {a.get('index')}: {a['error']}")
+        else:
+            parts.append(f"key {a.get('index')}: plan {a.get('plan') or '?'}, query credits {a.get('query_credits')}, "
+                         f"scan credits {a.get('scan_credits')}")
+    return ("  Shodan account: " + "; ".join(parts)) if parts else None
+
+
+def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, dict] | str | None:
+    """Map a console line to (service method, kwargs) for the pivot commands; a str is a usage
+    or error message; None means "not a pivot command" (e.g. `shodan <ip>` = provider lookup)."""
+    if not parts:
+        return None
+    cmd = parts[0].lower()
+    sub = parts[1].lower() if len(parts) > 1 else ""
+    if cmd in ("shodan", "sh") and sub in ("history", "search", "count"):
+        cmd = "shodan"
+    elif cmd in ("censys", "cs") and sub in ("history", "search", "count"):
+        cmd = "censys"
+    elif cmd in ("urlscan", "us") and sub in ("search", "result"):
+        cmd = "urlscan"
+    elif cmd in ("case", "cases", "export", "baseline"):
+        return _parse_case_command(cmd, parts)
+    elif cmd in ("fp", "fingerprint"):
+        return _parse_fingerprint(parts)
+    elif cmd not in ("reverse", "record", "ct"):
+        return None
+    if cmd == "reverse":
+        words, opts = _split_options(parts[2:], {"since", "first", "max"})
+        if sub not in ("ns", "mx", "whois") or not words:
+            return PIVOT_USAGE["reverse"]
+        values = [refang(w) for w in words]
+        kwargs: dict = {"kind": sub, "query": values if len(values) > 1 else values[0]}
+        if opts.get("since"):
+            kwargs["seen_after"] = opts["since"]
+        if opts.get("first"):
+            kwargs["first_seen_after"] = opts["first"]
+        if opts.get("max", "").isdigit():
+            kwargs["max_results"] = int(opts["max"])
+        return "reverse_lookup", kwargs
+    if cmd == "record":
+        words, opts = _split_options(parts[2:], {"since"})
+        if sub not in ("txt", "ns", "mx") or not words:
+            return PIVOT_USAGE["record"]
+        value = " ".join(words) if sub == "txt" else refang(words[0])
+        kwargs = {"rtype": sub, "value": value}
+        if opts.get("since"):
+            kwargs["seen_after"] = opts["since"]
+        return "record_search", kwargs
+    if cmd == "ct":
+        words = [w for w in parts[1:] if w.lower() != "expired"]
+        domain = refang(words[0]) if words else last_target
+        if not domain:
+            return PIVOT_USAGE["ct"]
+        return "ct_search", {"domain": domain, "include_expired": any(w.lower() == "expired" for w in parts[1:])}
+    if cmd == "censys":
+        words, opts = _split_options(parts[2:], {"days", "pages", "size", "by", "n"})
+        if sub == "history":
+            ip = refang(words[0]) if words else last_target
+            if not ip:
+                return PIVOT_USAGE["censys"]
+            kwargs = {"ip": ip}
+            if opts.get("days", "").isdigit():
+                kwargs["days"] = int(opts["days"])
+            if opts.get("pages", "").isdigit():
+                kwargs["max_pages"] = int(opts["pages"])
+            return "censys_history", kwargs
+        if not words:
+            return PIVOT_USAGE["censys"]
+        kwargs = {"query": " ".join(words)}
+        if sub == "count":
+            if opts.get("by"):
+                kwargs["by"] = opts["by"]
+                if opts.get("n", "").isdigit():
+                    kwargs["buckets"] = int(opts["n"])
+            else:
+                kwargs["count_only"] = True
+        elif opts.get("size", "").isdigit():
+            kwargs["page_size"] = int(opts["size"])
+        return "censys_search", kwargs
+    if cmd == "shodan":
+        words, opts = _split_options(parts[2:], {"page"})
+        if sub == "history":
+            ip = refang(words[0]) if words else last_target
+            return ("shodan_history", {"ip": ip}) if ip else PIVOT_USAGE["shodan"]
+        if not words:
+            return PIVOT_USAGE["shodan"]
+        kwargs = {"query": " ".join(words), "count_only": sub == "count"}
+        if opts.get("page", "").isdigit():
+            kwargs["page"] = int(opts["page"])
+        return "shodan_search", kwargs
+    words, opts = _split_options(parts[2:], {"distinct"})
+    if not words:
+        return PIVOT_USAGE["urlscan"]
+    if sub == "result":
+        return "urlscan_result", {"uuid": words[0]}
+    kwargs = {"query": " ".join(words)}
+    if opts.get("distinct"):
+        kwargs["distinct"] = opts["distinct"]
+    return "urlscan_search", kwargs
+
+
+FP_KINDS = {"favicon": "favicon", "html": "html_hash", "html_hash": "html_hash", "title": "title_hash",
+            "title_hash": "title_hash", "headers": "headers_hash", "headers_hash": "headers_hash",
+            "dom": "dom_hash", "dom_hash": "dom_hash", "jarm": "jarm", "cert": "cert_sha256",
+            "cert_sha256": "cert_sha256", "serial": "cert_serial", "cert_serial": "cert_serial"}
+
+
+def _parse_fingerprint(parts: list[str]) -> tuple[str, dict] | str:
+    """fp <kind> <value> [count] [page=N]  |  fp <kind> file=<sha256>  -> fingerprint_search."""
+    kind = FP_KINDS.get(parts[1].lower()) if len(parts) > 1 else None
+    words, opts = _split_options(parts[2:], {"page", "file"})
+    count_only = any(w.lower() == "count" for w in words)
+    words = [w for w in words if w.lower() != "count"]
+    if not kind or not (words or opts.get("file")) or (words and opts.get("file")):
+        return PIVOT_USAGE["fp"]
+    kwargs: dict = {"kind": kind, "count_only": count_only}
+    if opts.get("file"):
+        kwargs["evidence_sha256"] = opts["file"].lower()
+    else:
+        kwargs["value"] = " ".join(words)
+    if opts.get("page", "").isdigit():
+        kwargs["page"] = int(opts["page"])
+    return "fingerprint_search", kwargs
+
+
+_OFFSET_METHODS = {"reverse_lookup", "record_search", "ct_search", "urlscan_result", "case_show"}
+
+
+CASE_TIERS = ("pivot", "detect", "review", "context")
+
+
+def _parse_case_command(cmd: str, parts: list[str]) -> tuple[str, dict] | str:
+    sub = parts[1].lower() if len(parts) > 1 else ""
+    if cmd == "cases" or (cmd == "case" and sub == "list"):
+        return "case_list", {}
+    if cmd == "export":
+        words, opts = _split_options(parts[1:], {"tier", "case"})
+        kwargs: dict = {"format": "csv" if any(w.lower() == "csv" for w in words) else "json",
+                        "include_noise": any(w.lower() == "noise" for w in words),
+                        "defang": not any(w.lower() == "raw" for w in words)}
+        if opts.get("tier"):
+            kwargs["tiers"] = [t.strip().lower() for t in opts["tier"].split(",") if t.strip()]
+        if opts.get("case"):
+            kwargs["name"] = opts["case"]
+        unknown = [w for w in words if w.lower() not in ("csv", "json", "noise", "raw")]
+        return PIVOT_USAGE["export"] if unknown else ("export", kwargs)
+    if cmd == "baseline":
+        words, opts = _split_options(parts[1:], {"asn", "n", "observed", "since", "max", "basis"})
+        if len(words) != 1:
+            return PIVOT_USAGE["baseline"]
+        kwargs = {"name_pattern": words[0]}
+        if opts.get("asn"):
+            kwargs["asn"] = opts["asn"].upper().removeprefix("AS")
+        for key, arg in (("n", "n"), ("max", "max_queries")):
+            if opts.get(key, "").isdigit():
+                kwargs[arg] = int(opts[key])
+        if opts.get("observed"):
+            kwargs["observed"] = opts["observed"]
+        if opts.get("since"):
+            kwargs["seen_after"] = opts["since"]
+        if opts.get("basis"):
+            kwargs["observed_basis"] = opts["basis"]
+        return "baseline_check", kwargs
+    # case ...
+    if sub in ("", "show"):
+        words, opts = _split_options(parts[2:], {"tier", "type"})
+        kwargs = {"include_noise": not any(w.lower() == "nonoise" for w in words)}
+        names = [w for w in words if w.lower() != "nonoise"]
+        if names:
+            kwargs["name"] = " ".join(names)
+        if opts.get("tier"):
+            kwargs["tiers"] = [t.strip().lower() for t in opts["tier"].split(",") if t.strip()]
+        if opts.get("type"):
+            kwargs["type"] = opts["type"].lower()
+        return "case_show", kwargs
+    if sub == "open":
+        if len(parts) < 3:
+            return PIVOT_USAGE["case"]
+        return "case_open", {"name": parts[2], "description": " ".join(parts[3:]) or None}
+    if sub == "close":
+        return "case_close", {}
+    if sub == "tag":
+        if len(parts) < 4 or parts[3].lower() not in CASE_TIERS:
+            return PIVOT_USAGE["case"]
+        return "case_tag", {"value": refang(parts[2]), "tier": parts[3].lower(), "note": " ".join(parts[4:]) or None}
+    if sub == "add":
+        words, opts = _split_options(parts[2:], {"tier", "note"})
+        if not words:
+            return PIVOT_USAGE["case"]
+        kwargs = {"values": [refang(w) for w in " ".join(words).replace(",", " ").split()]}
+        if opts.get("tier"):
+            kwargs["tier"] = opts["tier"].lower()
+        if opts.get("note"):
+            kwargs["note"] = opts["note"]
+        return "case_add", kwargs
+    return PIVOT_USAGE["case"]
+
+
+def next_page(last: dict) -> tuple[str, dict] | None:
+    """(method, kwargs) for the next page of the last pivot result, or None."""
+    result = last.get("result") or {}
+    kwargs = dict(last.get("kwargs") or {})
+    method = last.get("method")
+    if result.get("next_offset") is not None and method in _OFFSET_METHODS:
+        kwargs["offset"] = result["next_offset"]
+        return method, kwargs
+    if result.get("next_cursor") and method in ("urlscan_search", "censys_search"):
+        kwargs["cursor"] = result["next_cursor"]
+        return method, kwargs
+    if result.get("next_page") and method in ("shodan_search", "fingerprint_search"):
+        kwargs["page"] = result["next_page"]
+        return method, kwargs
+    return None
+
+
+# Handler outcomes for ConsoleSession (console.py / console_cmds): None = not this command.
+class _Exit:
+    """A handler asks run() to return this exit code."""
+
+    __slots__ = ("code",)
+
+    def __init__(self, code: Any) -> None:
+        self.code = code
+
+
+_HANDLED = object()  # a handler ran the command: back to the prompt

@@ -171,7 +171,7 @@ def _limit(name: str, default: int, minimum: int = 1, maximum: int = 500) -> int
 def _timestamp(value: object) -> str | None:
     try:
         ts = int(value)
-        return datetime.utcfromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%SZ")
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
     except Exception:
         text = str(value or "").strip()
         return text or None

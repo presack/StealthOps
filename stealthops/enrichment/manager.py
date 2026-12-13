@@ -636,7 +636,10 @@ class EnrichmentManager:
         if to_run:
             out = self.run(target, ",".join(to_run), passive_only=passive_only)
             for provider, payload in (out.get("providers") or {}).items():
-                if isinstance(payload, dict) and not payload.get("error"):
+                # "transient": a free provider's partial answer (e.g. Wayback CDX
+                # timeout) — not cached so the next query retries instead of
+                # serving the gap for the whole TTL.
+                if isinstance(payload, dict) and not payload.get("error") and not payload.get("transient"):
                     scope = f"{provider}:passive" if passive_only and provider == "viewdns" else provider
                     cache.put(target, scope, payload)
         else:

@@ -14,6 +14,7 @@ import requests
 from conftest import FakeTor, make_response
 from helpers import TARGET_DOMAIN
 from stealthops import service as service_mod
+from stealthops.service import active_tools
 from stealthops.service import StealthService
 
 URL = f"https://{TARGET_DOMAIN}/"
@@ -91,7 +92,8 @@ class TestTls:
     def test_unverified_fetch_reports_certificate(self, netjail, tor_svc, monkeypatch) -> None:  # noqa: ANN001
         seen = {}
         netjail.responder = lambda m, url, kw: (seen.update(kw), _page(url))[1]
-        monkeypatch.setattr(service_mod, "_peer_certificate", lambda resp: {"sha256": "ab" * 32, "self_signed": True})
+        # patched where active_fetch looks it up (the active_tools mixin module)
+        monkeypatch.setattr(active_tools, "_peer_certificate", lambda resp: {"sha256": "ab" * 32, "self_signed": True})
         out = tor_svc.active_fetch("https://149.112.112.112/", verify_tls=False)
         d = out["results"]["fetch"]["data"]
         assert seen["verify"] is False and d["tls_verified"] is False
