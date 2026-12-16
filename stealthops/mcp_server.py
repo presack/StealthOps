@@ -198,7 +198,8 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
                           defang=defang, fresh=fresh)
 
     @server.tool(annotations=passive)
-    async def vt_file(file_hash: str, defang: bool = False, fresh: bool = False) -> dict[str, Any]:
+    async def vt_file(file_hash: str, behaviour: bool = False, defang: bool = False,
+                      fresh: bool = False) -> dict[str, Any]:
         """VirusTotal file report (passive, VirusTotal only; one call from the shared VT budget,
         cached). Give an MD5, SHA-1 or SHA-256. Returns detections (malicious/suspicious of
         total, per-engine findings), threat label/categories, file names seen, first/last
@@ -207,9 +208,18 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         metadata VT stores, YARA rule names and sandbox verdicts. Entities: the hash, plus
         URLs/IPs/domains/e-mails named in that metadata (relation says which field; signer
         certificate fields are skipped). VT does not expose an MSI's Property table in every
-        case: for hosts the file connects to use vt_relations (contacted_domains/contacted_ips).
-        not_found means VT has never seen the hash."""
-        return await call(service.vt_file, file_hash, defang=defang, fresh=fresh)
+        case: use behaviour=true. not_found means VT has never seen the hash.
+        behaviour=true (a second VT call, cached): VT's sandbox behaviour summary merged across
+        sandboxes — command lines, processes, services created/started, DNS lookups, IP traffic,
+        HTTP URLs, registry keys set (keys only), mutexes, MITRE techniques — with entities
+        ("sandbox DNS lookup", "sandbox IP traffic", "sandbox HTTP request", "sandbox command
+        line"; Windows Update / OCSP / connectivity-check hosts tagged noise=sandbox_background),
+        plus `remote_access`: agent configs parsed from command lines and service names —
+        ScreenConnect relay_host/relay_port/session_id, instance_key_sha256 (SHA-256 of the
+        URL-decoded k= value) and instance_thumbprint (from "ScreenConnect Client (<hex>)");
+        MeshCentral server_url/server_id; TacticalRMM api_url/client_id/site_id. Enrollment
+        secrets (k=, --auth, MeshID) are shown only as hashes, also inside command lines."""
+        return await call(service.vt_file, file_hash, defang=defang, fresh=fresh, behaviour=behaviour)
 
     @server.tool(annotations=passive)
     async def reverse_lookup(kind: str, query: str, limit: int = 50, offset: int = 0,

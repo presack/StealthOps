@@ -209,7 +209,7 @@ class TestMcpAndConsole:
         from stealthops import service
         seen: list[str] = []
 
-        def fake_vt_file(self, file_hash, defang=False, fresh=False):  # noqa: ANN001
+        def fake_vt_file(self, file_hash, defang=False, fresh=False, behaviour=False):  # noqa: ANN001
             seen.append(file_hash)
             return {"tool": "vt_file", "target": file_hash.lower(), "results": {}, "error": "not_found: test"}
         monkeypatch.setattr(service.StealthService, "vt_file", fake_vt_file)
@@ -226,3 +226,177 @@ class TestMcpAndConsole:
         seen, out = self._run(monkeypatch, capsys, [SHA, f"vt {'a' * 32}", f"vtfile {'b' * 40}", "vtfile", "exit"])
         assert seen == [SHA, "a" * 32, "b" * 40]
         assert out.count("=== VIRUSTOTAL VT FILE ===") == 3 and "usage: vtfile" in out
+
+
+# ---------------------------------------------------------------------------
+# v1.1.55: sandbox behaviour summary, remote-access configs, version-string IPs
+# ---------------------------------------------------------------------------
+SC_THUMB = "0123456789abcdef"
+SC_KEY = "BgIAAACkAABSU0ExAAgAAAEAAQ%2BsyntheticKEY%3D"
+SC_GUID = "00000000-1111-2222-3333-444444444444"
+SC_CMD = (f'"C:\\Program Files (x86)\\ScreenConnect Client ({SC_THUMB})\\ScreenConnect.ClientService.exe" '
+          f'"?e=Access&y=Guest&h=relay.example.com&p=8041&s={SC_GUID}&k={SC_KEY}&t=&c=&c="')
+TRMM_CMD = ('"C:\\Program Files\\TacticalAgent\\tacticalrmm.exe" -m install --api https://api.example.com '
+            '--client-id 3 --site-id 7 --agent-type workstation --auth SYNTHETICSECRETTOKEN')
+MESH_TEXT = "meshagent.exe MeshServer=wss://mesh.example.com:4443/agent.ashx ServerID=AABBCCDD MeshID=0xSYNTHETICMESH"
+
+
+def _behaviour_body() -> dict:
+    return {"data": {
+        "command_executions": [SC_CMD, "C:\\Windows\\system32\\msiexec.exe /V", "dotnet Version=4.0.0.0 run"],
+        "processes_created": ["C:\\Windows\\system32\\msiexec.exe /V"],
+        "services_created": [f"ScreenConnect Client ({SC_THUMB})"],
+        "services_started": [f"ScreenConnect Client ({SC_THUMB})"],
+        "dns_lookups": [{"hostname": "relay.example.com", "resolved_ips": [TARGET_IP]},
+                        {"hostname": "ctldl.windowsupdate.com", "resolved_ips": ["1.0.0.1"]}],
+        "ip_traffic": [{"destination_ip": TARGET_IP, "destination_port": 8041, "transport_layer_protocol": "TCP"},
+                       {"destination_ip": "1.0.0.1", "destination_port": 80, "transport_layer_protocol": "TCP"},
+                       {"destination_ip": "10.0.0.5", "destination_port": 445, "transport_layer_protocol": "TCP"}],
+        "http_conversations": [{"url": "http://ctldl.windowsupdate.com/msdownload/x.cab", "request_method": "GET",
+                                "response_status_code": 200}],
+        "registry_keys_set": [{"key": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\ScreenConnect", "value": "x"}],
+        "mutexes_created": ["Global\\synthetic-mutex"],
+        "mitre_attack_techniques": [{"id": "T1543.003"}, {"id": "T1543.003"}, {"id": "T1219"}],
+    }}
+
+
+class TestRemoteAccessParser:
+    def test_screenconnect(self) -> None:
+        import hashlib
+        from urllib.parse import unquote
+        from stealthops import remote_access
+        configs = remote_access.parse([SC_CMD, f"ScreenConnect Client ({SC_THUMB})"])
+        assert configs == [{"tool": "screenconnect", "relay_host": "relay.example.com", "relay_port": 8041,
+                            "session_id": SC_GUID, "session_type": "Access",
+                            "instance_key_sha256": hashlib.sha256(unquote(SC_KEY).encode()).hexdigest(),
+                            "instance_thumbprint": SC_THUMB}]
+
+    def test_thumbprint_from_service_name_folds_in(self) -> None:
+        from stealthops import remote_access
+        cmd = SC_CMD.replace(f"ScreenConnect Client ({SC_THUMB})", "SC")
+        configs = remote_access.parse([cmd, f"ScreenConnect Client ({SC_THUMB.upper()})"])
+        assert len(configs) == 1 and configs[0]["instance_thumbprint"] == SC_THUMB
+
+    def test_two_instances_stay_apart(self) -> None:
+        from stealthops import remote_access
+        other = SC_CMD.replace("relay.example.com", "relay2.example.com").replace(SC_THUMB, "f" * 16)
+        assert [c["relay_host"] for c in remote_access.parse([SC_CMD, other])] == ["relay.example.com",
+                                                                                  "relay2.example.com"]
+
+    def test_tacticalrmm_and_meshcentral(self) -> None:
+        from stealthops import remote_access
+        trmm, mesh = remote_access.parse([TRMM_CMD, MESH_TEXT])
+        assert trmm["api_url"] == "https://api.example.com" and trmm["relay_host"] == "api.example.com"
+        assert trmm["client_id"] == "3" and trmm["site_id"] == "7" and len(trmm["auth_token_sha256"]) == 64
+        assert mesh == {"tool": "meshcentral", "server_url": "wss://mesh.example.com:4443/agent.ashx",
+                        "relay_host": "mesh.example.com", "relay_port": 4443, "server_id": "aabbccdd",
+                        "mesh_id_sha256": mesh["mesh_id_sha256"]}
+        assert "SYNTHETIC" not in json.dumps([trmm, mesh])
+
+    def test_unrelated_query_strings_ignored(self) -> None:
+        from stealthops import remote_access
+        assert remote_access.parse(["curl https://example.com/?h=1&k=2", "setup.exe /S", ""]) == []
+
+    def test_mask(self) -> None:
+        from stealthops import remote_access
+        masked = remote_access.mask(SC_CMD) + remote_access.mask(TRMM_CMD) + remote_access.mask(MESH_TEXT)
+        for secret in ("syntheticKEY", "SYNTHETICSECRETTOKEN", "SYNTHETICMESH"):
+            assert secret not in masked
+        assert "h=relay.example.com" in masked and masked.count("[sha256:") == 3
+
+
+class TestVersionStrings:
+    def test_version_fields_and_values_not_ips(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        body = _file_body(exiftool={"FileVersionNumber": "1.0.0.0", "ProductVersion": "8.8.8.8",
+                                    "Comments": "build v1.0.0.1 talks to 149.112.112.112"})
+        netjail.responder = lambda m, url, kw: make_response(url, 200, body)
+        ips = {e["value"] for e in svc_keyed.vt_file(SHA)["entities"] if e["type"] == "ip"}
+        assert ips == {"149.112.112.112"}
+
+
+class TestBehaviour:
+    def _responder(self, behaviour_status: int = 200, behaviour_body: dict | None = None):  # noqa: ANN202
+        def responder(m, url, kw):  # noqa: ANN001
+            if url.endswith("/behaviour_summary"):
+                return make_response(url, behaviour_status, behaviour_body if behaviour_body is not None
+                                     else _behaviour_body())
+            return make_response(url, 200, _file_body(sandbox_verdicts={
+                "Zenbox": {"category": "malicious", "malware_names": []}, "CAPE": {"category": "harmless"}}))
+        return responder
+
+    def test_off_by_default(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = self._responder()
+        out = svc_keyed.vt_file(SHA)
+        assert len(netjail.calls) == 1 and "remote_access" not in out and "virustotal_behaviour" not in out["results"]
+        assert any("behaviour=true" in w for w in out["warnings"])
+
+    def test_summary_entities_and_config(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = self._responder()
+        out = svc_keyed.vt_file(SHA, behaviour=True)
+        assert netjail.calls[1].url == f"https://www.virustotal.com/api/v3/files/{SHA}/behaviour_summary"
+        data = out["results"]["virustotal_behaviour"]["data"]
+        assert data["sandboxes"] == ["CAPE", "Zenbox"] and data["mitre_attack_techniques"] == ["T1219", "T1543.003"]
+        assert data["registry_keys_set"] == ["HKLM\\SYSTEM\\CurrentControlSet\\Services\\ScreenConnect"]
+        assert data["ip_traffic"][0] == {"ip": TARGET_IP, "port": 8041, "protocol": "TCP"}
+        dumped = json.dumps(out)
+        assert "syntheticKEY" not in dumped and "[sha256:" in data["command_executions"][0]
+        assert out["remote_access"][0]["relay_host"] == "relay.example.com"
+        assert out["remote_access"][0]["instance_thumbprint"] == SC_THUMB
+        by = {(e["type"], e["value"]): e for e in out["entities"]}
+        relay = by[("domain", "relay.example.com")]
+        assert "noise" not in relay and "screenconnect relay (sandbox command line)" in relay["relations"]
+        assert "sandbox DNS lookup" in relay["relations"]
+        assert "noise" not in by[("ip", TARGET_IP)]
+        assert by[("domain", "ctldl.windowsupdate.com")]["noise"] == "sandbox_background"
+        assert by[("ip", "1.0.0.1")]["noise"] == "sandbox_background"
+        assert by[("url", "http://ctldl.windowsupdate.com/msdownload/x.cab")]["noise"] == "sandbox_background"
+        assert ("ip", "10.0.0.5") not in by and ("ip", "4.0.0.0") not in by
+        assert out["entities"][-1].get("noise")  # background sorted last
+        assert_no_secrets(dumped)
+
+    def test_cached(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = self._responder()
+        svc_keyed.vt_file(SHA, behaviour=True)
+        again = svc_keyed.vt_file(SHA, behaviour=True)
+        assert len(netjail.calls) == 2 and again["results"]["virustotal_behaviour"]["cached_at"]
+        assert again["remote_access"][0]["relay_port"] == 8041
+
+    def test_no_reports(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = self._responder(behaviour_body={"data": {}})
+        out = svc_keyed.vt_file(SHA, behaviour=True)
+        assert out["remote_access"] == [] and any("no sandbox reports" in w for w in out["warnings"])
+        assert cache.get(SHA, "vt:behaviour") is None and not out.get("error")
+
+    def test_behaviour_error_keeps_file_report(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = self._responder(behaviour_status=500, behaviour_body={})
+        out = svc_keyed.vt_file(SHA, behaviour=True)
+        assert not out.get("error") and out["results"]["virustotal"]["ok"]
+        assert out["results"]["virustotal_behaviour"]["ok"] is False
+        assert any(w.startswith("behaviour:") for w in out["warnings"])
+
+    def test_not_found_file_skips_behaviour_call(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = lambda m, url, kw: make_response(url, 404, {"error": {"code": "NotFoundError"}})
+        svc_keyed.vt_file(SHA, behaviour=True)
+        assert len(netjail.calls) == 1
+
+    def test_formatter(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        from stealthops.formatter import format_vt_relations
+        netjail.responder = self._responder()
+        text = format_vt_relations(svc_keyed.vt_file(SHA, behaviour=True))
+        assert "=== SANDBOX BEHAVIOUR (VirusTotal, merged) ===" in text
+        assert "REMOTE ACCESS screenconnect: relay_host relay.example.com, relay_port 8041" in text
+        assert "relay.example.com -> " + TARGET_IP in text and "syntheticKEY" not in text
+
+    def test_console_flag(self, isolated_env, monkeypatch, capsys) -> None:  # noqa: ANN001
+        from stealthops import service
+        seen: list[bool] = []
+        monkeypatch.setattr(service.StealthService, "vt_file",
+                            lambda self, h, defang=False, fresh=False, behaviour=False:
+                            seen.append(behaviour) or {"tool": "vt_file", "target": h, "results": {}})
+        feed = iter([f"vtfile {SHA} behaviour", f"vtfile {SHA}", f"vtfile {SHA} b", "exit"])
+        monkeypatch.setattr("builtins.input", lambda prompt="": next(feed))
+        monkeypatch.setattr(console.os, "system", lambda cmd: 0)
+        args = argparse.Namespace(mode="public", json=False, block_non_tor=False, headers=False, enrich="off",
+                                  no_color=True, install_tor=False)
+        assert console.run_console(args, FakeTor(up=False)) == 0
+        assert seen == [True, False, True]

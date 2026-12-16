@@ -776,12 +776,57 @@ def _vt_file_lines(data: dict[str, Any], entities: list[dict[str, Any]], full: b
         out.append(f"- yara: {', '.join(data['yara_rules'])}")
     for finding in (data.get("malicious_or_suspicious_findings") or [])[: None if full else 8]:
         out.append(f"    {finding.get('engine')}: {finding.get('result') or finding.get('category')}")
-    hosts = [e for e in entities if e.get("type") != "hash"]
+    hosts = [e for e in entities if e.get("type") != "hash" and "file metadata" in str(e.get("relation"))]
     if hosts:
         out.append("- named in metadata:")
         for e in hosts:
             out.append(f"    {e['type']:<6} {e['value']}  ({e.get('relation', '')})")
     out.append(f"- {data.get('link')}")
+    return out
+
+
+_BEHAVIOUR_SECTIONS = (
+    ("command_executions", "command lines"), ("processes_created", "processes created"),
+    ("services_created", "services created"), ("services_started", "services started"),
+    ("mutexes_created", "mutexes"), ("registry_keys_set", "registry keys set"),
+)
+
+
+def _vt_behaviour_lines(data: dict[str, Any], configs: Any, full: bool) -> list[str]:
+    """Sandbox behaviour block of a vt_file report (console)."""
+    out = ["=== SANDBOX BEHAVIOUR (VirusTotal, merged) ==="]
+    if not data.get("found"):
+        out.append(f"- {data.get('note') or 'no sandbox reports'}")
+        return out
+    if data.get("sandboxes"):
+        out.append(f"- sandboxes with a verdict: {', '.join(data['sandboxes'])}")
+    for config in configs or []:
+        fields = ", ".join(f"{k} {v}" for k, v in config.items() if k != "tool")
+        out.append(f"- REMOTE ACCESS {config.get('tool')}: {fields}")
+    totals = data.get("totals") or {}
+    limit = None if full else 10
+
+    def section(name: str, label: str, rows: list[str]) -> None:
+        if not rows:
+            return
+        total = totals.get(name, len(rows))
+        out.append(f"- {label} ({total}):")
+        out.extend(f"    {row}" for row in rows[:limit])
+        if limit is not None and total > limit:
+            out.append(f"    ... {total - limit} more (full)")
+
+    for name, label in _BEHAVIOUR_SECTIONS[:4]:
+        section(name, label, data.get(name) or [])
+    section("dns_lookups", "DNS lookups", [f"{r.get('hostname')} -> {', '.join(r.get('resolved_ips') or []) or '-'}"
+                                           for r in data.get("dns_lookups") or []])
+    section("ip_traffic", "IP traffic", [f"{r.get('ip')}:{r.get('port')} {r.get('protocol') or ''}".rstrip()
+                                         for r in data.get("ip_traffic") or []])
+    section("http_conversations", "HTTP", [f"{r.get('method') or '?'} {r.get('url')} -> {r.get('status') or '?'}"
+                                           for r in data.get("http_conversations") or []])
+    for name, label in _BEHAVIOUR_SECTIONS[4:]:
+        section(name, label, data.get(name) or [])
+    if data.get("mitre_attack_techniques"):
+        out.append(f"- MITRE ATT&CK: {', '.join(data['mitre_attack_techniques'])}")
     return out
 
 
@@ -793,7 +838,10 @@ def format_vt_relations(result: dict[str, Any], use_color: bool = False, full: b
     for rel, entry in (result.get("results") or {}).items():
         data = (entry or {}).get("data") or {}
         if result.get("tool") == "vt_file":
-            if not entry.get("error"):
+            if rel == "virustotal_behaviour":
+                if not entry.get("error"):
+                    lines.extend(_vt_behaviour_lines(data, result.get("remote_access"), full))
+            elif not entry.get("error"):
                 lines.extend(_vt_file_lines(data, result.get("entities") or [], full))
             continue
         if result.get("tool") == "vt_download":

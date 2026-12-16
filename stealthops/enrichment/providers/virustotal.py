@@ -363,6 +363,81 @@ def file_report(file_hash: str, key: str) -> dict[str, Any]:
     return {k: v for k, v in out.items() if v not in (None, "", [], {})} | {"found": True}
 
 
+_BEHAVIOUR_LIST_CAP = 40
+_BEHAVIOUR_STRING_LISTS = ("command_executions", "processes_created", "services_created", "services_started",
+                           "services_opened", "mutexes_created", "files_dropped_paths")
+
+
+def _strings(value: Any, cap: int = _BEHAVIOUR_LIST_CAP) -> tuple[list[str], int]:
+    items = [str(v) for v in value or [] if isinstance(v, (str, int, float)) and str(v)]
+    seen: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.append(item)
+    return seen[:cap], len(seen)
+
+
+def behaviour_summary(file_hash: str, key: str) -> dict[str, Any]:
+    """Merged sandbox behaviour for a file: GET /files/{hash}/behaviour_summary (one call).
+    Raw strings are returned as VT has them; the service masks secrets and parses tool configs."""
+    value = str(file_hash or "").strip().lower()
+    if not HASH_RE.match(value):
+        return {"source": "virustotal", "error": "invalid_hash: give an MD5, SHA-1 or SHA-256"}
+    try:
+        response = requests.get(f"{_API}/files/{value}/behaviour_summary", headers={"x-apikey": key},
+                                timeout=RELATION_TIMEOUT)
+    except requests.RequestException as exc:
+        return {"source": "virustotal", "error": f"virustotal: {type(exc).__name__}"}
+    if response.status_code == 404:
+        return {"source": "virustotal", "found": False, "note": "no sandbox reports for this file"}
+    if response.status_code >= 400:
+        return {"source": "virustotal", "error": short_http_error(response)}
+    data = (response.json() or {}).get("data") or {}
+    if not isinstance(data, dict) or not data:
+        return {"source": "virustotal", "found": False, "note": "no sandbox reports for this file"}
+    out: dict[str, Any] = {"source": "virustotal", "found": True, "totals": {}}
+    for name in _BEHAVIOUR_STRING_LISTS:
+        items, total = _strings(data.get(name))
+        if items:
+            out[name] = items
+            out["totals"][name] = total
+    dns: list[dict[str, Any]] = []
+    for row in data.get("dns_lookups") or []:
+        if isinstance(row, dict) and row.get("hostname"):
+            entry = {"hostname": str(row["hostname"]).rstrip(".").lower(),
+                     "resolved_ips": [str(i) for i in row.get("resolved_ips") or []][:10]}
+            if entry not in dns:
+                dns.append(entry)
+    traffic: list[dict[str, Any]] = []
+    for row in data.get("ip_traffic") or []:
+        if isinstance(row, dict) and row.get("destination_ip"):
+            entry = {"ip": str(row["destination_ip"]), "port": row.get("destination_port"),
+                     "protocol": row.get("transport_layer_protocol")}
+            if entry not in traffic:
+                traffic.append(entry)
+    http: list[dict[str, Any]] = []
+    for row in data.get("http_conversations") or []:
+        if isinstance(row, dict) and row.get("url"):
+            entry = {"url": _text(str(row["url"])), "method": row.get("request_method"),
+                     "status": row.get("response_status_code")}
+            if entry not in http:
+                http.append(entry)
+    registry, reg_total = _strings([r.get("key") for r in data.get("registry_keys_set") or [] if isinstance(r, dict)])
+    for name, rows in (("dns_lookups", dns), ("ip_traffic", traffic), ("http_conversations", http),
+                       ("registry_keys_set", registry)):
+        if rows:
+            out[name] = rows[:_BEHAVIOUR_LIST_CAP]
+            out["totals"][name] = reg_total if name == "registry_keys_set" else len(rows)
+    techniques = [t.get("id") for t in data.get("mitre_attack_techniques") or [] if isinstance(t, dict) and t.get("id")]
+    if techniques:
+        out["mitre_attack_techniques"] = sorted(set(techniques))[:_BEHAVIOUR_LIST_CAP]
+    if data.get("verdicts"):
+        out["verdicts"] = [str(v) for v in data["verdicts"]][:10]
+    if data.get("tags"):
+        out["tags"] = [str(v) for v in data["tags"]][:20]
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Sample download (v1.1.29) — needs a key with download privileges.
 # ---------------------------------------------------------------------------
