@@ -381,22 +381,24 @@ _CANDIDATE_CAP = 150
 _CANDIDATE_LEN = 2000
 
 
-def _candidate_strings(data: Any) -> list[str]:
-    """Every string anywhere in a behaviour report (registry keys, file paths, process trees,
-    highlighted text, sigma matches, ...) that may carry a remote-access tool config."""
+def _candidate_strings(data: Any) -> list[list[str]]:
+    """[field, string] for every string anywhere in a behaviour report (registry keys, file paths,
+    process trees, highlighted text, sigma matches, ...) that may carry a remote-access tool
+    config; field = the report's top-level key it sits under."""
     from stealthops.remote_access import is_candidate
-    found: list[str] = []
-    stack = [data]
+    found: list[list[str]] = []
+    stack: list[tuple[str, Any]] = ([(str(k), v) for k, v in data.items()] if isinstance(data, dict)
+                                    else [("", data)])
     while stack and len(found) < _CANDIDATE_CAP:
-        value = stack.pop()
+        field, value = stack.pop()
         if isinstance(value, dict):
-            stack.extend(value.values())
+            stack.extend((field, v) for v in value.values())
         elif isinstance(value, list):
-            stack.extend(value)
+            stack.extend((field, v) for v in value)
         elif isinstance(value, str) and is_candidate(value):
-            text = value[:_CANDIDATE_LEN]
-            if text not in found:
-                found.append(text)
+            pair = [field, value[:_CANDIDATE_LEN]]
+            if pair not in found:
+                found.append(pair)
     return found
 
 

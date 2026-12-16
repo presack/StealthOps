@@ -232,7 +232,12 @@ class TestMcpAndConsole:
 # v1.1.55: sandbox behaviour summary, remote-access configs, version-string IPs
 # ---------------------------------------------------------------------------
 SC_THUMB = "0123456789abcdef"
-SC_KEY = "BgIAAACkAABSU0ExAAgAAAEAAQ%2BsyntheticKEY%3D"
+# a synthetic RSA-2048 PUBLICKEYBLOB (header + exponent + a fake 256-byte modulus), URL-encoded as in k=
+SC_KEY_BYTES = (bytes([6, 2, 0, 0, 0, 0xA4, 0, 0]) + b"RSA1" + (2048).to_bytes(4, "little")
+                + (65537).to_bytes(4, "little") + bytes((i * 7 + 3) % 256 for i in range(256)))
+SC_KEY = __import__("urllib.parse").parse.quote(__import__("base64").b64encode(SC_KEY_BYTES).decode(), safe="")
+SC_KEY_SHA = __import__("hashlib").sha256(SC_KEY_BYTES).hexdigest()
+SC_KEY_SECRET = SC_KEY[20:60]  # any middle stretch of the key text must never be returned
 SC_GUID = "00000000-1111-2222-3333-444444444444"
 SC_CMD = (f'"C:\\Program Files (x86)\\ScreenConnect Client ({SC_THUMB})\\ScreenConnect.ClientService.exe" '
           f'"?e=Access&y=Guest&h=relay.example.com&p=8041&s={SC_GUID}&k={SC_KEY}&t=&c=&c="')
@@ -262,13 +267,12 @@ def _behaviour_body() -> dict:
 
 class TestRemoteAccessParser:
     def test_screenconnect(self) -> None:
-        import hashlib
-        from urllib.parse import unquote
         from stealthops import remote_access
         configs = remote_access.parse([SC_CMD, f"ScreenConnect Client ({SC_THUMB})"])
+        assert len(configs) == 1 and len(configs[0].pop("evidence")) == 2
         assert configs == [{"tool": "screenconnect", "relay_host": "relay.example.com", "relay_port": 8041,
                             "session_id": SC_GUID, "session_type": "Access",
-                            "instance_key_sha256": hashlib.sha256(unquote(SC_KEY).encode()).hexdigest(),
+                            "instance_key_sha256": SC_KEY_SHA, "instance_key_bits": 2048,
                             "instance_thumbprint": SC_THUMB}]
 
     def test_thumbprint_from_service_name_folds_in(self) -> None:
@@ -288,6 +292,7 @@ class TestRemoteAccessParser:
         trmm, mesh = remote_access.parse([TRMM_CMD, MESH_TEXT])
         assert trmm["api_url"] == "https://api.example.com" and trmm["relay_host"] == "api.example.com"
         assert trmm["client_id"] == "3" and trmm["site_id"] == "7" and len(trmm["auth_token_sha256"]) == 64
+        assert mesh.pop("evidence")[0]["text"].endswith("MeshID=[sha256:" + mesh["mesh_id_sha256"][:16] + "]")
         assert mesh == {"tool": "meshcentral", "server_url": "wss://mesh.example.com:4443/agent.ashx",
                         "relay_host": "mesh.example.com", "relay_port": 4443, "server_id": "aabbccdd",
                         "mesh_id_sha256": mesh["mesh_id_sha256"]}
@@ -300,9 +305,10 @@ class TestRemoteAccessParser:
     def test_mask(self) -> None:
         from stealthops import remote_access
         masked = remote_access.mask(SC_CMD) + remote_access.mask(TRMM_CMD) + remote_access.mask(MESH_TEXT)
-        for secret in ("syntheticKEY", "SYNTHETICSECRETTOKEN", "SYNTHETICMESH"):
+        for secret in (SC_KEY_SECRET, "SYNTHETICSECRETTOKEN", "SYNTHETICMESH"):
             assert secret not in masked
-        assert "h=relay.example.com" in masked and masked.count("[sha256:") == 3
+        assert "h=relay.example.com" in masked and masked.count("sha256:") == 3
+        assert f"k=[key sha256:{SC_KEY_SHA[:16]}]" in masked
 
 
 class TestVersionStrings:
@@ -339,7 +345,7 @@ class TestBehaviour:
         assert data["registry_keys_set"] == ["HKLM\\SYSTEM\\CurrentControlSet\\Services\\ScreenConnect"]
         assert data["ip_traffic"][0] == {"ip": TARGET_IP, "port": 8041, "protocol": "TCP"}
         dumped = json.dumps(out)
-        assert "syntheticKEY" not in dumped and "[sha256:" in data["command_executions"][0]
+        assert SC_KEY_SECRET not in dumped and "[key sha256:" in data["command_executions"][0]
         assert out["remote_access"][0]["relay_host"] == "relay.example.com"
         assert out["remote_access"][0]["instance_thumbprint"] == SC_THUMB
         by = {(e["type"], e["value"]): e for e in out["entities"]}
@@ -385,7 +391,7 @@ class TestBehaviour:
         text = format_vt_relations(svc_keyed.vt_file(SHA, behaviour=True))
         assert "=== SANDBOX BEHAVIOUR (VirusTotal, merged) ===" in text
         assert "REMOTE ACCESS screenconnect: relay_host relay.example.com, relay_port 8041" in text
-        assert "relay.example.com -> " + TARGET_IP in text and "syntheticKEY" not in text
+        assert "relay.example.com -> " + TARGET_IP in text and SC_KEY_SECRET not in text
 
     def test_console_flag(self, isolated_env, monkeypatch, capsys) -> None:  # noqa: ANN001
         from stealthops import service
@@ -433,6 +439,7 @@ class TestParserV56:
         configs = remote_access.parse([
             f"%ProgramFiles(x86)%\\ScreenConnect Client ({SC_THUMB})\\ScreenConnect.WindowsClient.exe",
             f"HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\ScreenConnect Client ({SC_THUMB})"])
+        assert [e["text"][:5] for e in configs[0].pop("evidence")] == ["%Prog", "HKLM\\"]
         assert configs == [{"tool": "screenconnect", "instance_thumbprint": SC_THUMB, "relay_host": None}]
 
     def test_thumbprint_only_not_guessed_between_two_instances(self) -> None:
@@ -467,7 +474,7 @@ class TestPerSandboxFallback:
         assert reports_view["fetched"] and reports_view["sandboxes"] == ["SandboxA", "SandboxB"]
         assert "SandboxA" in reports_view["contributed_remote_access"]
         dumped = json.dumps(out)
-        assert "syntheticKEY" not in dumped and "candidate_strings" not in dumped
+        assert SC_KEY_SECRET not in dumped and "candidate_strings" not in dumped
 
     def test_complete_summary_skips_reports_unless_full(self, netjail, svc_keyed) -> None:  # noqa: ANN001
         netjail.responder = _Responder(_behaviour_body()["data"], [_report("SandboxA", command_executions=["x"])])
@@ -564,3 +571,92 @@ class TestNoiseRulesV56:
                                   no_color=True, install_tor=False)
         assert console.run_console(args, FakeTor(up=False)) == 0
         assert seen == ["full"]
+
+
+# ---------------------------------------------------------------------------
+# key canonicalization, thumbprint merge, evidence, MeshAgent warning, known-noise IPs
+# ---------------------------------------------------------------------------
+def _sc_line(key: str, thumb: str = SC_THUMB) -> str:
+    return (f'"C:\\Program Files (x86)\\ScreenConnect Client ({thumb})\\ScreenConnect.ClientService.exe" '
+            f'"?e=Access&y=Guest&h=relay.example.com&p=8041&s={SC_GUID}&k={key}"')
+
+
+class TestKeyCanonical:
+    def test_double_encoded_and_cut_keys_are_one_instance(self) -> None:
+        from urllib.parse import quote
+        from stealthops import remote_access
+        double = quote(SC_KEY, safe="")          # %2B -> %252B
+        cut = SC_KEY[:200]                        # sandbox cut the value
+        tiny = SC_KEY[:59]
+        configs = remote_access.parse([("sandbox:A", _sc_line(double), "command_executions"),
+                                       ("sandbox:B", _sc_line(cut), "command_executions"),
+                                       ("sandbox:C", _sc_line(tiny), "processes_tree"),
+                                       ("summary", _sc_line(SC_KEY), "command_executions")])
+        assert len(configs) == 1
+        (config,) = configs
+        assert config["instance_key_sha256"] == SC_KEY_SHA and config["instance_key_bits"] == 2048
+        assert "instance_key_truncated" not in config and "instance_key_sha256_variants" not in config
+        assert config["sources"] == ["sandbox:A", "sandbox:B", "sandbox:C", "summary"]
+        assert len(config["evidence"]) == 3 and config["evidence"][0] == {
+            "source": "sandbox:A", "field": "command_executions", "text": config["evidence"][0]["text"]}
+        assert f"[key sha256:{SC_KEY_SHA[:16]}]" in config["evidence"][0]["text"]
+        assert "[key, cut by the sandbox]" in config["evidence"][1]["text"]
+
+    def test_only_cut_key_is_flagged_not_hashed(self) -> None:
+        from stealthops import remote_access
+        (config,) = remote_access.parse([_sc_line(SC_KEY[:120])])
+        assert config["instance_key_truncated"] is True and "instance_key_sha256" not in config
+
+    def test_raw_plus_signs_survive(self) -> None:
+        from urllib.parse import unquote
+        from stealthops import remote_access
+        (config,) = remote_access.parse([_sc_line(unquote(SC_KEY))])  # '+' and '/' unencoded in the query
+        assert config["instance_key_sha256"] == SC_KEY_SHA
+
+    def test_same_thumbprint_different_keys_become_variants(self) -> None:
+        import base64
+        from urllib.parse import quote
+        from stealthops import remote_access
+        other = SC_KEY_BYTES[:-1] + b"\x00"
+        other_key = quote(base64.b64encode(other).decode(), safe="")
+        (config,) = remote_access.parse([_sc_line(SC_KEY), _sc_line(other_key)])
+        assert config["instance_key_sha256"] == SC_KEY_SHA
+        assert config["instance_key_sha256_variants"] == [__import__("hashlib").sha256(other).hexdigest()]
+
+    def test_different_thumbprints_stay_apart(self) -> None:
+        from stealthops import remote_access
+        assert len(remote_access.parse([_sc_line(SC_KEY), _sc_line(SC_KEY, SC_THUMB2)])) == 2
+
+
+class TestEvidenceAndWarnings:
+    def test_evidence_names_the_field(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        summary = {"registry_keys_set": [{"key": f"HKLM\\SYSTEM\\SafeBoot\\Network\\ScreenConnect Client ({SC_THUMB})"}]}
+        reports = [_report("SandboxA", files_written=[f"C:\\Program Files (x86)\\ScreenConnect Client ({SC_THUMB})\\a.dll"])]
+        netjail.responder = _Responder(summary, reports)
+        (config,) = svc_keyed.vt_file(SHA, behaviour=True)["remote_access"]
+        where = {(e.get("source"), e.get("field")) for e in config["evidence"]}
+        assert ("summary", "registry_keys_set") in where and ("sandbox:SandboxA", "files_written") in where
+
+    def test_mesh_agent_without_server_lookup_warns(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = _Responder({"command_executions": ["MeshAgent.exe -install"]}, [],
+                                       file_extra={"meaningful_name": "MeshAgent.exe"})
+        out = svc_keyed.vt_file(SHA, behaviour=True)
+        assert out["remote_access"] == [] and any("no server lookup" in w for w in out["warnings"])
+
+    def test_local_known_noise_ip(self, netjail, svc_keyed, monkeypatch, tmp_path) -> None:  # noqa: ANN001
+        from stealthops import noise
+        listing = tmp_path / "known_noise.txt"
+        listing.write_text("149.112.112.0/28   # always contacted by the sandbox\n203.0.113.0/24\n", encoding="utf-8")
+        monkeypatch.setenv("STEALTHOPS_KNOWN_NOISE", str(listing))
+        noise.load_known_noise(refresh=True)
+        try:
+            summary = {"ip_traffic": [{"destination_ip": "149.112.112.10", "destination_port": 443},
+                                      {"destination_ip": TARGET_IP, "destination_port": 443}]}
+            netjail.responder = _Responder(summary, [])
+            tags = {e["value"]: e for e in svc_keyed.vt_file(SHA, behaviour=True)["entities"] if e["type"] == "ip"}
+            assert tags["149.112.112.10"]["noise"] == "known_noise_ip"
+            assert "always contacted" in tags["149.112.112.10"]["noise_reason"]
+            assert "noise" not in tags[TARGET_IP]
+        finally:
+            monkeypatch.delenv("STEALTHOPS_KNOWN_NOISE")
+            noise.load_known_noise(refresh=True)

@@ -289,7 +289,7 @@ def _files_signature(files: list[Path]) -> tuple:
 
 
 def load_known_noise(refresh: bool = False) -> dict[str, Any]:
-    """{"domains": {suffix: reason}, "labels": [(regex, reason)]}.
+    """{"domains": {suffix: reason}, "labels": [(regex, reason)], "networks": [(ip_network, reason)]}.
 
     Re-read whenever a list file changes (edits to the user's known_noise.txt apply
     to the next lookup without restarting the MCP server)."""
@@ -301,6 +301,7 @@ def load_known_noise(refresh: bool = False) -> dict[str, Any]:
     _KNOWN_SIGNATURE = signature
     domains: dict[str, str] = {}
     labels: list[tuple[re.Pattern[str], str]] = []
+    networks: list[tuple[Any, str]] = []
     for index, path in enumerate(files):
         origin = "bundled list" if index == 0 else f"local list {path}"
         try:
@@ -310,21 +311,43 @@ def load_known_noise(refresh: bool = False) -> dict[str, Any]:
         for line in text.splitlines():
             body, _, reason = line.partition("#")
             parts = body.split(None, 1)
-            if len(parts) == 1 and "." in parts[0]:
-                parts = ["domain", parts[0]]  # a bare name means "domain <name>"
+            if len(parts) == 1 and ("." in parts[0] or ":" in parts[0]):
+                # a bare name means "domain <name>", a bare address or CIDR "ip <value>"
+                parts = ["ip" if _ip_network(parts[0]) else "domain", parts[0]]
             if len(parts) != 2:
                 continue
             kind, value = parts[0].lower(), parts[1].strip()
             reason = reason.strip() or "known noise"
             if kind == "domain" and value:
                 domains[value.lower().strip(".")] = f"{reason} ({origin})"
+            elif kind == "ip" and _ip_network(value):
+                networks.append((_ip_network(value), f"{reason} ({origin})"))
             elif kind == "label" and value:
                 try:
                     labels.append((re.compile(value, re.I), f"{reason} ({origin})"))
                 except re.error:
                     continue
-    _KNOWN = {"domains": domains, "labels": labels}
+    _KNOWN = {"domains": domains, "labels": labels, "networks": networks}
     return _KNOWN
+
+
+def _ip_network(value: str) -> Any:
+    try:
+        return ipaddress.ip_network(str(value).strip(), strict=False)
+    except ValueError:
+        return None
+
+
+def known_noise_ip_reason(ip: str) -> str | None:
+    """Why an address is known noise (an `ip <address|CIDR>` entry), or None."""
+    try:
+        address = ipaddress.ip_address(str(ip or "").strip())
+    except ValueError:
+        return None
+    for network, reason in load_known_noise().get("networks") or []:
+        if address.version == network.version and address in network:
+            return reason
+    return None
 
 
 def _asn_int(value: Any) -> int | None:
@@ -411,14 +434,22 @@ def known_noise_reason(name: str) -> str | None:
 
 
 def tag_known_noise(entities: list[dict[str, Any]], target: str = "") -> int:
-    """Tag domain/url entities on known-noise names; returns how many were tagged.
+    """Tag domain/url entities on known-noise names and ip entities on known-noise networks;
+    returns how many were tagged.
     The target itself is never tagged (investigating a listed domain is allowed)."""
     apex = str(target or "").lower().rstrip(".")
     count = 0
     for item in entities:
-        if item.get("noise") or item.get("type") not in ("domain", "url"):
+        if item.get("noise") or item.get("type") not in ("domain", "url", "ip"):
             continue
         value = str(item.get("value") or "")
+        if item["type"] == "ip":
+            reason = None if value == apex else known_noise_ip_reason(value)
+            if reason:
+                item["noise"] = "known_noise_ip"
+                item["noise_reason"] = reason
+                count += 1
+            continue
         host = (urlparse(value).hostname or "") if item["type"] == "url" else value
         if apex and (host.lower() == apex or apex.endswith("." + host.lower())):
             continue

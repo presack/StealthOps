@@ -215,11 +215,15 @@ def _mask_texts(rows: dict[str, Any]) -> None:
             rows[name] = [t if len(t) <= _SANDBOX_TEXT_CAP else t[:_SANDBOX_TEXT_CAP] + "…" for t in masked]
 
 
-def _parser_inputs(rows: dict[str, Any], source: str) -> list[tuple[str, str]]:
-    texts = [str(t) for name in _SANDBOX_TEXT_FIELDS for t in rows.get(name) or []]
-    texts += [str(t) for t in rows.get("registry_keys_set") or []]
-    texts += [str(t) for t in rows.get("candidate_strings") or []]
-    return [(source, t) for t in texts]
+def _parser_inputs(rows: dict[str, Any], source: str) -> list[tuple[str, str, str]]:
+    """(source, text, field) for the parser; candidate strings carry their report field
+    ([field, text] pairs; plain strings from older cached payloads)."""
+    items = [(source, str(t), name) for name in _SANDBOX_TEXT_FIELDS for t in rows.get(name) or []]
+    items += [(source, str(t), "registry_keys_set") for t in rows.get("registry_keys_set") or []]
+    for entry in rows.get("candidate_strings") or []:
+        field, text = (entry[0], entry[1]) if isinstance(entry, (list, tuple)) and len(entry) == 2 else ("", entry)
+        items.append((source, str(text), str(field)))
+    return items
 
 
 def _complete(configs: list[dict[str, Any]]) -> bool:
@@ -256,16 +260,21 @@ def _is_mesh_agent(payload: dict[str, Any]) -> bool:
     return any(_MESH_FILE_RE.search(str(f)) for f in fields if f)
 
 
-def _infer(configs: list[dict[str, Any]], payload: dict[str, Any], blocks: list[dict[str, Any]]) -> None:
+def _infer(configs: list[dict[str, Any]], payload: dict[str, Any], blocks: list[dict[str, Any]],
+           warnings: list[str]) -> None:
     """Fill in servers the arguments don't name, from sandbox DNS + traffic; marked inferred."""
     candidates, basis = _server_candidates(blocks)
+    mesh = _is_mesh_agent(payload) and not any(c["tool"] == "meshcentral" and c.get("relay_host") for c in configs)
     if not candidates:
+        if mesh:
+            warnings.append("MeshCentral agent identified, but the sandboxes recorded no server lookup "
+                            "(the agent reads its server from the embedded .msh)")
         return
     for config in configs:
         if config["tool"] == "screenconnect" and not config.get("relay_host"):
             config["relay_candidates"] = candidates[:10]
             config["relay_candidates_basis"] = basis
-    if _is_mesh_agent(payload) and not any(c["tool"] == "meshcentral" and c.get("relay_host") for c in configs):
+    if mesh:
         record: dict[str, Any] = {"tool": "meshcentral", "inferred": True, "basis": basis}
         if len(candidates) == 1:
             record["server_host"] = candidates[0]
@@ -350,7 +359,7 @@ class VirusTotalToolsMixin:
         if summary.get("found"):
             view["sandboxes"] = sorted({str(v.get("sandbox")) for v in payload.get("sandbox_verdicts") or []
                                         if isinstance(v, dict) and v.get("sandbox")})
-        _infer(configs, payload, blocks)
+        _infer(configs, payload, blocks, warnings)
         for config in configs:
             host = config.get("relay_host") or config.get("server_host")
             etype = ent.classify(str(host or ""))

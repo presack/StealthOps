@@ -217,17 +217,23 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         line"; Windows Update / OCSP / connectivity-check hosts tagged noise=sandbox_background),
         plus `remote_access`: agent configs parsed from command lines and service names —
         ScreenConnect relay_host/relay_port/session_id, instance_key_sha256 (SHA-256 of the
-        URL-decoded k= value) and instance_thumbprint (from "ScreenConnect Client (<hex>)");
+        DECODED key bytes: URL-decoded until stable, base64-decoded, cut to the PUBLICKEYBLOB's
+        length; a key the sandbox cut gives instance_key_truncated and no hash) and
+        instance_thumbprint (from "ScreenConnect Client (<hex>)" in any name or path; records
+        with one thumbprint are one instance, differing values in <field>_variants);
         MeshCentral server_url/server_id; TacticalRMM api_url/client_id/site_id. Enrollment
         secrets (k=, --auth, MeshID) are shown only as hashes, also inside command lines. The
         summary drops data, so when it doesn't identify the instance (no ScreenConnect record with
         relay AND thumbprint, no other tool's server) the per-sandbox reports are fetched too (a
         third call, cached); behaviour="full" always fetches them. Every string field is searched
         (registry keys, file paths, process trees, highlighted text); each config lists its
-        `sources` (summary / sandbox:<name>). A thumbprint with no h= anywhere is a partial record
+        `sources` (summary / sandbox:<name>) and up to 3 masked `evidence` lines with their field.
+        A thumbprint with no h= anywhere is a partial record
         (relay_host null) with `relay_candidates`: non-background hosts the sandbox resolved and
         sent traffic to. MeshAgent files (name/product/YARA) get an `inferred: true` meshcentral
-        record with server_host (one candidate) or server_candidates. github.com download hosts are
+        record with server_host (one candidate) or server_candidates, or a warning when the
+        sandboxes saw no server lookup. IPs on the known-noise list (`ip <address|CIDR>` lines)
+        are tagged known_noise_ip. github.com download hosts are
         tagged shared_infrastructure (their URLs are not)."""
         return await call(service.vt_file, file_hash, defang=defang, fresh=fresh, behaviour=behaviour)
 

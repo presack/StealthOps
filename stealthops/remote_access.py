@@ -5,9 +5,13 @@ show how an installer starts its agent; the arguments say which server the agent
 belongs to.  `parse(texts)` returns one config per tool instance found:
 
 - ScreenConnect / ConnectWise Control: relay host `h=`, port `p=`, session `s=`, and
-  the instance public key `k=` as a SHA-256 (of the URL-decoded value as text, so two
-  samples compare equal), plus the 16-hex instance thumbprint from the
-  `ScreenConnect Client (<thumbprint>)` service/folder name.
+  the instance public key `k=` as `instance_key_sha256`: the SHA-256 of the DECODED key
+  bytes (URL-decoded until stable, non-base64 characters dropped, base64-decoded, cut to
+  the PUBLICKEYBLOB's declared length 20 + bitlen/8).  Sandboxes double-encode and cut
+  the value; a cut key gives `instance_key_truncated: true` and no hash (never an
+  identity).  The 16-hex instance thumbprint comes from `ScreenConnect Client
+  (<thumbprint>)` in any service name, folder or registry path.  Records with the same
+  thumbprint are one instance: differing values go to `<field>_variants`.
 - MeshCentral: `MeshServer` URL and `ServerID` (the server certificate hash, public);
   `MeshID` is an enrollment value: hashed.
 - TacticalRMM: `--api` URL, `--client-id`, `--site-id`, `--agent-type`; `--auth` is an
@@ -19,6 +23,7 @@ belongs to.  `parse(texts)` returns one config per tool instance found:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 from typing import Any, Iterable
@@ -52,10 +57,51 @@ def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def canonical_key(value: str) -> tuple[bytes | None, dict[str, Any]]:
+    """(complete key bytes or None, fields) for a ScreenConnect k= value."""
+    text = str(value or "")
+    for _ in range(5):
+        decoded = unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    text = re.sub(r"[^A-Za-z0-9+/=]", "", text.replace(" ", "+"))  # parse_qs turns '+' into ' '
+    core = text.rstrip("=")
+    try:
+        data = base64.b64decode(core + "=" * (-len(core) % 4), validate=True)
+    except ValueError:
+        return None, {"instance_key_truncated": True}
+    if len(data) >= 16 and data[0] == 0x06 and data[8:12] == b"RSA1":
+        bits = int.from_bytes(data[12:16], "little")
+        need = 20 + bits // 8
+        if len(data) < need:
+            return None, {"instance_key_truncated": True}
+        return data[:need], {"instance_key_bits": bits}
+    if not data:
+        return None, {"instance_key_truncated": True}
+    return data, {"instance_key_format": "unknown (not a PUBLICKEYBLOB)"}
+
+
+def _key_fields(value: str) -> dict[str, Any]:
+    data, fields = canonical_key(value)
+    if data is not None:
+        fields = {"instance_key_sha256": hashlib.sha256(data).hexdigest(), **fields}
+    return fields
+
+
+def _mask_value(match: re.Match[str], key: bool) -> str:
+    value = unquote(match.group(0).strip(chr(34)))
+    if key:
+        fields = _key_fields(value)
+        return f"[key sha256:{fields['instance_key_sha256'][:16]}]" if "instance_key_sha256" in fields \
+            else "[key, cut by the sandbox]"
+    return f"[sha256:{sha256_text(value)[:16]}]"
+
+
 def mask(text: str) -> str:
     out = str(text or "")
-    for pattern in _MASK_RES:
-        out = pattern.sub(lambda m: f"[sha256:{sha256_text(unquote(m.group(0).strip(chr(34))))[:16]}]", out)
+    for index, pattern in enumerate(_MASK_RES):
+        out = pattern.sub(lambda m, key=index == 0: _mask_value(m, key), out)
     return out
 
 
@@ -89,7 +135,7 @@ def _screenconnect(text: str) -> dict[str, Any] | None:
     if config.get("e"):
         out["session_type"] = config["e"]
     if config.get("k"):
-        out["instance_key_sha256"] = sha256_text(config["k"])  # parse_qs already URL-decoded it
+        out.update(_key_fields(config["k"]))
     if thumb:
         out["instance_thumbprint"] = thumb.group(1).lower()
     return out
@@ -134,14 +180,44 @@ _IDENTITY = ("relay_host", "instance_key_sha256", "instance_thumbprint", "sessio
              "api_url")
 
 
-def parse(texts: Iterable[str | tuple[str, str]]) -> list[dict[str, Any]]:
+_EVIDENCE_CAP = 3
+_EVIDENCE_LEN = 300
+
+
+def _absorb(target: dict[str, Any], config: dict[str, Any]) -> None:
+    """Merge a record of the same instance: differing values go to <field>_variants."""
+    for key, value in config.items():
+        if key in ("tool", "sources", "evidence"):
+            continue
+        if target.get(key) in (None, value):
+            target[key] = value
+        else:
+            variants = target.setdefault(f"{key}_variants", [])
+            if value not in variants:
+                variants.append(value)
+    for source in config.get("sources") or []:
+        if source not in target.setdefault("sources", []):
+            target["sources"].append(source)
+    for item in config.get("evidence") or []:
+        if item not in target.setdefault("evidence", []) and len(target["evidence"]) < _EVIDENCE_CAP:
+            target["evidence"].append(item)
+    if target.get("instance_key_sha256"):
+        target.pop("instance_key_truncated", None)
+
+
+def parse(texts: Iterable[str | tuple[str, str] | tuple[str, str, str]]) -> list[dict[str, Any]]:
     """Configs found in command lines, service names, registry keys, file paths, ...  Items are
-    strings or (source, string) pairs; records of one tool merge unless a field clashes and list
-    their `sources`.  A ScreenConnect thumbprint with no h= anywhere stays a partial record with
+    strings, (source, string) or (source, string, field).  Records of one tool merge when they
+    share an identity value and clash on nothing; ScreenConnect records with the same thumbprint
+    always merge (differing values -> <field>_variants).  Each record lists its `sources` and up
+    to 3 masked `evidence` lines.  A thumbprint with no h= anywhere stays a partial record with
     relay_host None."""
     results: list[dict[str, Any]] = []
     for item in texts:
-        source, text = item if isinstance(item, tuple) else ("", item)
+        if isinstance(item, tuple):
+            source, text, field = (tuple(item) + ("",))[:3]
+        else:
+            source, text, field = "", item, ""
         text = str(text or "")
         if not text:
             continue
@@ -150,33 +226,53 @@ def parse(texts: Iterable[str | tuple[str, str]]) -> list[dict[str, Any]]:
             if not config:
                 continue
             config = {k: v for k, v in config.items() if v is not None}
+            if source:
+                config["sources"] = [source]
+            line = mask(text)
+            config["evidence"] = [{k: v for k, v in (("source", source), ("field", field),
+                                                     ("text", line if len(line) <= _EVIDENCE_LEN
+                                                      else line[:_EVIDENCE_LEN] + "…")) if v}]
             target = None
             for existing in results:
-                # merge only records that share an identifying value and clash on nothing; the
-                # unambiguous thumbprint-only case is folded in below
-                if (existing["tool"] == config["tool"]
-                        and any(existing.get(k) == config.get(k) for k in _IDENTITY if config.get(k))
-                        and not any(existing.get(k) not in (None, v) for k, v in config.items() if k != "tool")):
+                if existing["tool"] != config["tool"]:
+                    continue
+                thumb = config.get("instance_thumbprint")
+                if thumb and existing.get("instance_thumbprint") == thumb:
+                    target = existing
+                    break
+                # otherwise merge only records that share an identity value and clash on nothing;
+                # the unambiguous thumbprint-only case is folded in below
+                if (any(existing.get(k) == config.get(k) for k in _IDENTITY if config.get(k))
+                        and not any(existing.get(k) not in (None, v) for k, v in config.items()
+                                    if k not in ("tool", "sources", "evidence"))):
                     target = existing
                     break
             if target is None:
-                target = {"tool": config["tool"], "sources": []}
-                results.append(target)
-            target.update(config)
-            if source and source not in target["sources"]:
-                target["sources"].append(source)
-    # a thumbprint-only record folds into the one ScreenConnect config that has no thumbprint yet
-    thumb_only = [r for r in results if r["tool"] == "screenconnect" and set(r) <= {"tool", "sources",
-                                                                                   "instance_thumbprint"}]
+                results.append({"tool": config["tool"]})
+                target = results[-1]
+            _absorb(target, config)
+    # a thumbprint-only record folds into the ONE ScreenConnect config that has no thumbprint yet
+    meta = {"tool", "sources", "evidence", "instance_thumbprint"}
+    thumb_only = [r for r in results if r["tool"] == "screenconnect" and set(r) <= meta]
     open_configs = [r for r in results if r["tool"] == "screenconnect" and r not in thumb_only
                     and "instance_thumbprint" not in r]
     if len(thumb_only) == 1 and len(open_configs) == 1:
-        open_configs[0]["instance_thumbprint"] = thumb_only[0]["instance_thumbprint"]
-        open_configs[0]["sources"] += [s for s in thumb_only[0]["sources"] if s not in open_configs[0]["sources"]]
+        _absorb(open_configs[0], thumb_only[0])
         results.remove(thumb_only[0])
+    # records that gained the same thumbprint along the way are one instance
+    merged: list[dict[str, Any]] = []
     for record in results:
+        twin = next((m for m in merged if m["tool"] == "screenconnect" == record["tool"]
+                     and record.get("instance_thumbprint")
+                     and m.get("instance_thumbprint") == record["instance_thumbprint"]), None)
+        if twin is None:
+            merged.append(record)
+        else:
+            _absorb(twin, record)
+    for record in merged:
         if record["tool"] == "screenconnect":
             record.setdefault("relay_host", None)
-        if not record["sources"]:
-            del record["sources"]
-    return results
+        for key in ("sources", "evidence"):
+            if not record.get(key):
+                record.pop(key, None)
+    return merged

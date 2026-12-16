@@ -4,6 +4,7 @@
 # Format: one entry per line, "<kind> <value>  # reason" (a bare name = "domain <name>")
 #   domain  <registrable domain or suffix>   matches it and every subdomain
 #   label   <regex>                          matches the first label of any name
+#   ip      <address or CIDR>                matches IP entities (a bare address works too)
 #
 # Add your own entries in known_noise.txt in the StealthOps key folder
 # (%LOCALAPPDATA%\StealthOps\ or ~/.config/stealthops/); they are merged in.

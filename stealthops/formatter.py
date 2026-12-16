@@ -801,14 +801,18 @@ def _vt_behaviour_lines(data: dict[str, Any], configs: Any, full: bool) -> list[
     if data.get("sandboxes"):
         out.append(f"- sandboxes with a verdict: {', '.join(data['sandboxes'])}")
     for config in configs or []:
-        fields = ", ".join(f"{k} {', '.join(v) if isinstance(v, list) else v}" for k, v in config.items()
-                           if k not in ("tool", "sources", "inferred") and v not in (None, "", []))
+        fields = ", ".join(f"{k} {', '.join(map(str, v)) if isinstance(v, list) else v}"
+                           for k, v in config.items()
+                           if k not in ("tool", "sources", "inferred", "evidence") and v not in (None, "", []))
         inferred = " (INFERRED)" if config.get("inferred") else ""
         out.append(f"- REMOTE ACCESS {config.get('tool')}{inferred}: {fields}")
         if config.get("relay_host", "") is None and not config.get("relay_candidates"):
             out.append("    relay not found in sandbox data")
         if config.get("sources"):
             out.append(f"    from: {', '.join(config['sources'])}")
+        for item in config.get("evidence") or []:
+            where = "/".join(x for x in (item.get("source"), item.get("field")) if x)
+            out.append(f"    evidence{f' [{where}]' if where else ''}: {item.get('text')}")
     reports = data.get("sandbox_reports") or {}
     if reports.get("fetched"):
         out.append(f"- per-sandbox reports: {', '.join(reports.get('sandboxes') or []) or 'none'}"
