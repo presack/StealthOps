@@ -145,5 +145,12 @@ def analyze(host: str) -> SuffixInfo:
     return SuffixInfo(name, icann_suffix, icann_registrable, private_suffix, private_registrable)
 
 
+def has_known_suffix(host: str) -> bool:
+    """True when the host ends in a public suffix from the ICANN section (not merely 'some last label')."""
+    labels = [label for label in str(host or "").strip(".").lower().split(".") if label]
+    n = _suffix_len(labels, _load()[0]) if len(labels) >= 2 else 0
+    return 0 < n < len(labels)
+
+
 def registration_domain(host: str) -> str | None:
     return analyze(host).registration_domain

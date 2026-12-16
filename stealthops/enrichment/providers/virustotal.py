@@ -95,11 +95,16 @@ RELATIONSHIPS: dict[str, dict[str, str]] = {
         "communicating_files": "file that contacts this domain when run",
         "downloaded_files": "file downloaded from this domain",
         "referrer_files": "file that contains this domain",
+        # Passive DNS (not in the defaults: busy names page for a long time on a 4/min key).
+        "resolutions": "IP this domain resolved to (VirusTotal passive DNS)",
+        "subdomains": "subdomain of this domain seen by VirusTotal",
     },
     "ip": {
         "communicating_files": "file that contacts this IP when run",
         "downloaded_files": "file downloaded from this IP",
         "referrer_files": "file that contains this IP",
+        # "reverse IP" in the label lets noise.tag_entities flag these as shared infrastructure.
+        "resolutions": "domain that resolved to this IP (VirusTotal passive DNS, reverse IP)",
     },
     "file": {
         "contacted_domains": "domain contacted by this file in a sandbox",
@@ -169,6 +174,21 @@ def _relation_item(obj: dict[str, Any]) -> dict[str, Any]:
     elif kind == "ip_address":
         item.update({"ip": oid, "as_owner": attrs.get("as_owner"), "asn": attrs.get("asn"),
                      "country": attrs.get("country"), "link": f"{_GUI}/ip-address/{oid}"})
+    elif kind == "resolution":
+        # One observation: VT stores only the date it last saw the pair, not a first/last range.
+        host_stats = attrs.get("host_name_last_analysis_stats")
+        ip_stats = attrs.get("ip_address_last_analysis_stats")
+        item.update({
+            "domain": str(attrs.get("host_name") or "").rstrip(".").lower() or None,
+            "ip": attrs.get("ip_address"),
+            "last_resolved": _ts(attrs.get("date")),
+            "resolver": attrs.get("resolver"),
+            "domain_detections": _detections({"last_analysis_stats": host_stats})["detections"]
+            if isinstance(host_stats, dict) else None,
+            "ip_detections": _detections({"last_analysis_stats": ip_stats})["detections"]
+            if isinstance(ip_stats, dict) else None,
+        })
+        return item
     elif kind == "url":
         item.update({"url": attrs.get("url") or (obj.get("context_attributes") or {}).get("url"),
                      "last_final_url": attrs.get("last_final_url"), "title": attrs.get("title"),
@@ -222,6 +242,125 @@ def relations(target: str, relationship: str, key: str, limit: int = 10, cursor:
         "detected_in_page": sum(1 for i in items if i.get("malicious")),
         "items": items,
     }
+
+
+# ---------------------------------------------------------------------------
+# File report: GET /files/{hash} (one call, public API).
+# ---------------------------------------------------------------------------
+_TEXT_CAP = 300
+_SIGNATURE_FIELDS = ("verified", "product", "description", "original name", "internal name", "file version",
+                     "copyright", "signing date", "comments")
+_SIGNER_FIELDS = ("name", "status", "valid from", "valid to", "thumbprint", "serial number", "cert issuer")
+_PE_FIELDS = ("imphash", "rich_pe_header_hash", "machine_type", "entry_point", "timestamp")
+# Installer metadata keys are not documented for every file type; pass through whatever VT has.
+_INSTALLER_KEY_RE = re.compile(r"(?i)msi|ole|installer")
+
+
+def _text(value: Any) -> Any:
+    if isinstance(value, str):
+        return value if len(value) <= _TEXT_CAP else value[:_TEXT_CAP] + "…"
+    return value
+
+
+def _flat(value: Any, depth: int = 0) -> Any:
+    """Bounded copy of a metadata block (dicts ≤60 keys, lists ≤30 items, strings ≤300 chars)."""
+    if depth > 3:
+        return None
+    if isinstance(value, dict):
+        return {str(k): _flat(v, depth + 1) for k, v in list(value.items())[:60]}
+    if isinstance(value, list):
+        return [_flat(v, depth + 1) for v in value[:30]]
+    return _text(value)
+
+
+def _signature(info: Any) -> dict[str, Any] | None:
+    if not isinstance(info, dict) or not info:
+        return None
+    out: dict[str, Any] = {k: _text(info[k]) for k in _SIGNATURE_FIELDS if info.get(k) not in (None, "")}
+    if info.get("signers"):
+        out["signers"] = _text(info["signers"])
+    details = info.get("signers details")
+    if isinstance(details, list):
+        out["signers_details"] = [{k: _text(d.get(k)) for k in _SIGNER_FIELDS if d.get(k) not in (None, "")}
+                                  for d in details[:6] if isinstance(d, dict)]
+    return out or None
+
+
+def file_report(file_hash: str, key: str) -> dict[str, Any]:
+    """Normalized VirusTotal file object for an MD5 / SHA-1 / SHA-256."""
+    value = str(file_hash or "").strip().lower()
+    if not HASH_RE.match(value):
+        return {"source": "virustotal", "error": "invalid_hash: give an MD5, SHA-1 or SHA-256"}
+    try:
+        response = requests.get(f"{_API}/files/{value}", headers={"x-apikey": key}, timeout=RELATION_TIMEOUT)
+    except requests.RequestException as exc:
+        return {"source": "virustotal", "error": f"virustotal: {type(exc).__name__}"}
+    if response.status_code == 404:
+        return {"source": "virustotal", "error": "not_found: VirusTotal has no file with this hash", "found": False}
+    if response.status_code >= 400:
+        return {"source": "virustotal", "error": short_http_error(response)}
+    obj = (response.json() or {}).get("data") or {}
+    attrs = obj.get("attributes") if isinstance(obj.get("attributes"), dict) else {}
+    sha256 = attrs.get("sha256") or obj.get("id") or value
+    ptc = attrs.get("popular_threat_classification") if isinstance(attrs.get("popular_threat_classification"), dict) else {}
+    pe = attrs.get("pe_info") if isinstance(attrs.get("pe_info"), dict) else {}
+    names = [str(n) for n in attrs.get("names") or [] if n]
+    out: dict[str, Any] = {
+        "source": "virustotal",
+        "target_type": "file",
+        "found": True,
+        "sha256": sha256,
+        "sha1": attrs.get("sha1"),
+        "md5": attrs.get("md5"),
+        "size": attrs.get("size"),
+        "file_type": attrs.get("type_description"),
+        "type_tag": attrs.get("type_tag"),
+        "magic": _text(attrs.get("magic")),
+        "meaningful_name": attrs.get("meaningful_name"),
+        "names": [_text(n) for n in names[:25]],
+        "names_total": len(names),
+        "tags": list(attrs.get("tags") or [])[:20],
+        "reputation": attrs.get("reputation"),
+        "times_submitted": attrs.get("times_submitted"),
+        "unique_sources": attrs.get("unique_sources"),
+        "first_submission": _ts(attrs.get("first_submission_date")),
+        "last_submission": _ts(attrs.get("last_submission_date")),
+        "first_seen_itw": _ts(attrs.get("first_seen_itw_date")),
+        "last_analysis": _ts(attrs.get("last_analysis_date")),
+        "last_analysis_stats": attrs.get("last_analysis_stats") or {},
+        **_detections(attrs),
+        "threat_label": ptc.get("suggested_threat_label"),
+        "threat_categories": [c.get("value") for c in ptc.get("popular_threat_category") or []
+                              if isinstance(c, dict)][:5],
+        "threat_names": [c.get("value") for c in ptc.get("popular_threat_name") or [] if isinstance(c, dict)][:5],
+        "malicious_or_suspicious_findings": _detection_findings(attrs.get("last_analysis_results") or {}, limit=15),
+        "downloadable": attrs.get("downloadable"),
+        "link": f"{_GUI}/file/{sha256}",
+    }
+    pe_out = {k: pe.get(k) for k in _PE_FIELDS if pe.get(k) not in (None, "")}
+    if pe_out.get("timestamp"):
+        pe_out["compiled"] = _ts(pe_out.pop("timestamp"))
+    if isinstance(pe.get("sections"), list):
+        pe_out["section_count"] = len(pe["sections"])
+    if pe_out:
+        out["pe_info"] = pe_out
+    signature = _signature(attrs.get("signature_info"))
+    if signature:
+        out["signature"] = signature
+    if isinstance(attrs.get("exiftool"), dict) and attrs["exiftool"]:
+        out["exiftool"] = _flat(attrs["exiftool"])
+    installer = {k: _flat(v) for k, v in attrs.items() if _INSTALLER_KEY_RE.search(k) and v}
+    if installer:
+        out["installer_info"] = installer
+    yara = [r.get("rule_name") for r in attrs.get("crowdsourced_yara_results") or [] if isinstance(r, dict)]
+    if yara:
+        out["yara_rules"] = sorted({str(r) for r in yara if r})[:15]
+    verdicts = attrs.get("sandbox_verdicts")
+    if isinstance(verdicts, dict) and verdicts:
+        out["sandbox_verdicts"] = [
+            {"sandbox": name, "category": v.get("category"), "malware_names": list(v.get("malware_names") or [])[:5]}
+            for name, v in list(verdicts.items())[:10] if isinstance(v, dict)]
+    return {k: v for k, v in out.items() if v not in (None, "", [], {})} | {"found": True}
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-"""StealthService mixin: VirusTotal relationships and sample downloads.
+"""StealthService mixin: VirusTotal relationships, file reports and sample downloads.
 
 Methods move here unchanged from the old single-file service.py; the class is
 assembled in stealthops/service/__init__.py.
@@ -7,6 +7,7 @@ assembled in stealthops/service/__init__.py.
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any, Callable
 
 from stealthops import budget, cache, entities as ent, evidence, noise
@@ -19,6 +20,61 @@ from stealthops.service._common import (
     _VT_BUDGET_HINT,
     _iso,
 )
+
+
+# Hosts named in file metadata (exiftool, installer properties, version-info strings).  Signer
+# certificate blocks are skipped: their CA URLs are the same on every signed file.
+_HOST_RE = re.compile(r"(?i)(?<![\w@.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24})(?![\w-]|\.\w)")
+# Last labels that are also common file extensions (setup.zip, Client.app, run.sh).
+_EXTENSION_TLDS = {"zip", "mov", "app", "sh", "py", "pl", "rs", "md", "cs", "ps", "so", "do", "bat", "exe", "dll",
+                   "msi", "sys", "dat", "ini", "cfg", "log"}
+_PRODUCT_NAMES = {"asp.net", "vb.net", "ado.net", "node.js", "vue.js"}
+_METADATA_SOURCES = ("exiftool", "installer_info", "signature")
+_SIGNER_KEYS = {"signers", "signers_details", "copyright"}
+
+
+def _metadata_strings(payload: dict[str, Any]) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+
+    def walk(path: str, value: Any) -> None:
+        if isinstance(value, dict):
+            for k, v in value.items():
+                if path.startswith("signature") and k in _SIGNER_KEYS:
+                    continue
+                walk(f"{path}.{k}", v)
+        elif isinstance(value, list):
+            for v in value:
+                walk(path, v)
+        elif isinstance(value, str) and value:
+            out.append((path, value))
+
+    for name in _METADATA_SOURCES:
+        walk(name, payload.get(name))
+    return out
+
+
+def _metadata_entities(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    from stealthops import extract, psl
+    found: list[dict[str, Any]] = []
+    for path, text in _metadata_strings(payload):
+        relation = f"named in file metadata ({path})"
+        hits = extract.find_indicators(text)
+        for url in hits["urls"]:
+            found.append(ent._entity("url", url, "virustotal", relation))
+        for ip in hits["ips"]:
+            found.append(ent._entity("ip", ip, "virustotal", relation))
+        for email in hits["emails"]:
+            found.append(ent._entity("email", email, "virustotal", relation))
+        emails = " ".join(hits["emails"])
+        for host in _HOST_RE.findall(text):
+            host = host.lower().rstrip(".")
+            last = host.rsplit(".", 1)[-1]
+            if last in _EXTENSION_TLDS or host in _PRODUCT_NAMES:
+                continue
+            if host in emails or not psl.has_known_suffix(host):
+                continue
+            found.append(ent._entity("domain", host, "virustotal", relation))
+    return found
 
 
 class VirusTotalToolsMixin:
@@ -79,6 +135,16 @@ class VirusTotalToolsMixin:
                     continue
                 relation = payload.get("relation") or rel
                 for item in payload.get("items") or []:
+                    if item.get("type") == "resolution":
+                        # The other side of the pair; VT keeps one date per pair (last resolved).
+                        other = item.get("ip") if kind == "domain" else item.get("domain")
+                        etype = ent.classify(str(other or ""))
+                        if etype:
+                            gui = "ip-address" if etype == "ip" else "domain"
+                            item["link"] = f"https://www.virustotal.com/gui/{gui}/{other}"
+                            found.append(ent._entity(etype, str(other), "virustotal", relation, link=item["link"],
+                                                     last_seen=item.get("last_resolved")))
+                        continue
                     value = item.get("sha256") or item.get("domain") or item.get("ip") or item.get("url")
                     etype = ent.classify(str(value or ""))
                     if not etype:
@@ -90,13 +156,61 @@ class VirusTotalToolsMixin:
                 elif payload.get("next_cursor"):
                     warnings.append(f"{rel}: {payload.get('total')} in total; call with relationships=[{rel!r}] "
                                     f"and the cursor in its data to page")
-            if kind == "ip" and noise.cdn_for_ip(normalized, None, None):
-                warnings.append("CDN address: files that contact it say little about any one site behind it")
+            cdn = kind == "ip" and noise.cdn_for_ip(normalized, None, None)
+            if cdn:
+                warnings.append("CDN address: files that contact it, and names that resolve to it, say little "
+                                "about any one site behind it")
+            entities = noise.tag_entities(ent.dedupe(found), normalized if kind == "domain" else "",
+                                          {"shared_infrastructure": bool(cdn)})
             return self._envelope("vt_relations", normalized, target_type=kind, results=results,
-                                  entities=ent.dedupe(found), warnings=warnings, defang=defang,
+                                  entities=entities, warnings=warnings, defang=defang,
                                   quota={"virustotal": budget.snapshot("virustotal")}, cap=MAX_LIST_CAP,
                                   result_cap=size)
         return self._safe("vt_relations", target, run)
+
+    def vt_file(self, file_hash: str, defang: bool = False, fresh: bool = False) -> dict[str, Any]:
+        """VirusTotal file report for an MD5 / SHA-1 / SHA-256: detections, names, submission dates,
+        PE (imphash), signer, exiftool / installer metadata, plus entities for hosts named in that
+        metadata.  One VT call (shared budget), cached under vt:file."""
+        def run() -> dict[str, Any]:
+            from stealthops.enrichment.providers import virustotal as vt
+            self._refresh_keys()
+            value = refang(str(file_hash or "").strip()).lower()
+            if not vt.HASH_RE.match(value):
+                return self._envelope("vt_file", file_hash, error="invalid_hash: give an MD5, SHA-1 or SHA-256")
+            reason = self._skip_reason("virustotal", "domain")
+            if reason:
+                return self._envelope("vt_file", value, target_type="file", error=reason)
+            hit = None if fresh else cache.get(value, "vt:file")
+            cached_at = None
+            if hit:
+                payload, fetched = hit
+                cached_at = _iso(fetched)
+            else:
+                payload = redact_obj(self._vt_call(lambda key: vt.file_report(value, key)), self._secrets())
+                if not payload.get("error"):
+                    cache.put(value, "vt:file", payload)
+            error = payload.get("error")
+            warnings: list[str] = []
+            if error == "budget_exhausted":
+                warnings.append(_VT_BUDGET_HINT)
+            found: list[dict[str, Any]] = []
+            if not error:
+                sha = str(payload.get("sha256") or value)
+                found.append(ent._entity("hash", sha, "virustotal", "file report", link=payload.get("link"),
+                                         first_seen=payload.get("first_submission"),
+                                         last_seen=payload.get("last_submission")))
+                found.extend(_metadata_entities(payload))
+                if payload.get("installer_info") is None and str(payload.get("type_tag") or "").lower() == "msi":
+                    warnings.append("no MSI property data in VirusTotal's file object: hosts the installer "
+                                    "connects to show up in vt_relations contacted_domains / contacted_ips")
+            entities = noise.tag_entities(ent.dedupe(found), "", {})
+            return self._envelope("vt_file", value, target_type="file",
+                                  results={"virustotal": {"ok": not error, "class": "passive-third-party",
+                                                          "cached_at": cached_at, "data": payload, "error": error}},
+                                  entities=entities, warnings=warnings or None, defang=defang, error=error,
+                                  quota={"virustotal": budget.snapshot("virustotal")}, result_cap=25)
+        return self._safe("vt_file", file_hash, run)
 
     def vt_download(self, file_hash: str, max_bytes: int = VT_DOWNLOAD_DEFAULT_BYTES) -> dict[str, Any]:
         """Download a sample from VirusTotal into the evidence store (never returned, never executed).

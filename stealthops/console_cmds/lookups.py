@@ -5,6 +5,7 @@ Mixed into console.ConsoleSession; handlers take (raw, parts, cmd) and return No
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from stealthops import cache as _cache_module
@@ -13,6 +14,8 @@ from stealthops.core_ops import StealthQueryEngine
 from stealthops.enrichment import PROVIDER_ALIASES
 from stealthops.runner import execute_enrichment_only
 from stealthops.utils import refang
+
+_FILE_HASH_RE = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 
 class LookupCommandsMixin:
@@ -180,6 +183,12 @@ class LookupCommandsMixin:
                     print("")
                     return _HANDLED
                 vt_result = svc.vt_relations(vt_target, parts[2:] or None, limit=10)
+            elif cmd == "vtfile":
+                if len(parts) < 2:
+                    print("usage: vtfile <md5|sha1|sha256>")
+                    print("")
+                    return _HANDLED
+                vt_result = svc.vt_file(refang(parts[1]))
             else:
                 if len(parts) < 2:
                     print("usage: vtdl <md5|sha1|sha256>")
@@ -206,6 +215,8 @@ class LookupCommandsMixin:
 
     def _cmd_provider_shortcut(self, raw: str, parts: list[str], cmd: str) -> Any:
         provider_cmd = PROVIDER_ALIASES.get(cmd)
+        if provider_cmd == "virustotal" and len(parts) == 2 and _FILE_HASH_RE.match(refang(parts[1])):
+            return self._cmd_vtrel(raw, ["vtfile", parts[1]], "vtfile")  # vt <hash> = file report
         if provider_cmd:
             if len(parts) == 2:
                 target = refang(parts[1])
@@ -242,6 +253,8 @@ class LookupCommandsMixin:
             return _HANDLED
 
     def _cmd_target_query(self, raw: str, parts: list[str], cmd: str) -> Any:
+        if len(parts) == 1 and _FILE_HASH_RE.match(refang(raw)):
+            return self._cmd_vtrel(raw, ["vtfile", raw], "vtfile")  # a hash isn't a DNS name: file report
         shorthand_target = refang(raw)
         if shorthand_target != raw:
             print(f"→ Refanged: {shorthand_target}")

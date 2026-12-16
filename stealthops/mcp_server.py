@@ -36,7 +36,7 @@ SERVER_INSTRUCTIONS = """\
 StealthOps: privacy-hardened infrastructure OSINT (domains, IPs, URLs, ASNs).
 
 Rules this server enforces:
-- Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, reverse_lookup,
+- Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, vt_file, reverse_lookup,
   record_search, shodan_search, shodan_history, censys_search, censys_history, fingerprint_search, bulk_lookup, bulk_status, urlscan_result, ct_search,
   baseline_check,
   list_providers) use
@@ -185,7 +185,10 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
                            cursor: str | None = None, defang: bool = False, fresh: bool = False) -> dict[str, Any]:
         """VirusTotal relationships (passive, VirusTotal only). For a domain or IP: files that
         contact it when run (communicating_files), were downloaded from it (downloaded_files) or
-        contain it (referrer_files) — default all three. For a file hash (MD5/SHA-1/SHA-256):
+        contain it (referrer_files) — default all three. Passive DNS on request: `resolutions`
+        (domain -> IPs it resolved to; IP -> domains that resolved to it) and `subdomains`
+        (domain); each resolution has ONE date, `last_resolved` (entities get it as last_seen,
+        never first_seen); VT often has young names DNSDB lacks. For a file hash (MD5/SHA-1/SHA-256):
         contacted_domains, contacted_ips, itw_urls (default), plus contacted_urls, itw_domains,
         execution_parents, dropped_files; file relationships need a premium/GTI key. Each file
         has name, type, size, detections, threat label, first submission, `downloadable` and a
@@ -193,6 +196,20 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         cursor. Zero-detection referrer files of popular domains are usually noise."""
         return await call(service.vt_relations, target, relationships, limit=limit, cursor=cursor,
                           defang=defang, fresh=fresh)
+
+    @server.tool(annotations=passive)
+    async def vt_file(file_hash: str, defang: bool = False, fresh: bool = False) -> dict[str, Any]:
+        """VirusTotal file report (passive, VirusTotal only; one call from the shared VT budget,
+        cached). Give an MD5, SHA-1 or SHA-256. Returns detections (malicious/suspicious of
+        total, per-engine findings), threat label/categories, file names seen, first/last
+        submission, first seen in the wild, tags, PE info (imphash, compile time), signer
+        (verified, signers with thumbprint/serial), exiftool and any installer (MSI/OLE)
+        metadata VT stores, YARA rule names and sandbox verdicts. Entities: the hash, plus
+        URLs/IPs/domains/e-mails named in that metadata (relation says which field; signer
+        certificate fields are skipped). VT does not expose an MSI's Property table in every
+        case: for hosts the file connects to use vt_relations (contacted_domains/contacted_ips).
+        not_found means VT has never seen the hash."""
+        return await call(service.vt_file, file_hash, defang=defang, fresh=fresh)
 
     @server.tool(annotations=passive)
     async def reverse_lookup(kind: str, query: str, limit: int = 50, offset: int = 0,

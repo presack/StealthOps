@@ -128,6 +128,7 @@ class ConsoleSession(
         'status': '_cmd_status',
         'vtrel': '_cmd_vtrel',
         'vtdl': '_cmd_vtrel',
+        'vtfile': '_cmd_vtrel',
         'm365': '_cmd_m365',
         'query': '_cmd_query',
         'mode': '_cmd_mode',

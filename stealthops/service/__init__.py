@@ -39,6 +39,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
@@ -97,6 +98,9 @@ from stealthops.service.shodan_tools import ShodanToolsMixin
 from stealthops.service.censys_tools import CensysToolsMixin
 from stealthops.service.vt_tools import VirusTotalToolsMixin
 from stealthops.service.active_tools import ActiveToolsMixin
+
+# A bare MD5 / SHA-1 / SHA-256 (lookup refuses it: see vt_file).
+_HASH_RE = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 # Re-exports: `from stealthops.service import X` keeps working for the public constants
 # (STABLE_METHODS, SCHEMA_VERSION, ...) and the private helpers callers/tests reach for.
@@ -544,6 +548,11 @@ class StealthService(
             clean = refang(str(target or "").strip())
             if not clean:
                 return self._envelope(_tool, target, error="empty_target")
+            if _HASH_RE.match(clean):
+                # A bare hex hash would otherwise be classified as a domain and sent to DNS providers.
+                return self._envelope(_tool, clean.lower(), target_type="file",
+                                      error="file_hash: lookup takes IPs, domains, URLs and ASNs; use vt_file for a "
+                                            "file report or vt_relations for the hash's infrastructure")
             target_type, _ = classify_target(clean)
             warnings: list[str] = []
             names, skipped = self._resolve_providers(providers, target_type, warnings, _allowed)

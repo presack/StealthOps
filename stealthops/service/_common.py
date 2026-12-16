@@ -244,7 +244,7 @@ STABLE_METHODS = (
     "urlscan_search", "urlscan_result", "vt_relations", "reverse_lookup", "record_search", "ct_search",
     "shodan_search", "shodan_history", "censys_search", "censys_history", "censys_credits", "fingerprint_search", "bulk_lookup", "bulk_status", "baseline_check",
     "case_open", "case_close", "case_list", "case_show", "case_tag", "case_add", "export",
-    "evidence_list", "evidence_get", "active_fetch", "asset_hash", "vt_download",
+    "evidence_list", "evidence_get", "active_fetch", "asset_hash", "vt_download", "vt_file",
 )
 def _read_user_env(names: set[str]) -> dict[str, str]:
     """User-level environment variables as stored now (Windows: HKCU\\Environment), so a long-running

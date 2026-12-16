@@ -732,6 +732,59 @@ def format_shodan_scan(result: dict[str, Any], use_color: bool = False, full: bo
     return colorize_report("\n".join(lines), use_color)
 
 
+def _vt_file_lines(data: dict[str, Any], entities: list[dict[str, Any]], full: bool) -> list[str]:
+    """Body of a vt_file report (console)."""
+    out: list[str] = []
+    label = f"  {data['threat_label']}" if data.get("threat_label") else ""
+    out.append(f"- detections: {data.get('detections') or '-'}{label}")
+    out.append(f"- {data.get('file_type') or '?'}, {data.get('size') or '?'} B   sha256 {data.get('sha256')}")
+    if data.get("md5") or data.get("sha1"):
+        out.append(f"- md5 {data.get('md5') or '?'}  sha1 {data.get('sha1') or '?'}")
+    out.append(f"- first submitted {str(data.get('first_submission') or '?')[:10]}, "
+               f"last {str(data.get('last_submission') or '?')[:10]}"
+               + (f", first seen in the wild {str(data['first_seen_itw'])[:10]}" if data.get("first_seen_itw") else "")
+               + (f", {data['times_submitted']} submissions" if data.get("times_submitted") else ""))
+    names = data.get("names") or []
+    if names:
+        shown = names if full else names[:8]
+        more = f" (+{data.get('names_total', len(names)) - len(shown)} more)" if data.get("names_total", len(names)) > len(shown) else ""
+        out.append(f"- names: {', '.join(shown)}{more}")
+    if data.get("tags"):
+        out.append(f"- tags: {', '.join(data['tags'])}")
+    pe = data.get("pe_info") or {}
+    if pe:
+        out.append("- pe: " + ", ".join(f"{k} {v}" for k, v in pe.items()))
+    sig = data.get("signature") or {}
+    if sig:
+        signer = (sig.get("signers_details") or [{}])[0]
+        out.append(f"- signature: verified={sig.get('verified') or '?'}  signers: {sig.get('signers') or '?'}")
+        if signer.get("thumbprint"):
+            out.append(f"    first signer thumbprint {signer['thumbprint']}  serial {signer.get('serial number') or '?'}")
+        for key in ("product", "description", "original name", "file version"):
+            if sig.get(key):
+                out.append(f"    {key}: {sig[key]}")
+    for block in ("installer_info", "exiftool"):
+        meta = data.get(block)
+        if isinstance(meta, dict) and meta:
+            out.append(f"- {block}:")
+            items = list(meta.items())
+            for key, value in items if full else items[:20]:
+                out.append(f"    {key}: {value}")
+            if not full and len(items) > 20:
+                out.append(f"    ... {len(items) - 20} more (full)")
+    if data.get("yara_rules"):
+        out.append(f"- yara: {', '.join(data['yara_rules'])}")
+    for finding in (data.get("malicious_or_suspicious_findings") or [])[: None if full else 8]:
+        out.append(f"    {finding.get('engine')}: {finding.get('result') or finding.get('category')}")
+    hosts = [e for e in entities if e.get("type") != "hash"]
+    if hosts:
+        out.append("- named in metadata:")
+        for e in hosts:
+            out.append(f"    {e['type']:<6} {e['value']}  ({e.get('relation', '')})")
+    out.append(f"- {data.get('link')}")
+    return out
+
+
 def format_vt_relations(result: dict[str, Any], use_color: bool = False, full: bool = False) -> str:
     """Console rendering of a service.vt_relations / vt_download envelope."""
     lines = [f"=== VIRUSTOTAL {result.get('tool', '').upper().replace('_', ' ')} ===  [{result.get('target')}]"]
@@ -739,6 +792,10 @@ def format_vt_relations(result: dict[str, Any], use_color: bool = False, full: b
         lines.append(f"- error: {result['error']}")
     for rel, entry in (result.get("results") or {}).items():
         data = (entry or {}).get("data") or {}
+        if result.get("tool") == "vt_file":
+            if not entry.get("error"):
+                lines.extend(_vt_file_lines(data, result.get("entities") or [], full))
+            continue
         if result.get("tool") == "vt_download":
             if data.get("evidence"):
                 lines.append(f"- saved: {data['evidence'].get('body_path')}")
@@ -760,6 +817,11 @@ def format_vt_relations(result: dict[str, Any], use_color: bool = False, full: b
                 lines.append(f"  {det:>7} {item.get('sha256')} {item.get('name') or '?'} "
                              f"({item.get('file_type') or '?'}, {item.get('size') or '?'} B, "
                              f"first {str(item.get('first_submission') or '?')[:10]}){label}{dl}")
+            elif item.get("type") == "resolution":
+                other = item.get("ip") if data.get("target_kind") == "domain" else item.get("domain")
+                other_det = item.get("ip_detections") if data.get("target_kind") == "domain" else item.get("domain_detections")
+                lines.append(f"  {other_det or '-':>7} {other}  last resolved "
+                             f"{str(item.get('last_resolved') or '?')[:10]}")
             else:
                 value = item.get("domain") or item.get("ip") or item.get("url") or item.get("id")
                 extra = item.get("as_owner") or item.get("registrar") or ""

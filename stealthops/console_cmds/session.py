@@ -39,6 +39,7 @@ class SessionCommandsMixin:
         print("    providers                      provider status, keys, aliases, and session usage")
         print("    m365 [domain]                  Microsoft 365 tenant + Google Workspace check (free, no key)")
         print("    vtrel [target] [rel ...]       VirusTotal relationships (files <-> domains/IPs; hash pivots)")
+        print("    vtfile <hash>                  VirusTotal file report (detections, names, signer, metadata)")
         print("    vtdl <hash>                    Download a sample from VirusTotal to the evidence store (asks first)")
         print("")
         print(f"  {_h('Pivots')}  (passive, third-party only; budgets apply)")
