@@ -31,6 +31,15 @@ _MESH_RE = re.compile(r"(?i)\b(MeshServer|ServerID|MeshID|MeshName)\s*[=:]\s*\"?
 _TRMM_RE = re.compile(r"(?i)(?:^|\s)--?(api|client-id|site-id|agent-type|auth)(?:\s+|=)\"?([^\s\"']+)")
 _TRMM_HINT_RE = re.compile(r"(?i)tacticalrmm|tacticalagent|tactical\s*rmm|trmm")
 
+# cheap pre-filter for strings worth parsing (any field of a sandbox report)
+_CANDIDATE_RE = re.compile(r"(?i)screenconnect|connectwise|[?&]h=[^&\s]|meshserver|serverid=|meshid|meshagent|"
+                           r"tacticalrmm|tacticalagent|--api\b")
+
+
+def is_candidate(text: str) -> bool:
+    return bool(_CANDIDATE_RE.search(str(text or "")))
+
+
 # value patterns masked in displayed command lines
 _MASK_RES = (
     re.compile(r"(?<=[?&]k=)[^&\s\"']+"),                       # ScreenConnect instance key
@@ -121,10 +130,18 @@ def _tacticalrmm(text: str) -> dict[str, Any] | None:
     return {k: v for k, v in out.items() if v is not None}
 
 
-def parse(texts: Iterable[str]) -> list[dict[str, Any]]:
-    """Configs found in command lines / service names; records of one tool merge unless a field clashes."""
+_IDENTITY = ("relay_host", "instance_key_sha256", "instance_thumbprint", "session_id", "server_url", "server_id",
+             "api_url")
+
+
+def parse(texts: Iterable[str | tuple[str, str]]) -> list[dict[str, Any]]:
+    """Configs found in command lines, service names, registry keys, file paths, ...  Items are
+    strings or (source, string) pairs; records of one tool merge unless a field clashes and list
+    their `sources`.  A ScreenConnect thumbprint with no h= anywhere stays a partial record with
+    relay_host None."""
     results: list[dict[str, Any]] = []
-    for text in texts:
+    for item in texts:
+        source, text = item if isinstance(item, tuple) else ("", item)
         text = str(text or "")
         if not text:
             continue
@@ -132,23 +149,34 @@ def parse(texts: Iterable[str]) -> list[dict[str, Any]]:
             config = parser(text)
             if not config:
                 continue
-            merged = False
+            config = {k: v for k, v in config.items() if v is not None}
+            target = None
             for existing in results:
-                if existing["tool"] != config["tool"]:
-                    continue
-                clash = any(existing.get(k) not in (None, config[k]) for k in config if k != "tool")
-                if not clash:
-                    existing.update(config)
-                    merged = True
+                # merge only records that share an identifying value and clash on nothing; the
+                # unambiguous thumbprint-only case is folded in below
+                if (existing["tool"] == config["tool"]
+                        and any(existing.get(k) == config.get(k) for k in _IDENTITY if config.get(k))
+                        and not any(existing.get(k) not in (None, v) for k, v in config.items() if k != "tool")):
+                    target = existing
                     break
-            if not merged:
-                results.append(dict(config))
-    # a thumbprint-only record (service name) folds into the one ScreenConnect config when unambiguous
-    sc = [r for r in results if r["tool"] == "screenconnect"]
-    if len(sc) == 2 and sum(1 for r in sc if set(r) <= {"tool", "instance_thumbprint"}) == 1:
-        thumb_only = next(r for r in sc if set(r) <= {"tool", "instance_thumbprint"})
-        other = next(r for r in sc if r is not thumb_only)
-        if "instance_thumbprint" not in other:
-            other["instance_thumbprint"] = thumb_only["instance_thumbprint"]
-            results.remove(thumb_only)
+            if target is None:
+                target = {"tool": config["tool"], "sources": []}
+                results.append(target)
+            target.update(config)
+            if source and source not in target["sources"]:
+                target["sources"].append(source)
+    # a thumbprint-only record folds into the one ScreenConnect config that has no thumbprint yet
+    thumb_only = [r for r in results if r["tool"] == "screenconnect" and set(r) <= {"tool", "sources",
+                                                                                   "instance_thumbprint"}]
+    open_configs = [r for r in results if r["tool"] == "screenconnect" and r not in thumb_only
+                    and "instance_thumbprint" not in r]
+    if len(thumb_only) == 1 and len(open_configs) == 1:
+        open_configs[0]["instance_thumbprint"] = thumb_only[0]["instance_thumbprint"]
+        open_configs[0]["sources"] += [s for s in thumb_only[0]["sources"] if s not in open_configs[0]["sources"]]
+        results.remove(thumb_only[0])
+    for record in results:
+        if record["tool"] == "screenconnect":
+            record.setdefault("relay_host", None)
+        if not record["sources"]:
+            del record["sources"]
     return results

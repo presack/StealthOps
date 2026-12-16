@@ -400,3 +400,167 @@ class TestBehaviour:
                                   no_color=True, install_tor=False)
         assert console.run_console(args, FakeTor(up=False)) == 0
         assert seen == [True, False, True]
+
+
+# ---------------------------------------------------------------------------
+# v1.1.56: per-sandbox fallback, thumbprint in any field, MeshAgent inference, noise rules
+# ---------------------------------------------------------------------------
+SC_THUMB2 = "fedcba9876543210"
+SC_ARGS_NO_PATH = f'"?e=Access&y=Guest&h=relay.example.com&p=8041&s={SC_GUID}&k={SC_KEY}"'
+
+
+def _report(sandbox: str, **attrs) -> dict:  # noqa: ANN003
+    return {"type": "file_behaviour", "id": f"{SHA}_{sandbox}", "attributes": {"sandbox_name": sandbox, **attrs}}
+
+
+class _Responder:
+    def __init__(self, summary: dict, reports: list | None = None, file_extra: dict | None = None,
+                 reports_status: int = 200) -> None:
+        self.summary, self.reports, self.file_extra, self.reports_status = summary, reports or [], file_extra or {}, reports_status
+
+    def __call__(self, m, url, kw):  # noqa: ANN001, ANN204
+        path = url.split("?")[0]
+        if path.endswith("/behaviour_summary"):
+            return make_response(url, 200, {"data": self.summary})
+        if path.endswith("/behaviours"):
+            return make_response(url, self.reports_status, {"data": self.reports, "meta": {}})
+        return make_response(url, 200, _file_body(**self.file_extra))
+
+
+class TestParserV56:
+    def test_partial_record_and_any_path_form(self) -> None:
+        from stealthops import remote_access
+        configs = remote_access.parse([
+            f"%ProgramFiles(x86)%\\ScreenConnect Client ({SC_THUMB})\\ScreenConnect.WindowsClient.exe",
+            f"HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\ScreenConnect Client ({SC_THUMB})"])
+        assert configs == [{"tool": "screenconnect", "instance_thumbprint": SC_THUMB, "relay_host": None}]
+
+    def test_thumbprint_only_not_guessed_between_two_instances(self) -> None:
+        from stealthops import remote_access
+        other = SC_ARGS_NO_PATH.replace("relay.example.com", "relay2.example.com").replace(SC_GUID, "x")
+        configs = remote_access.parse([SC_ARGS_NO_PATH, other, f"ScreenConnect Client ({SC_THUMB})"])
+        assert len(configs) == 3 and not any(c.get("instance_thumbprint") and c.get("relay_host") for c in configs)
+
+    def test_sources(self) -> None:
+        from stealthops import remote_access
+        configs = remote_access.parse([("sandbox:A", f"ScreenConnect Client ({SC_THUMB})"),
+                                       ("sandbox:B", SC_ARGS_NO_PATH)])
+        assert configs[0]["sources"] == ["sandbox:B", "sandbox:A"] or configs[0]["sources"] == ["sandbox:A", "sandbox:B"]
+        assert configs[0]["relay_host"] == "relay.example.com" and configs[0]["instance_thumbprint"] == SC_THUMB
+
+
+class TestPerSandboxFallback:
+    def test_summary_gaps_filled_from_sandbox_reports(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        summary = {"registry_keys_set": [{"key": f"HKLM\\SYSTEM\\SafeBoot\\Network\\ScreenConnect Client ({SC_THUMB})"}],
+                   "dns_lookups": [{"hostname": "relay.example.com", "resolved_ips": [TARGET_IP]}]}
+        reports = [_report("SandboxA", command_executions=[f"ScreenConnect.ClientService.exe {SC_ARGS_NO_PATH}"]),
+                   _report("SandboxB", processes_tree=[{"name": "msiexec.exe", "children": [
+                       {"name": f"C:\\Program Files (x86)\\ScreenConnect Client ({SC_THUMB})\\x.exe"}]}])]
+        netjail.responder = _Responder(summary, reports)
+        out = svc_keyed.vt_file(SHA, behaviour=True)
+        assert [c.url.split("?")[0].rsplit("/", 1)[-1] for c in netjail.calls] == [SHA, "behaviour_summary", "behaviours"]
+        assert "limit=40" in netjail.calls[2].url
+        (config,) = out["remote_access"]
+        assert config["relay_host"] == "relay.example.com" and config["instance_thumbprint"] == SC_THUMB
+        assert config["relay_port"] == 8041 and "summary" in config["sources"] and "sandbox:SandboxA" in config["sources"]
+        reports_view = out["results"]["virustotal_behaviour"]["data"]["sandbox_reports"]
+        assert reports_view["fetched"] and reports_view["sandboxes"] == ["SandboxA", "SandboxB"]
+        assert "SandboxA" in reports_view["contributed_remote_access"]
+        dumped = json.dumps(out)
+        assert "syntheticKEY" not in dumped and "candidate_strings" not in dumped
+
+    def test_complete_summary_skips_reports_unless_full(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = _Responder(_behaviour_body()["data"], [_report("SandboxA", command_executions=["x"])])
+        svc_keyed.vt_file(SHA, behaviour=True)
+        assert len(netjail.calls) == 2
+        out = svc_keyed.vt_file(SHA, behaviour="full")
+        assert len(netjail.calls) == 3 and out["results"]["virustotal_behaviour"]["data"]["sandbox_reports"]["fetched"]
+        svc_keyed.vt_file(SHA, behaviour="full")
+        assert len(netjail.calls) == 3  # file, summary and reports all cached
+
+    def test_partial_record_gets_relay_candidates(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        summary = {"services_created": [f"ScreenConnect Client ({SC_THUMB2})"],
+                   "dns_lookups": [{"hostname": "relay.example.com", "resolved_ips": [TARGET_IP]},
+                                   {"hostname": "quiet.example.com", "resolved_ips": ["149.112.112.10"]},
+                                   {"hostname": "www.msn.com", "resolved_ips": ["1.0.0.1"]}],
+                   "ip_traffic": [{"destination_ip": TARGET_IP, "destination_port": 8041},
+                                  {"destination_ip": "1.0.0.1", "destination_port": 443}]}
+        netjail.responder = _Responder(summary, [])
+        out = svc_keyed.vt_file(SHA, behaviour=True)
+        (config,) = out["remote_access"]
+        assert config["relay_host"] is None and config["instance_thumbprint"] == SC_THUMB2
+        assert config["relay_candidates"] == ["relay.example.com"] and config["relay_candidates_basis"] == "sandbox DNS + traffic"
+
+    def test_reports_error_keeps_summary(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = _Responder({"services_created": [f"ScreenConnect Client ({SC_THUMB})"]}, reports_status=500)
+        out = svc_keyed.vt_file(SHA, behaviour=True)
+        assert out["remote_access"][0]["instance_thumbprint"] == SC_THUMB
+        assert out["results"]["virustotal_behaviour"]["data"]["sandbox_reports"]["fetched"] is False
+        assert any("per-sandbox reports" in w for w in out["warnings"])
+
+
+class TestMeshInference:
+    def _summary(self, extra_host: str | None = None) -> dict:
+        dns = [{"hostname": "mesh.example.com", "resolved_ips": [TARGET_IP]},
+               {"hostname": "ctldl.windowsupdate.com", "resolved_ips": ["1.0.0.1"]}]
+        traffic = [{"destination_ip": TARGET_IP, "destination_port": 443}, {"destination_ip": "1.0.0.1", "destination_port": 80}]
+        if extra_host:
+            dns.append({"hostname": extra_host, "resolved_ips": ["149.112.112.10"]})
+            traffic.append({"destination_ip": "149.112.112.10", "destination_port": 443})
+        return {"dns_lookups": dns, "ip_traffic": traffic}
+
+    def test_single_candidate(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = _Responder(self._summary(), [], file_extra={"meaningful_name": "MeshAgent.exe"})
+        out = svc_keyed.vt_file(SHA, behaviour=True)
+        assert out["remote_access"] == [{"tool": "meshcentral", "inferred": True, "basis": "sandbox DNS + traffic",
+                                         "server_host": "mesh.example.com"}]
+        relay = next(e for e in out["entities"] if e["value"] == "mesh.example.com")
+        assert "meshcentral relay (inferred from sandbox DNS + traffic)" in relay["relations"]
+
+    def test_two_candidates_and_yara_detection(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = _Responder(self._summary("other.example.com"), [],
+                                       file_extra={"crowdsourced_yara_results": [{"rule_name": "INDICATOR_RMM_MeshAgent"}]})
+        (config,) = svc_keyed.vt_file(SHA, behaviour=True)["remote_access"]
+        assert config["server_candidates"] == ["mesh.example.com", "other.example.com"] and "server_host" not in config
+
+    def test_not_a_mesh_file(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = _Responder(self._summary(), [])
+        assert svc_keyed.vt_file(SHA, behaviour=True)["remote_access"] == []
+
+
+class TestNoiseRulesV56:
+    def test_microsoft_cdn_names_and_github(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        summary = {
+            "dns_lookups": [{"hostname": "img-s-msn-com.akamaized.net", "resolved_ips": ["1.0.0.1"]},
+                            {"hostname": "bg.microsoft.map.fastly.net", "resolved_ips": []},
+                            {"hostname": "ecs-office.s-0005.dual-s-msedge.net", "resolved_ips": []},
+                            {"hostname": "cdn-files.akamaized.net", "resolved_ips": []},
+                            {"hostname": "github.com", "resolved_ips": []},
+                            {"hostname": "objects.githubusercontent.com", "resolved_ips": []}],
+            "command_executions": ["curl https://api.msn.com/v1/x",
+                                   "curl -o a.exe https://github.com/someone/agent/releases/download/v1/a.exe"]}
+        netjail.responder = _Responder(summary, [])
+        out = svc_keyed.vt_file(SHA, behaviour=True)
+        tags = {e["value"]: e.get("noise") for e in out["entities"]}
+        for host in ("img-s-msn-com.akamaized.net", "bg.microsoft.map.fastly.net",
+                     "ecs-office.s-0005.dual-s-msedge.net", "1.0.0.1", "https://api.msn.com/v1/x"):
+            assert tags[host] == "sandbox_background", host
+        assert tags["cdn-files.akamaized.net"] is None  # a bare CDN name can be anyone's
+        assert tags["github.com"] == "shared_infrastructure" and tags["objects.githubusercontent.com"] == "shared_infrastructure"
+        assert tags["https://github.com/someone/agent/releases/download/v1/a.exe"] is None
+        rows = {r["hostname"]: r for r in out["results"]["virustotal_behaviour"]["data"]["dns_lookups"]}
+        assert rows["img-s-msn-com.akamaized.net"]["background"] and "background" not in rows["cdn-files.akamaized.net"]
+
+    def test_console_full(self, isolated_env, monkeypatch, capsys) -> None:  # noqa: ANN001
+        from stealthops import service
+        seen: list = []
+        monkeypatch.setattr(service.StealthService, "vt_file",
+                            lambda self, h, defang=False, fresh=False, behaviour=False:
+                            seen.append(behaviour) or {"tool": "vt_file", "target": h, "results": {}})
+        feed = iter([f"vtfile {SHA} full", "exit"])
+        monkeypatch.setattr("builtins.input", lambda prompt="": next(feed))
+        monkeypatch.setattr(console.os, "system", lambda cmd: 0)
+        args = argparse.Namespace(mode="public", json=False, block_non_tor=False, headers=False, enrich="off",
+                                  no_color=True, install_tor=False)
+        assert console.run_console(args, FakeTor(up=False)) == 0
+        assert seen == ["full"]

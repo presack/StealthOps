@@ -801,8 +801,21 @@ def _vt_behaviour_lines(data: dict[str, Any], configs: Any, full: bool) -> list[
     if data.get("sandboxes"):
         out.append(f"- sandboxes with a verdict: {', '.join(data['sandboxes'])}")
     for config in configs or []:
-        fields = ", ".join(f"{k} {v}" for k, v in config.items() if k != "tool")
-        out.append(f"- REMOTE ACCESS {config.get('tool')}: {fields}")
+        fields = ", ".join(f"{k} {', '.join(v) if isinstance(v, list) else v}" for k, v in config.items()
+                           if k not in ("tool", "sources", "inferred") and v not in (None, "", []))
+        inferred = " (INFERRED)" if config.get("inferred") else ""
+        out.append(f"- REMOTE ACCESS {config.get('tool')}{inferred}: {fields}")
+        if config.get("relay_host", "") is None and not config.get("relay_candidates"):
+            out.append("    relay not found in sandbox data")
+        if config.get("sources"):
+            out.append(f"    from: {', '.join(config['sources'])}")
+    reports = data.get("sandbox_reports") or {}
+    if reports.get("fetched"):
+        out.append(f"- per-sandbox reports: {', '.join(reports.get('sandboxes') or []) or 'none'}"
+                   + (f" (remote-access data from {', '.join(reports['contributed_remote_access'])})"
+                      if reports.get("contributed_remote_access") else ""))
+    elif reports.get("error"):
+        out.append(f"- per-sandbox reports: error {reports['error']}")
     totals = data.get("totals") or {}
     limit = None if full else 10
 
@@ -818,6 +831,7 @@ def _vt_behaviour_lines(data: dict[str, Any], configs: Any, full: bool) -> list[
     for name, label in _BEHAVIOUR_SECTIONS[:4]:
         section(name, label, data.get(name) or [])
     section("dns_lookups", "DNS lookups", [f"{r.get('hostname')} -> {', '.join(r.get('resolved_ips') or []) or '-'}"
+                                           + ("  [background]" if r.get("background") else "")
                                            for r in data.get("dns_lookups") or []])
     section("ip_traffic", "IP traffic", [f"{r.get('ip')}:{r.get('port')} {r.get('protocol') or ''}".rstrip()
                                          for r in data.get("ip_traffic") or []])

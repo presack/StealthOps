@@ -185,12 +185,13 @@ class LookupCommandsMixin:
                 vt_result = svc.vt_relations(vt_target, parts[2:] or None, limit=10)
             elif cmd == "vtfile":
                 if len(parts) < 2:
-                    print("usage: vtfile <md5|sha1|sha256> [behaviour]")
+                    print("usage: vtfile <md5|sha1|sha256> [behaviour|full]")
                     print("")
                     return _HANDLED
                 wants = {p.lower() for p in parts[2:]}
-                vt_result = svc.vt_file(refang(parts[1]),
-                                        behaviour=bool(wants & {"behaviour", "behavior", "beh", "b", "sandbox"}))
+                mode: bool | str = "full" if "full" in wants else bool(
+                    wants & {"behaviour", "behavior", "beh", "b", "sandbox"})
+                vt_result = svc.vt_file(refang(parts[1]), behaviour=mode)
             else:
                 if len(parts) < 2:
                     print("usage: vtdl <md5|sha1|sha256>")

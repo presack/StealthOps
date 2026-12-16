@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import json
 import re
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -92,22 +93,43 @@ _VERSIONISH_RE = re.compile(r"(?i)(?:version\s*[=:]?\s*|\bv)(\d{1,3}(?:\.\d{1,3}
 _SANDBOX_BACKGROUND = (
     "windowsupdate.com", "update.microsoft.com", "microsoft.com", "msftncsi.com", "msftconnecttest.com",
     "windows.com", "live.com", "bing.com", "msn.com", "office.com", "office.net", "skype.com", "msedge.net",
+    "s-msedge.net", "dual-s-msedge.net", "officeapps.live.com", "msftauth.net", "msauth.net",
     "digicert.com", "verisign.com", "symcd.com", "symcb.com", "thawte.com", "sectigo.com", "usertrust.com",
     "comodoca.com", "globalsign.com", "globalsign.net", "entrust.net", "lencr.org", "identrust.com",
     "godaddy.com", "pki.goog", "gstatic.com", "msocsp.com", "trafficmanager.net", "in-addr.arpa",
 )
+# CDN hostnames are background only when they carry a Microsoft-service label
+# (img-s-msn-com.akamaized.net, bg.microsoft.map.fastly.net); a bare CDN name can be anyone's.
+_CDN_PARENTS = ("akamaized.net", "akamaiedge.net", "akamai.net", "edgekey.net", "edgesuite.net", "fastly.net",
+                "fastlylb.net")
+_MICROSOFT_LABEL_RE = re.compile(r"(?i)microsoft|msn|bing|office|windows|msedge|skype|xbox")
+# Download hosts shared by everyone (an agent pulled from GitHub): the domain is not a lead,
+# the URL (repository path) may be.
+_SHARED_DOWNLOAD = ("github.com", "githubusercontent.com")
 _BACKGROUND_PORTS = {53, 67, 68, 123, 137, 138, 1900, 5353, 5355}
 _SANDBOX_TEXT_CAP = 600
+_SANDBOX_TEXT_FIELDS = ("command_executions", "processes_created", "services_created", "services_started",
+                        "services_opened")
+_MESH_FILE_RE = re.compile(r"(?i)mesh\s*agent|meshcentral|meshagent")
+
+
+def _under(host: str, parents: tuple[str, ...]) -> str | None:
+    host = str(host or "").lower().rstrip(".")
+    return next((d for d in parents if host == d or host.endswith("." + d)), None)
 
 
 def _is_background_host(host: str) -> bool:
     host = str(host or "").lower().rstrip(".")
-    return host.split(".", 1)[0] == "wpad" or any(host == d or host.endswith("." + d) for d in _SANDBOX_BACKGROUND)
+    if host.split(".", 1)[0] == "wpad" or _under(host, _SANDBOX_BACKGROUND):
+        return True
+    parent = _under(host, _CDN_PARENTS)
+    return bool(parent and _MICROSOFT_LABEL_RE.search(host[: -len(parent)]))
 
 
 def _dedupe_background(found: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """dedupe, then tag sandbox_background only on values never seen outside background traffic
-    (a relay that also shows up in a command line stays a lead)."""
+    (a relay that also shows up in a command line stays a lead).  github.com-style download
+    domains become shared_infrastructure."""
     flagged = {(e["type"], str(e["value"]).lower()) for e in found if e.get("noise") == "sandbox_background"}
     clean = {(e["type"], str(e["value"]).lower()) for e in found if e.get("noise") != "sandbox_background"}
     for item in found:
@@ -117,6 +139,9 @@ def _dedupe_background(found: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for item in merged:
         if (item["type"], str(item["value"]).lower()) in flagged - clean:
             item["noise"] = "sandbox_background"
+        elif item["type"] == "domain" and _under(str(item["value"]), _SHARED_DOWNLOAD):
+            item["noise"] = "shared_infrastructure"
+            item["noise_reason"] = "public download host (GitHub): the URL path, not the domain, is the lead"
     return merged
 
 
@@ -124,27 +149,25 @@ def _version_ips(text: str) -> set[str]:
     return {m.group(1) for m in _VERSIONISH_RE.finditer(text or "")}
 
 
-def _behaviour_view(raw: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """(masked behaviour block, entities, remote_access configs) from a behaviour_summary payload."""
-    from stealthops import extract, remote_access
+def _global_ip(ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip).is_global
+    except ValueError:
+        return False
+
+
+def _network_entities(rows: dict[str, Any]) -> list[dict[str, Any]]:
+    """Entities from one behaviour block (summary or one sandbox report); marks background DNS rows."""
+    from stealthops import extract
     found: list[dict[str, Any]] = []
-    texts = [str(t) for name in ("command_executions", "processes_created", "services_created", "services_started",
-                                 "services_opened") for t in raw.get(name) or []]
-    configs = remote_access.parse(texts)
-    view = dict(raw)
-    for name in ("command_executions", "processes_created", "services_created", "services_started",
-                 "services_opened"):
-        if view.get(name):
-            masked = [remote_access.mask(t) for t in view[name]]
-            view[name] = [t if len(t) <= _SANDBOX_TEXT_CAP else t[:_SANDBOX_TEXT_CAP] + "…" for t in masked]
     background_ips: set[str] = set()
-    for row in raw.get("dns_lookups") or []:
+    for row in rows.get("dns_lookups") or []:
         host = row.get("hostname")
-        etype = ent.classify(str(host or ""))
         background = _is_background_host(host)
         if background:
+            row["background"] = True
             background_ips.update(row.get("resolved_ips") or [])
-        if etype == "domain":
+        if ent.classify(str(host or "")) == "domain":
             item = ent._entity("domain", host, "virustotal", "sandbox DNS lookup")
             if background:
                 item["noise"] = "sandbox_background"
@@ -155,45 +178,186 @@ def _behaviour_view(raw: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str,
                 if background:
                     item["noise"] = "sandbox_background"
                 found.append(item)
-    for row in raw.get("ip_traffic") or []:
+    for row in rows.get("ip_traffic") or []:
         ip = str(row.get("ip") or "")
-        try:
-            if not ipaddress.ip_address(ip).is_global:
-                continue
-        except ValueError:
+        if not _global_ip(ip):
             continue
         item = ent._entity("ip", ip, "virustotal", f"sandbox IP traffic ({row.get('protocol') or '?'}/{row.get('port')})")
         if ip in background_ips or row.get("port") in _BACKGROUND_PORTS:
             item["noise"] = "sandbox_background"
         found.append(item)
-    for row in raw.get("http_conversations") or []:
+    for row in rows.get("http_conversations") or []:
         url = str(row.get("url") or "")
         if ent.classify(url) == "url":
             item = ent._entity("url", url, "virustotal", "sandbox HTTP request")
             if _is_background_host(urlparse(url).hostname or ""):
                 item["noise"] = "sandbox_background"
             found.append(item)
-    for text in view.get("command_executions") or []:
+    for text in rows.get("command_executions") or []:
         versions = _version_ips(text)
         hits = extract.find_indicators(text)
         for url in hits["urls"]:
-            found.append(ent._entity("url", url, "virustotal", "sandbox command line"))
+            item = ent._entity("url", url, "virustotal", "sandbox command line")
+            if _is_background_host(urlparse(url).hostname or ""):
+                item["noise"] = "sandbox_background"
+            found.append(item)
         for ip in hits["ips"]:
             if ip not in versions:
                 found.append(ent._entity("ip", ip, "virustotal", "sandbox command line"))
+    return found
+
+
+def _mask_texts(rows: dict[str, Any]) -> None:
+    from stealthops import remote_access
+    for name in _SANDBOX_TEXT_FIELDS:
+        if rows.get(name):
+            masked = [remote_access.mask(t) for t in rows[name]]
+            rows[name] = [t if len(t) <= _SANDBOX_TEXT_CAP else t[:_SANDBOX_TEXT_CAP] + "…" for t in masked]
+
+
+def _parser_inputs(rows: dict[str, Any], source: str) -> list[tuple[str, str]]:
+    texts = [str(t) for name in _SANDBOX_TEXT_FIELDS for t in rows.get(name) or []]
+    texts += [str(t) for t in rows.get("registry_keys_set") or []]
+    texts += [str(t) for t in rows.get("candidate_strings") or []]
+    return [(source, t) for t in texts]
+
+
+def _complete(configs: list[dict[str, Any]]) -> bool:
+    """True when the summary already identifies the instance: a ScreenConnect record with relay
+    and thumbprint, or another tool's record with a server."""
+    return any(c.get("relay_host") and (c["tool"] != "screenconnect" or c.get("instance_thumbprint"))
+               for c in configs)
+
+
+def _server_candidates(blocks: list[dict[str, Any]]) -> tuple[list[str], str]:
+    """Non-background hosts the sandbox resolved AND sent traffic to (else: resolved only)."""
+    traffic = {str(r.get("ip")) for b in blocks for r in b.get("ip_traffic") or []
+               if r.get("port") not in _BACKGROUND_PORTS}
+    resolved: dict[str, set[str]] = {}
+    for block in blocks:
+        for row in block.get("dns_lookups") or []:
+            host = str(row.get("hostname") or "")
+            if (not host or _is_background_host(host) or _under(host, _SHARED_DOWNLOAD)
+                    or ent.classify(host) != "domain"):
+                continue
+            resolved.setdefault(host, set()).update(str(i) for i in row.get("resolved_ips") or [])
+    with_traffic = sorted(h for h, ips in resolved.items() if ips & traffic)
+    if with_traffic:
+        return with_traffic, "sandbox DNS + traffic"
+    return sorted(resolved), "sandbox DNS (no traffic match)"
+
+
+def _is_mesh_agent(payload: dict[str, Any]) -> bool:
+    sig = payload.get("signature") or {}
+    exif = payload.get("exiftool") or {}
+    fields = [payload.get("meaningful_name"), *(payload.get("names") or []), sig.get("product"),
+              sig.get("description"), exif.get("ProductName"), exif.get("FileDescription"),
+              *(payload.get("yara_rules") or [])]
+    return any(_MESH_FILE_RE.search(str(f)) for f in fields if f)
+
+
+def _infer(configs: list[dict[str, Any]], payload: dict[str, Any], blocks: list[dict[str, Any]]) -> None:
+    """Fill in servers the arguments don't name, from sandbox DNS + traffic; marked inferred."""
+    candidates, basis = _server_candidates(blocks)
+    if not candidates:
+        return
     for config in configs:
-        host = config.get("relay_host")
-        etype = ent.classify(str(host or ""))
-        if etype in ("domain", "ip"):
-            found.append(ent._entity(etype, str(host), "virustotal",
-                                     f"{config['tool']} relay (sandbox command line)"))
-    return view, found, configs
+        if config["tool"] == "screenconnect" and not config.get("relay_host"):
+            config["relay_candidates"] = candidates[:10]
+            config["relay_candidates_basis"] = basis
+    if _is_mesh_agent(payload) and not any(c["tool"] == "meshcentral" and c.get("relay_host") for c in configs):
+        record: dict[str, Any] = {"tool": "meshcentral", "inferred": True, "basis": basis}
+        if len(candidates) == 1:
+            record["server_host"] = candidates[0]
+        else:
+            record["server_candidates"] = candidates[:10]
+        configs.append(record)
+
+
+def _behaviour_mode(value: Any) -> str | None:
+    text = str(value).strip().lower() if value is not None else ""
+    if text == "full":
+        return "full"
+    return "summary" if value is True or text in ("true", "1", "yes", "summary", "on") else None
 
 
 class VirusTotalToolsMixin:
 
     def _vt_call(self, fn: Callable[[str], dict[str, Any]]) -> dict[str, Any]:
         return self._keyed_call("virustotal", fn)
+
+    def _vt_cached_call(self, scope: str, sha: str, fresh: bool, fetch: Callable[[str], dict[str, Any]],
+                        ) -> tuple[dict[str, Any], str | None]:
+        """One cached VT behaviour call; only answers with found=True are stored."""
+        hit = None if fresh else cache.get(sha, scope)
+        if hit:
+            raw, fetched = hit
+            return raw, _iso(fetched)
+        raw = redact_obj(self._vt_call(fetch), self._secrets())
+        if raw.get("found"):
+            cache.put(sha, scope, raw)
+        return raw, None
+
+    def _vt_behaviour(self, vt: Any, sha: str, payload: dict[str, Any], mode: str, fresh: bool,
+                      warnings: list[str]) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]],
+                                                    dict[str, Any]]:
+        """(view, entities, remote_access configs, results entry) for vt_file(behaviour=...)."""
+        from stealthops import remote_access
+        raw, cached_at = self._vt_cached_call("vt:behaviour", sha, fresh,
+                                              lambda key: vt.behaviour_summary(sha, key))
+        error = raw.get("error")
+        entry: dict[str, Any] = {"ok": not error, "class": "passive-third-party", "cached_at": cached_at,
+                                 "error": error}
+        if error:
+            warnings.append(f"behaviour: {error}")
+            if error == "budget_exhausted":
+                warnings.append(_VT_BUDGET_HINT)
+            return dict(raw), [], [], entry
+        summary = json.loads(json.dumps(raw))  # work on a copy: the cached payload stays raw
+        blocks: list[dict[str, Any]] = []
+        inputs: list[tuple[str, str]] = []
+        found: list[dict[str, Any]] = []
+        if summary.get("found"):
+            blocks.append(summary)
+            inputs += _parser_inputs(summary, "summary")
+        configs = remote_access.parse(inputs)
+        view = summary
+        view.pop("candidate_strings", None)
+        if not summary.get("found"):
+            warnings.append("behaviour: no sandbox reports for this file")
+        if summary.get("found") and (mode == "full" or not _complete(configs)):
+            reports_raw, reports_cached = self._vt_cached_call("vt:behaviours", sha, fresh,
+                                                               lambda key: vt.behaviours(sha, key))
+            if reports_raw.get("error"):
+                warnings.append(f"behaviour (per-sandbox reports): {reports_raw['error']}")
+                view["sandbox_reports"] = {"fetched": False, "error": reports_raw["error"]}
+            else:
+                reports = json.loads(json.dumps(reports_raw.get("reports") or []))
+                for report in reports:
+                    inputs += _parser_inputs(report, f"sandbox:{report.get('sandbox')}")
+                    blocks.append(report)
+                configs = remote_access.parse(inputs)
+                contributed = sorted({s.split(":", 1)[1] for c in configs for s in c.get("sources") or []
+                                      if s.startswith("sandbox:")})
+                view["sandbox_reports"] = {"fetched": True, "cached_at": reports_cached,
+                                           "sandboxes": sorted({str(r.get("sandbox")) for r in reports}),
+                                           "contributed_remote_access": contributed,
+                                           "more_reports": bool(reports_raw.get("more_reports"))}
+        for block in blocks:
+            found.extend(_network_entities(block))
+        _mask_texts(view)
+        # VT's summary is merged across sandboxes; the file object names those with a verdict.
+        if summary.get("found"):
+            view["sandboxes"] = sorted({str(v.get("sandbox")) for v in payload.get("sandbox_verdicts") or []
+                                        if isinstance(v, dict) and v.get("sandbox")})
+        _infer(configs, payload, blocks)
+        for config in configs:
+            host = config.get("relay_host") or config.get("server_host")
+            etype = ent.classify(str(host or ""))
+            if etype in ("domain", "ip"):
+                how = "inferred from sandbox DNS + traffic" if config.get("inferred") else "sandbox command line"
+                found.append(ent._entity(etype, str(host), "virustotal", f"{config['tool']} relay ({how})"))
+        return view, found, configs, entry
 
     def vt_relations(self, target: str, relationships: list[str] | str | None = None, limit: int = 10,
                      cursor: str | None = None, defang: bool = False, fresh: bool = False) -> dict[str, Any]:
@@ -282,12 +446,14 @@ class VirusTotalToolsMixin:
         return self._safe("vt_relations", target, run)
 
     def vt_file(self, file_hash: str, defang: bool = False, fresh: bool = False,
-                behaviour: bool = False) -> dict[str, Any]:
+                behaviour: bool | str = False) -> dict[str, Any]:
         """VirusTotal file report for an MD5 / SHA-1 / SHA-256: detections, names, submission dates,
         PE (imphash), signer, exiftool / installer metadata, plus entities for hosts named in that
         metadata.  One VT call (shared budget), cached under vt:file.  behaviour=True adds the merged
         sandbox behaviour summary (a second call, cached under vt:behaviour) and the remote-access
-        tool configs parsed from its command lines / service names."""
+        tool configs parsed from it; when the summary doesn't identify the instance (or with
+        behaviour="full") the per-sandbox reports are fetched too (a third call, vt:behaviours).
+        The block lands in results["virustotal_behaviour"], the configs in top-level remote_access."""
         def run() -> dict[str, Any]:
             from stealthops.enrichment.providers import virustotal as vt
             self._refresh_keys()
@@ -325,34 +491,12 @@ class VirusTotalToolsMixin:
             results: dict[str, Any] = {"virustotal": {"ok": not error, "class": "passive-third-party",
                                                       "cached_at": cached_at, "data": payload, "error": error}}
             configs: list[dict[str, Any]] | None = None
-            if behaviour and not error:
+            mode = _behaviour_mode(behaviour)
+            if mode and not error:
                 sha = str(payload.get("sha256") or value)
-                b_hit = None if fresh else cache.get(sha, "vt:behaviour")
-                b_cached = None
-                if b_hit:
-                    raw, b_fetched = b_hit
-                    b_cached = _iso(b_fetched)
-                else:
-                    raw = redact_obj(self._vt_call(lambda key: vt.behaviour_summary(sha, key)), self._secrets())
-                    if raw.get("found"):
-                        cache.put(sha, "vt:behaviour", raw)
-                b_error = raw.get("error")
-                if b_error:
-                    warnings.append(f"behaviour: {b_error}")
-                    if b_error == "budget_exhausted":
-                        warnings.append(_VT_BUDGET_HINT)
-                    view: dict[str, Any] = raw
-                elif raw.get("found"):
-                    view, b_found, configs = _behaviour_view(raw)
-                    # VT's summary is merged across sandboxes; the file object names those with a verdict.
-                    view["sandboxes"] = sorted({str(v.get("sandbox")) for v in payload.get("sandbox_verdicts") or []
-                                                if isinstance(v, dict) and v.get("sandbox")})
-                    found.extend(b_found)
-                else:
-                    view, configs = raw, []
-                    warnings.append("behaviour: no sandbox reports for this file")
-                results["virustotal_behaviour"] = {"ok": not b_error, "class": "passive-third-party",
-                                                   "cached_at": b_cached, "data": view, "error": b_error}
+                view, b_found, configs, b_entry = self._vt_behaviour(vt, sha, payload, mode, fresh, warnings)
+                found.extend(b_found)
+                results["virustotal_behaviour"] = {**b_entry, "data": view}
             entities = noise.tag_entities(_dedupe_background(found), "", {})
             extra: dict[str, Any] = {} if configs is None else {"remote_access": configs}
             return self._envelope("vt_file", value, target_type="file", results=results,

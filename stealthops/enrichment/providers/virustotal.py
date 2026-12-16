@@ -377,6 +377,85 @@ def _strings(value: Any, cap: int = _BEHAVIOUR_LIST_CAP) -> tuple[list[str], int
     return seen[:cap], len(seen)
 
 
+_CANDIDATE_CAP = 150
+_CANDIDATE_LEN = 2000
+
+
+def _candidate_strings(data: Any) -> list[str]:
+    """Every string anywhere in a behaviour report (registry keys, file paths, process trees,
+    highlighted text, sigma matches, ...) that may carry a remote-access tool config."""
+    from stealthops.remote_access import is_candidate
+    found: list[str] = []
+    stack = [data]
+    while stack and len(found) < _CANDIDATE_CAP:
+        value = stack.pop()
+        if isinstance(value, dict):
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+        elif isinstance(value, str) and is_candidate(value):
+            text = value[:_CANDIDATE_LEN]
+            if text not in found:
+                found.append(text)
+    return found
+
+
+def _network_rows(data: dict[str, Any]) -> dict[str, Any]:
+    dns: list[dict[str, Any]] = []
+    for row in data.get("dns_lookups") or []:
+        if isinstance(row, dict) and row.get("hostname"):
+            entry = {"hostname": str(row["hostname"]).rstrip(".").lower(),
+                     "resolved_ips": [str(i) for i in row.get("resolved_ips") or []][:10]}
+            if entry not in dns:
+                dns.append(entry)
+    traffic: list[dict[str, Any]] = []
+    for row in data.get("ip_traffic") or []:
+        if isinstance(row, dict) and row.get("destination_ip"):
+            entry = {"ip": str(row["destination_ip"]), "port": row.get("destination_port"),
+                     "protocol": row.get("transport_layer_protocol")}
+            if entry not in traffic:
+                traffic.append(entry)
+    http: list[dict[str, Any]] = []
+    for row in data.get("http_conversations") or []:
+        if isinstance(row, dict) and row.get("url"):
+            entry = {"url": _text(str(row["url"])), "method": row.get("request_method"),
+                     "status": row.get("response_status_code")}
+            if entry not in http:
+                http.append(entry)
+    return {"dns_lookups": dns, "ip_traffic": traffic, "http_conversations": http}
+
+
+def behaviours(file_hash: str, key: str) -> dict[str, Any]:
+    """Per-sandbox reports: GET /files/{hash}/behaviours (one call, up to 40 reports).  Reports are
+    large, so only what the parser and entities need is kept: candidate strings, command lines,
+    DNS / IP / HTTP rows, per sandbox."""
+    value = str(file_hash or "").strip().lower()
+    if not HASH_RE.match(value):
+        return {"source": "virustotal", "error": "invalid_hash: give an MD5, SHA-1 or SHA-256"}
+    try:
+        response = requests.get(f"{_API}/files/{value}/behaviours", params={"limit": 40},
+                                headers={"x-apikey": key}, timeout=(6, 40))
+    except requests.RequestException as exc:
+        return {"source": "virustotal", "error": f"virustotal: {type(exc).__name__}"}
+    if response.status_code == 404:
+        return {"source": "virustotal", "found": False, "reports": []}
+    if response.status_code >= 400:
+        return {"source": "virustotal", "error": short_http_error(response)}
+    body = response.json() or {}
+    reports: list[dict[str, Any]] = []
+    for obj in body.get("data") or []:
+        attrs = obj.get("attributes") if isinstance(obj, dict) and isinstance(obj.get("attributes"), dict) else {}
+        if not attrs:
+            continue
+        rows = _network_rows(attrs)
+        commands, _ = _strings(attrs.get("command_executions"))
+        reports.append({"sandbox": str(attrs.get("sandbox_name") or obj.get("id") or "?"),
+                        "command_executions": commands, "candidate_strings": _candidate_strings(attrs),
+                        **{k: v[:_BEHAVIOUR_LIST_CAP] for k, v in rows.items() if v}})
+    return {"source": "virustotal", "found": bool(reports), "reports": reports,
+            "more_reports": bool((body.get("meta") or {}).get("cursor"))}
+
+
 def behaviour_summary(file_hash: str, key: str) -> dict[str, Any]:
     """Merged sandbox behaviour for a file: GET /files/{hash}/behaviour_summary (one call).
     Raw strings are returned as VT has them; the service masks secrets and parses tool configs."""
@@ -401,27 +480,11 @@ def behaviour_summary(file_hash: str, key: str) -> dict[str, Any]:
         if items:
             out[name] = items
             out["totals"][name] = total
-    dns: list[dict[str, Any]] = []
-    for row in data.get("dns_lookups") or []:
-        if isinstance(row, dict) and row.get("hostname"):
-            entry = {"hostname": str(row["hostname"]).rstrip(".").lower(),
-                     "resolved_ips": [str(i) for i in row.get("resolved_ips") or []][:10]}
-            if entry not in dns:
-                dns.append(entry)
-    traffic: list[dict[str, Any]] = []
-    for row in data.get("ip_traffic") or []:
-        if isinstance(row, dict) and row.get("destination_ip"):
-            entry = {"ip": str(row["destination_ip"]), "port": row.get("destination_port"),
-                     "protocol": row.get("transport_layer_protocol")}
-            if entry not in traffic:
-                traffic.append(entry)
-    http: list[dict[str, Any]] = []
-    for row in data.get("http_conversations") or []:
-        if isinstance(row, dict) and row.get("url"):
-            entry = {"url": _text(str(row["url"])), "method": row.get("request_method"),
-                     "status": row.get("response_status_code")}
-            if entry not in http:
-                http.append(entry)
+    net = _network_rows(data)
+    dns, traffic, http = net["dns_lookups"], net["ip_traffic"], net["http_conversations"]
+    candidates = _candidate_strings(data)
+    if candidates:
+        out["candidate_strings"] = candidates  # parser input; not shown (the service drops it)
     registry, reg_total = _strings([r.get("key") for r in data.get("registry_keys_set") or [] if isinstance(r, dict)])
     for name, rows in (("dns_lookups", dns), ("ip_traffic", traffic), ("http_conversations", http),
                        ("registry_keys_set", registry)):
