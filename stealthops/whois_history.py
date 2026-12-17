@@ -26,9 +26,12 @@ VirusTotal specifics (checked against public domains on 2026-12-17):
 
 from __future__ import annotations
 
+import csv
 import re
+import sys
 from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 PrivacyFn = Callable[[str], "str | None"]
@@ -50,6 +53,32 @@ KNOWN_PLACEHOLDER_HASHES = frozenset({
     "3432650ec337c945", "1f8f4166599d23ee", "3495bcf1839c6374", "fb6ff66ef97c0518", "f651612a2f356ad3",
     "2d8644446d24f14a",
 })
+# VirusTotal hashes of Withheld for Privacy's own contact values (organization, street, city, phone,
+# postal code, state in its ehf and LLC eras), seen on a public domain 2026-12-17.  Every customer of
+# the service shares them.  More are learned at runtime (service: privacy_hashes.json).
+SEED_PRIVACY_HASHES: dict[str, str] = {h: "Withheld for Privacy (Namecheap)" for h in (
+    "4b7a0912c26a13e2", "496a28c732190545", "c6523241936df1ba", "ddbf76e4e8cee320", "1c9a7bcdeaf95e9f",
+    "f206c9d9737ad45d", "3e0204199d8ebf9c", "236112bcec420c35", "96706365bff7f8ea", "b93a374691efa66a",
+    "9ac59f99cec77452", "8d6f419cbd7fe0f3",
+)}
+# Services that only forward or mask the e-mail address: the rest of the record is still the owner's.
+EMAIL_ONLY_SERVICE_RE = re.compile(r"(?i)relay|forward")
+
+
+def privacy_scope(service: str | None) -> str:
+    """"email" for e-mail-only relays, "registrant" for proxies that replace the whole contact."""
+    return "email" if service and EMAIL_ONLY_SERVICE_RE.search(service) else "registrant"
+
+
+def _covered(item: dict[str, Any], scope: str) -> bool:
+    """Is this value the privacy service's (given the service's scope)?"""
+    if scope == "email":
+        return "email_domain" in item
+    return bool(item.get("vt_hashed") or item.get("email_domain"))
+
+
+# E-mail domains whose name suggests a privacy / proxy / forwarding service we have not confirmed.
+POSSIBLE_PRIVACY_RE = re.compile(r"(?i)whois|privacy|private|proxy|protect|guard|redact|anonym|masked|forward")
 # Low-cardinality fields: an equal value on two domains says little (same state, same country).
 WEAK_FIELDS = frozenset({"country", "state", "city", "postal_code", "phone_ext", "fax_ext"})
 # Fields compared for registrant-contact changes (others are weak or too noisy).
@@ -105,6 +134,31 @@ def _pick_date(values: list[str]) -> tuple[str | None, list[str]]:
 def _field_name(text: str) -> str:
     name = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
     return _FIELD_ALIASES.get(name, name)
+
+
+_REGISTRARS: dict[str, str] | None = None
+
+
+def _registrars() -> dict[str, str]:
+    """IANA registrar ID -> name (bundled resources/iana_registrars.csv, refreshed at release time)."""
+    global _REGISTRARS
+    if _REGISTRARS is None:
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        table: dict[str, str] = {}
+        try:
+            with open(base / "resources" / "iana_registrars.csv", encoding="utf-8", newline="") as fh:
+                for row in csv.reader(line for line in fh if not line.startswith("#")):
+                    if len(row) >= 2 and row[0].isdigit() and not row[1].lower().startswith("reserved"):
+                        table[row[0]] = row[1]
+        except OSError:
+            pass
+        _REGISTRARS = table
+    return _REGISTRARS
+
+
+def registrar_name(iana_id: Any) -> str | None:
+    """Canonical registrar name for an IANA ID, else None."""
+    return _registrars().get(str(iana_id or "").strip())
 
 
 def norm_registrar(name: Any) -> str:
@@ -210,21 +264,32 @@ def from_vt(attrs: dict[str, Any], privacy_fn: PrivacyFn | None = None) -> dict[
     email_domain = (registrant.get("email") or {}).get("email_domain")
     privacy = _privacy(contacts, privacy_fn)
     if privacy:
-        # Every hashed value of a privacy-protected record is the service's, not the customer's.
+        # A proxy's record: every hashed value is the service's.  An e-mail relay: only the e-mail.
+        privacy["scope"] = privacy_scope(privacy["service"])
         for fields in contacts.values():
             for item in fields.values():
-                if item.get("vt_hashed") or item.get("email_domain"):
+                if _covered(item, privacy["scope"]):
                     item["privacy_value"] = True
     if privacy_fn is not None:
         for fields in contacts.values():
             for item in fields.values():
                 if not item.get("vt_hashed") and privacy_fn(str(item.get("value") or "")):
                     item["privacy_value"] = True
+    possible = None
+    if not privacy and email_domain and POSSIBLE_PRIVACY_RE.search(email_domain):
+        possible = {"email_domain": email_domain,
+                    "basis": "the e-mail domain's name looks like a privacy / proxy service (unconfirmed)"}
+        for item in registrant.values():
+            if item.get("vt_hashed") or item.get("email_domain"):
+                item["possible_privacy"] = True
+    published = registrar_variants[0] if registrar_variants else None
+    canonical = registrar_name(iana) or published
     return {
         "seen": _iso(attrs.get("first_seen_date")),
         "record_updated": _iso(attrs.get("last_updated")),
         "view": "registrar" if raw_fields else "registry",
-        "registrar": registrar_variants[0] if registrar_variants else None,
+        "registrar": canonical,
+        "registrar_as_published": published if published != canonical else None,
         "registrar_variants": registrar_variants[1:] or None,
         "iana_id": iana,
         "created": created,
@@ -238,6 +303,7 @@ def from_vt(attrs: dict[str, Any], privacy_fn: PrivacyFn | None = None) -> dict[
         "redacted_fields": redacted,
         "registrant_email_domain": email_domain,
         "privacy": privacy,
+        "possible_privacy": possible,
     }
 
 
@@ -259,6 +325,58 @@ def _privacy(contacts: dict[str, dict[str, Any]], privacy_fn: PrivacyFn | None) 
             if service:
                 return {"service": service, "basis": f"{role} {field}: {text}"}
     return None
+
+
+# ---------------------------------------------------------------------------- privacy hashes across snapshots
+
+_PIVOT_ROLE_FIELDS = ("organization", "name", "email")
+
+
+def learn_privacy(snapshots: list[dict[str, Any]]) -> dict[str, str]:
+    """{hash: service} for hashed values of records whose privacy service is visible in that record
+    (never from records only marked through a learned hash: no chains)."""
+    out: dict[str, str] = {}
+    for snap in snapshots:
+        privacy = snap.get("privacy") or {}
+        if not privacy.get("service") or privacy.get("learned"):
+            continue
+        scope = privacy.get("scope") or privacy_scope(privacy["service"])
+        for fields in (snap.get("contacts") or {}).values():
+            for item in fields.values():
+                if item.get("vt_hashed") and item.get("hash") and _covered(item, scope):
+                    out.setdefault(item["hash"], privacy["service"])
+    return out
+
+
+def apply_known_privacy(snapshots: list[dict[str, Any]], known: dict[str, str]) -> int:
+    """Mark hashes known (anywhere) to be a privacy service's as privacy values in every snapshot; a
+    record whose registrant organization / name / e-mail is such a hash gets that privacy service.
+    Returns how many values were newly marked."""
+    marked = 0
+    for snap in snapshots:
+        hits: list[tuple[str, str, str]] = []
+        for role, fields in (snap.get("contacts") or {}).items():
+            for field, item in fields.items():
+                svc = known.get(str(item.get("hash") or ""))
+                if not svc:
+                    continue
+                if not item.get("privacy_value"):
+                    marked += 1
+                item["privacy_value"] = True
+                item["privacy_service"] = svc
+                if role == "registrant" and field in _PIVOT_ROLE_FIELDS:
+                    hits.append((field, item["hash"], svc))
+        if hits and not snap.get("privacy"):
+            field, h, svc = hits[0]
+            scope = privacy_scope(svc)
+            snap["privacy"] = {"service": svc, "basis": f"registrant {field} hash {h} is a known {svc} value",
+                               "learned": True, "scope": scope}
+            for fields in (snap.get("contacts") or {}).values():
+                for item in fields.values():
+                    if _covered(item, scope) and not item.get("privacy_value"):
+                        item["privacy_value"] = True
+                        marked += 1
+    return marked
 
 
 # ---------------------------------------------------------------------------- periods and changes
@@ -408,6 +526,8 @@ def summarize(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
         "re_registered": any(c["type"] == "re_registered" for c in changes),
         "name_server_changes": sum(1 for c in changes if c["type"] == "name_servers"),
         "privacy_services": services,
+        "possible_privacy_email_domains": sorted({(x.get("possible_privacy") or {}).get("email_domain")
+                                                  for x in snaps} - {None}),
         "current_name_servers": list(ns_seq[-1] or ()),
         "smoothed_blips": {"name_servers": ns_blips, "created": created_blips} if ns_blips or created_blips
         else None,
@@ -438,6 +558,8 @@ def contact_pivots(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 row = out.setdefault(key, {"field": key[0], "value": key[1],
                                            "vt_hashed": bool(item.get("vt_hashed")),
                                            "first_seen": _day(s.get("seen")), "last_seen": _day(s.get("seen"))})
+                if item.get("possible_privacy"):
+                    row["possible_privacy"] = True
                 day = _day(s.get("seen"))
                 if day and (not row["first_seen"] or day < row["first_seen"]):
                     row["first_seen"] = day

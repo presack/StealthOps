@@ -11,9 +11,12 @@ everyone and are flagged (redacted_fields / privacy_value) so they are never use
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from stealthops import budget, cache, entities as ent, noise, pivots, whois_history as wh
@@ -39,6 +42,61 @@ PIVOT_NOTE = ("VirusTotal replaces contact values with a keyed hash: an equal ha
               "service and weak_pivot values (state, city, country ...) are shared by many; redaction "
               "placeholders are dropped into redacted_fields.")
 _GUI = "https://www.virustotal.com/gui/domain/{}/details"
+SHARED_EMAIL_DOMAIN_MIN = 3  # bulk: an e-mail domain on this many registered domains may be a service
+
+# ---------------------------------------------------------------------------- learned privacy hashes
+# A hash seen as a privacy service's value in any record (any domain) is that service's everywhere:
+# records that hide the e-mail domain would otherwise present it as a customer value.  Kept in the
+# key folder (privacy_hashes.json; STEALTHOPS_PRIVACY_HASHES overrides), seeded in whois_history.
+_PRIVACY_LOCK = threading.Lock()
+
+
+def _privacy_path() -> Path:
+    override = os.environ.get("STEALTHOPS_PRIVACY_HASHES")
+    if override:
+        return Path(override)
+    from stealthops import keystore
+    return Path(keystore._keys_dir()) / "privacy_hashes.json"
+
+
+def known_privacy_hashes() -> dict[str, str]:
+    """{hash: service}: seeds + learned (the file is read each time: other processes add to it)."""
+    out = dict(wh.SEED_PRIVACY_HASHES)
+    try:
+        data = json.loads(_privacy_path().read_text(encoding="utf-8"))
+        for h, info in (data.get("hashes") or {}).items():
+            if isinstance(info, dict) and info.get("service"):
+                out.setdefault(str(h), str(info["service"]))
+    except (OSError, ValueError, AttributeError):
+        pass
+    return out
+
+
+def remember_privacy_hashes(found: dict[str, str]) -> int:
+    """Add newly learned {hash: service}; returns how many were new.  Never raises."""
+    if not found:
+        return 0
+    with _PRIVACY_LOCK:
+        path = _privacy_path()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            hashes = data.get("hashes") if isinstance(data.get("hashes"), dict) else {}
+        except (OSError, ValueError, AttributeError):
+            hashes = {}
+        new = {h: svc for h, svc in found.items() if h not in hashes and h not in wh.SEED_PRIVACY_HASHES}
+        if not new:
+            return 0
+        for h, svc in new.items():
+            hashes[h] = {"service": svc, "learned_at": _utcnow()}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"note": "VirusTotal WHOIS hashes of privacy-service values (StealthOps)",
+                                       "hashes": hashes}, indent=1, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            return 0
+        return len(new)
 
 
 def _registrable(host: str) -> tuple[str, str | None]:
@@ -149,6 +207,12 @@ class WhoisHistoryMixin:
         """Fetched pages + summary + entities (shared by the single tool and the bulk job)."""
         fetched = self._whois_history_pages(domain, limit, cursor, max_pages, fresh)
         snaps = fetched["snapshots"]
+        for snap in snaps:  # the target's own domain as an e-mail domain is no privacy hint
+            possible = snap.get("possible_privacy") or {}
+            if possible.get("email_domain") == domain:
+                snap["possible_privacy"] = None
+        fetched["privacy_hashes_learned"] = remember_privacy_hashes(wh.learn_privacy(snaps))
+        fetched["privacy_values_marked"] = wh.apply_known_privacy(snaps, known_privacy_hashes())
         built = wh.summarize(snaps)
         fetched.update(built)
         fetched["contact_pivots"] = wh.contact_pivots(snaps)
@@ -196,6 +260,10 @@ class WhoisHistoryMixin:
             if any(c["type"] == "creation_date_changed" for c in view["changes"]):
                 warnings.append("a record shows a different (earlier) creation date: source disagreement or "
                                 "correction, not a re-registration")
+            if summary.get("possible_privacy_email_domains"):
+                warnings.append("registrant e-mail domain " + ", ".join(summary["possible_privacy_email_domains"])
+                                + " looks like a privacy / proxy service (unconfirmed): don't treat its values as "
+                                "the owner's until checked (contact_pivots carry possible_privacy)")
             if summary.get("privacy_services"):
                 warnings.append("privacy service in use (" + ", ".join(summary["privacy_services"]) + "): its "
                                 "hashed values and e-mail domain are shared by all its customers")
@@ -211,6 +279,7 @@ class WhoisHistoryMixin:
                 "returned": len(view["snapshots"]),
                 "empty_records": view["empty_records"],
                 "pages_fetched": view["pages"],
+                "privacy_values_marked_from_known_hashes": view.get("privacy_values_marked") or 0,
                 "link": _GUI.format(reg),
             }
             if include_snapshots:
@@ -361,7 +430,9 @@ class WhoisHistoryMixin:
             "privacy_services": summary.get("privacy_services") or [],
             "name_servers_now": summary.get("current_name_servers") or [],
             "registrant_email_domains": emails,
-            "contact_pivots": [{"field": p["field"], "value": p["value"]} for p in view.get("contact_pivots") or []],
+            "contact_pivots": [{k: p[k] for k in ("field", "value", "possible_privacy") if k in p}
+                               for p in view.get("contact_pivots") or []],
+            "possible_privacy_email_domains": summary.get("possible_privacy_email_domains") or [],
             "more_history": bool(view.get("next_cursor")),
             "from_cache": bool(view.get("pages")) and view.get("cached_pages") == view.get("pages"),
         }
@@ -373,14 +444,54 @@ class WhoisHistoryMixin:
         return {k: v for k, v in row.items() if v not in (None, [], {}) or k in ("snapshots",)}, entities
 
 
-def shared_contact_values(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Registrant pivot values (hashes or plain text) found on more than one domain of a bulk job."""
-    seen: dict[tuple[str, str], list[str]] = {}
+def bulk_extras(rows: list[dict[str, Any]], page: list[dict[str, Any]]) -> dict[str, Any]:
+    """bulk_status additions for a whois_history job, checked against the privacy hashes known NOW
+    (a hash learned from a later domain also clears earlier rows).  Annotates page rows in place."""
+    known = known_privacy_hashes()
+    leads: dict[tuple[str, str], list[str]] = {}
+    private: dict[tuple[str, str], list[str]] = {}
+    possible: dict[tuple[str, str], bool] = {}
+    emails: dict[str, list[str]] = {}
     for r in rows:
         for p in r.get("contact_pivots") or []:
-            targets = seen.setdefault((p["field"], p["value"]), [])
-            if r["target"] not in targets:
-                targets.append(r["target"])
-    out = [{"field": f, "value": v, "domain_count": len(ts), "domains": ts[:50]}
-           for (f, v), ts in seen.items() if len(ts) > 1]
-    return sorted(out, key=lambda x: (-x["domain_count"], x["field"], x["value"]))
+            key = (p["field"], p["value"])
+            bucket = private if p["value"] in known else leads
+            if r["target"] not in bucket.setdefault(key, []):
+                bucket[key].append(r["target"])
+            possible[key] = possible.get(key, False) or bool(p.get("possible_privacy"))
+        for dom in r.get("registrant_email_domains") or []:
+            if dom != r["target"] and r["target"] not in emails.setdefault(dom, []):
+                emails[dom].append(r["target"])
+    for r in page:
+        if r.get("contact_pivots"):
+            r["contact_pivots"] = [dict(p, privacy_value=True, privacy_service=known[p["value"]])
+                                   if p["value"] in known else p for p in r["contact_pivots"]]
+
+    def listing(src: dict[tuple[str, str], list[str]], extra: Any = None) -> list[dict[str, Any]]:
+        out = []
+        for (f, v), ts in src.items():
+            if len(ts) < 2:
+                continue
+            item: dict[str, Any] = {"field": f, "value": v, "domain_count": len(ts), "domains": ts[:50]}
+            if extra:
+                item.update(extra(f, v))
+            out.append(item)
+        return sorted(out, key=lambda x: (-x["domain_count"], x["field"], x["value"]))
+
+    shared_emails = sorted(({"email_domain": d, "domain_count": len(ts), "domains": ts[:50],
+                             "possible_privacy": True,
+                             "basis": f"registrant e-mail domain of {len(ts)} registered domains"}
+                            for d, ts in emails.items()
+                            if len(ts) >= SHARED_EMAIL_DOMAIN_MIN and not privacy_service_name(d)),
+                           key=lambda x: -x["domain_count"])
+    return {
+        "shared_contact_values": listing(leads, lambda f, v: {"possible_privacy": True} if possible.get((f, v))
+                                         else {}),
+        "privacy_shared_values": listing(private, lambda f, v: {"privacy_service": known[v]}),
+        "shared_email_domains": shared_emails,
+    }
+
+
+def shared_contact_values(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Registrant pivot values found on more than one domain, minus known privacy-service hashes."""
+    return bulk_extras(rows, [])["shared_contact_values"]

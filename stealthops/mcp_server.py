@@ -453,6 +453,11 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         domains are a lead, not proof. privacy_value: true = a privacy service's value (shared by all
         its customers); weak_pivot: true = low-cardinality field (state, city, country); redaction
         placeholders ("REDACTED FOR PRIVACY" hashes) are listed in redacted_fields, never as values.
+        A hash once seen as a privacy service's value (any domain, any record) is that service's
+        everywhere (learned table in the key folder); e-mail-only relays (Gandi) mask just the e-mail.
+        possible_privacy = the e-mail domain's name looks like a privacy/proxy service (unconfirmed).
+        registrar is the IANA name for the registrar's IANA ID (registrar_as_published = the record's
+        spelling when it differs), so it groups across domains.
         Snapshots are newest first: when next_cursor is set, older ones (and the true registrar at
         creation) are on later pages: pass cursor, or max_pages up to 10. Records merge several WHOIS
         sources, so one-record name-server blips are smoothed (summary.smoothed_blips). Entities:
@@ -474,8 +479,10 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         privacy_services, name_servers_now, registrant_email_domains, contact_pivots, more_history
         (older snapshots not fetched: raise max_pages, up to 3, or run whois_history on that domain).
         bulk_status adds shared_contact_values: registrant values (VirusTotal hashes or plain text)
-        found on more than one domain. Leads, not proof; privacy-service and placeholder values are
-        already excluded."""
+        found on more than one domain (leads, not proof; possible_privacy marks unconfirmed services);
+        privacy_shared_values: shared values that are known privacy-service hashes (noise, checked
+        against the learned table when bulk_status runs); shared_email_domains: registrant e-mail
+        domains on 3+ domains of the job (a privacy or forwarding service until shown otherwise)."""
         return await call(service.whois_history_bulk, domains, on_budget=on_budget, max_pages=max_pages,
                           wait_seconds=wait_seconds, fresh=fresh)
 

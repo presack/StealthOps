@@ -301,12 +301,19 @@ class BulkToolsMixin:
                             "tags and the shared-infrastructure caveat before treating them as links")
         kind_extra: dict[str, Any] = {}
         if job.get("kind") == "whois_history":
-            from stealthops.service.whois_history_tools import PIVOT_NOTE, shared_contact_values
-            kind_extra["shared_contact_values"] = shared_contact_values(rows)
+            from stealthops.service.whois_history_tools import PIVOT_NOTE, bulk_extras
+            page = [dict(r) for r in page]
+            kind_extra = bulk_extras(rows, page)
             kind_extra["pivot_note"] = PIVOT_NOTE
             if kind_extra["shared_contact_values"]:
                 warnings.append(f"{len(kind_extra['shared_contact_values'])} registrant values appear on more than "
                                 "one domain (shared_contact_values): leads, not proof (see pivot_note)")
+            if kind_extra["privacy_shared_values"]:
+                warnings.append(f"{len(kind_extra['privacy_shared_values'])} shared values are known privacy-service "
+                                "hashes (privacy_shared_values): noise, not links")
+            if kind_extra["shared_email_domains"]:
+                warnings.append("registrant e-mail domains shared by many domains (shared_email_domains) may be a "
+                                "privacy / forwarding service: check before treating their hashes as one owner")
             deeper = sum(1 for r in rows if r.get("more_history"))
             if deeper:
                 warnings.append(f"{deeper} domains have older snapshots than were fetched (more_history): their "

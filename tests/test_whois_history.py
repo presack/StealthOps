@@ -344,3 +344,103 @@ class TestConsoleAndRender:
         assert "registrar at creation: Other Registrar Inc. (IANA 9998)" in text
         assert "RE-REGISTERED" in text and "registrar_transfer" in text
         assert "snapshots (newest first):" in text and ORG_HASH in text
+
+
+# ---------------------------------------------------------------------------- v1.1.60 fixes
+
+PRIV_HASH = "abab0000cdcd1111"  # a synthetic privacy-service organization hash
+PROTECTED = dict(org=PRIV_HASH, email=f"{EMAIL_HASH}s@withheldforprivacy.com")
+HIDDEN = dict(org=PRIV_HASH, email="9876fedc9876fedcs@")  # same service, e-mail hidden in this record
+
+
+class TestCanonicalRegistrar:
+    def test_iana_name_replaces_spelling(self):
+        a = wh.from_vt(record("2025-01-01", registrar=("Namesilo,LLC", "1479"))["attributes"])
+        b = wh.from_vt(record("2025-01-01", registrar=("NameSilo, LLC", "1479"))["attributes"])
+        assert a["registrar"] == b["registrar"] == "NameSilo, LLC"
+        assert a["registrar_as_published"] == "Namesilo,LLC" and b["registrar_as_published"] is None
+        assert wh.registrar_label(a) == "NameSilo, LLC (IANA 1479)"
+
+    def test_unknown_or_reserved_id_keeps_published_name(self):
+        snap = wh.from_vt(record("2025-01-01")["attributes"])  # 9999 is IANA "Reserved ..."
+        assert snap["registrar"] == "Example Registrar, LLC" and wh.registrar_name("9999") is None
+
+
+class TestKnownPrivacyHashes:
+    def test_learned_hash_marks_records_without_email(self):
+        snaps = [wh.from_vt(record("2025-01-01", **PROTECTED)["attributes"], privacy_service_name),
+                 wh.from_vt(record("2025-01-01", **HIDDEN)["attributes"], privacy_service_name)]
+        assert snaps[1]["privacy"] is None  # per record, the second one can't tell
+        learned = wh.learn_privacy(snaps)
+        assert learned[PRIV_HASH].startswith("Withheld for Privacy")
+        assert wh.apply_known_privacy(snaps, learned) > 0
+        assert snaps[1]["privacy"]["learned"] is True
+        assert snaps[1]["contacts"]["registrant"]["organization"]["privacy_service"].startswith("Withheld")
+        assert wh.contact_pivots(snaps) == []
+        assert wh.learn_privacy([snaps[1]]) == {}  # learned-only records never teach (no chains)
+
+    def test_seeded_hash_without_any_visible_service(self):
+        snap = wh.from_vt(record("2025-01-01", org="4b7a0912c26a13e2", email="9876fedc9876fedcs@")["attributes"])
+        wh.apply_known_privacy([snap], wh.SEED_PRIVACY_HASHES)
+        assert snap["privacy"]["service"].startswith("Withheld for Privacy")
+
+    def test_table_persists_across_domains(self, svc_keyed, netjail, vt_fast):  # noqa: ANN001
+        from stealthops.service.whois_history_tools import _privacy_path, known_privacy_hashes
+        _Vt(netjail, {DOMAIN: [record("2025-01-01", **PROTECTED)],
+                      "other-target.example": [record("2025-02-01", **HIDDEN)]})
+        svc_keyed.whois_history(DOMAIN)
+        assert PRIV_HASH in known_privacy_hashes() and _privacy_path().exists()
+        out = svc_keyed.whois_history("other-target.example")
+        data = out["results"]["virustotal"]["data"]
+        assert data["contact_pivots"] == [] and data["privacy_values_marked_from_known_hashes"] > 0
+        assert data["summary"]["privacy_services"] == ["Withheld for Privacy (Namecheap)"]
+
+    def test_bulk_moves_privacy_hash_out_of_leads(self, svc_keyed, netjail, vt_fast):  # noqa: ANN001
+        # The domains that hide the e-mail run first; the hash is learned from the last one.
+        order = ["a-target.example", "b-target.example", "c-target.example"]
+        _Vt(netjail, {order[0]: [record("2025-01-01", **HIDDEN)], order[1]: [record("2025-01-02", **HIDDEN)],
+                      order[2]: [record("2025-01-03", **PROTECTED)]})
+        started = svc_keyed.whois_history_bulk(order, wait_seconds=5)
+        out = TestBulk()._wait(svc_keyed, started["job"]["id"])
+        assert not any(s["value"] == PRIV_HASH for s in out["shared_contact_values"])
+        priv = next(s for s in out["privacy_shared_values"] if s["value"] == PRIV_HASH)
+        assert priv["domain_count"] >= 2 and priv["privacy_service"].startswith("Withheld")
+        row = next(r for r in out["rows"] if r["target"] == order[0])
+        assert all(p.get("privacy_value") for p in row.get("contact_pivots") or [] if p["value"] == PRIV_HASH)
+
+
+class TestPossiblePrivacy:
+    def test_service_like_email_domain(self, svc_keyed, netjail, vt_fast):  # noqa: ANN001
+        _Vt(netjail, [record("2025-01-01", email=f"{EMAIL_HASH}s@whois-relay-mail.example")])
+        out = svc_keyed.whois_history(DOMAIN)
+        data = out["results"]["virustotal"]["data"]
+        assert data["summary"]["possible_privacy_email_domains"] == ["whois-relay-mail.example"]
+        assert all(p.get("possible_privacy") for p in data["contact_pivots"])
+        assert any("looks like a privacy / proxy service (unconfirmed)" in w for w in out["warnings"])
+
+    def test_own_domain_is_not_a_hint(self, svc_keyed, netjail, vt_fast):  # noqa: ANN001
+        _Vt(netjail, {"whois-shop.example": [record("2025-01-01", email=f"{EMAIL_HASH}s@whois-shop.example")]})
+        out = svc_keyed.whois_history("whois-shop.example")
+        assert out["results"]["virustotal"]["data"]["summary"]["possible_privacy_email_domains"] == []
+
+    def test_bulk_email_domain_on_many_domains(self, svc_keyed, netjail, vt_fast):  # noqa: ANN001
+        names = ["a-target.example", "b-target.example", "c-target.example"]
+        _Vt(netjail, {n: [record("2025-01-01", org=f"{i}{i}{i}{i}0000{i}{i}{i}{i}1111",
+                                 email=f"{EMAIL_HASH}s@shared-mailbox.example")] for i, n in enumerate(names)})
+        started = svc_keyed.whois_history_bulk(names, wait_seconds=5)
+        out = TestBulk()._wait(svc_keyed, started["job"]["id"])
+        shared = out["shared_email_domains"][0]
+        assert shared["email_domain"] == "shared-mailbox.example" and shared["domain_count"] == 3
+        assert shared["possible_privacy"] is True
+
+
+class TestEmailOnlyRelay:
+    def test_relay_masks_only_the_email(self):
+        snap = wh.from_vt(record("2025-01-01", email=f"{EMAIL_HASH}s@contact.gandi.net")["attributes"],
+                          privacy_service_name)
+        assert snap["privacy"]["service"] == "Gandi contact relay" and snap["privacy"]["scope"] == "email"
+        reg = snap["contacts"]["registrant"]
+        assert reg["email"]["privacy_value"] is True
+        assert "privacy_value" not in reg["organization"]  # the owner's organization, still a lead
+        assert wh.learn_privacy([snap]) == {EMAIL_HASH: "Gandi contact relay"}
+        assert ("registrant.organization", ORG_HASH) in {(p["field"], p["value"]) for p in wh.contact_pivots([snap])}
