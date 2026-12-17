@@ -3,7 +3,8 @@
 Each entity is one observation with its provenance, the unit the future case
 store ingests:
 
-    {"type": "ip" | "domain" | "url" | "asn" | "email" | "hash" | "tracker" | "contact" | "pulse",
+    {"type": "ip" | "domain" | "url" | "asn" | "email" | "hash" | "tracker" | "contact" | "pulse"
+             | "registrar",
      "value": "...", "source": "<provider>", "relation": "<how it relates>",
      "first_seen": "...", "last_seen": "...", "link": "..."}
 

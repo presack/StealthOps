@@ -19,7 +19,7 @@ _PRIVACY_SERVICES: tuple[tuple[str, re.Pattern[str], re.Pattern[str] | None, str
     ("Withheld for Privacy (Namecheap)", re.compile(r"(?i)withheld\s*for\s*privacy"), _WFP_RE, "per-domain"),
     ("Private by Design (Porkbun)", re.compile(r"(?i)private\s*by\s*design|porkbun\.com/whois/contact"), None, None),
     ("Domains By Proxy (GoDaddy)", re.compile(r"(?i)domains\s*by\s*proxy"), None, None),
-    ("Contact Privacy Inc. (Tucows)", re.compile(r"(?i)contact\s*privacy\s*inc"),
+    ("Contact Privacy Inc. (Tucows)", re.compile(r"(?i)contact\s*privacy\s*inc|contactprivacy\.com"),
      re.compile(r"(?i)contact\s*privacy\s*inc\.?\s*customer\s*(\d{6,})"), "unverified"),
     ("PrivacyGuardian.org (NameSilo)", re.compile(r"(?i)privacyguardian\.org|privacy\s*guardian"),
      re.compile(r"(?i)^pw-([0-9a-f]{16,})@privacyguardian\.org$"), "unverified"),
@@ -28,6 +28,7 @@ _PRIVACY_SERVICES: tuple[tuple[str, re.Pattern[str], re.Pattern[str] | None, str
     ("Perfect Privacy (Network Solutions/Web.com)", re.compile(r"(?i)perfect\s*privacy,?\s*llc"), None, None),
     ("PrivacyProtect.org", re.compile(r"(?i)privacy\s*protect(?:\.org|,\s*llc)"), None, None),
     ("Identity Protection Service", re.compile(r"(?i)identity\s*protection\s*service"), None, None),
+    ("Gandi contact relay", re.compile(r"(?i)contact\.gandi\.net"), None, None),
     ("Domain privacy service (generic)", re.compile(r"(?i)whois\s*privacy|privacy\s*service|domain\s*privacy"), None, None),
 )
 _REDACTION_RE = re.compile(r"(?i)redacted\s*for\s*privacy|data\s*redacted|redacted\s*for\s*gdpr|non-public\s*data")
@@ -50,6 +51,12 @@ def _contact_forms(record: dict[str, Any]) -> list[str]:
         if text.lower().startswith(("http://", "https://")) and text not in out:
             out.append(text)
     return out
+
+
+def privacy_service_name(text: str) -> str | None:
+    """The privacy/proxy service a value (organization, e-mail or its domain) belongs to, else None."""
+    value = str(text or "")
+    return next((service for service, pattern, _h, _s in _PRIVACY_SERVICES if pattern.search(value)), None)
 
 
 def _privacy_proxy(blob: str, emails: list[str], contact_forms: list[str]) -> dict[str, Any] | None:

@@ -388,9 +388,12 @@ class VirusTotalToolsMixin:
             wanted = wanted or list(vt.DEFAULT_RELATIONSHIPS[kind])
             bad = [r for r in wanted if r not in vt.RELATIONSHIPS[kind]]
             if bad:
+                hint = ({"hint": "historical WHOIS has its own tool: whois_history(domain) (periods, transfers, "
+                                 "re-registrations, privacy flags)"}
+                        if any(r in ("historical_whois", "whois", "whois_history") for r in bad) else {})
                 return self._envelope("vt_relations", normalized, target_type=kind,
                                       error=f"unknown_relationship:{','.join(bad)}",
-                                      valid_relationships=sorted(vt.RELATIONSHIPS[kind]))
+                                      valid_relationships=sorted(vt.RELATIONSHIPS[kind]), **hint)
             if cursor and len(wanted) != 1:
                 return self._envelope("vt_relations", normalized, target_type=kind,
                                       error="cursor_needs_exactly_one_relationship")

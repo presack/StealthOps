@@ -29,7 +29,7 @@ from typing import Any, Callable, Iterable
 
 TIERS = ("pivot", "detect", "review", "context")
 _PIVOT_TYPES = {"tracker", "contact", "email", "hash"}
-_CONTEXT_TYPES = {"asn", "pulse"}
+_CONTEXT_TYPES = {"asn", "pulse", "registrar"}
 _LOCK = threading.Lock()
 # URLs, host names and IPv4 addresses inside free text (relations, notes), for defanging.
 _INDICATOR_RE = re.compile(r"(?i)\bhttps?://[^\s,;)\]]+|\b(?:[a-z0-9-]+\.)+[a-z]{2,63}\b|\b\d{1,3}(?:\.\d{1,3}){3}\b")

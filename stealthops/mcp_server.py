@@ -38,7 +38,7 @@ StealthOps: privacy-hardened infrastructure OSINT (domains, IPs, URLs, ASNs).
 Rules this server enforces:
 - Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, vt_file, reverse_lookup,
   record_search, shodan_search, shodan_history, censys_search, censys_history, fingerprint_search, bulk_lookup, bulk_status, urlscan_result, ct_search,
-  baseline_check, wayback_versions, wayback_snapshot, otx_pulse,
+  baseline_check, wayback_versions, wayback_snapshot, otx_pulse, whois_history, whois_history_bulk,
   list_providers) use
   third-party data only and never contact the target or its nameservers. evidence_list / evidence_get
   read the local evidence store and use no network.
@@ -434,6 +434,52 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
                           defang=defang)
 
     @server.tool(annotations=passive)
+    async def whois_history(domain: str, limit: int = 40, cursor: str | None = None, max_pages: int = 1,
+                            all_contacts: bool = False, include_snapshots: bool = True, fresh: bool = False,
+                            defang: bool = False) -> dict[str, Any]:
+        """Dated WHOIS snapshots of a registered domain (passive, VirusTotal historical WHOIS; 1 call per
+        page of up to 40 snapshots, shared VirusTotal budget, cached 24 h). A subdomain is answered for
+        its registered domain (with a warning). results.virustotal.data has:
+        summary (created, registrar_at_creation = registrar on the first snapshot of the current
+        registration + days_after_creation, current/earliest registrar, transfers, re_registered,
+        privacy_services, current name servers); periods (runs of the same registrar, creation date and
+        name servers, from/to = first/last snapshot date, registrant organization/name/email/country
+        values); changes (registrar_transfer, re_registered = creation date moved later = dropped and
+        registered again, creation_date_changed, name_servers added/removed, registrant_contact,
+        privacy); contact_pivots (registrant values usable to compare domains); snapshots (newest
+        first; registrar, dates, name servers and registrant organization/name/email/country; all_contacts
+        adds every contact role, status and DNSSEC). VirusTotal replaces contact values with a keyed
+        16-hex hash (vt_hashed: true) and keeps e-mail domains (email_domain). Equal hashes on two
+        domains are a lead, not proof. privacy_value: true = a privacy service's value (shared by all
+        its customers); weak_pivot: true = low-cardinality field (state, city, country); redaction
+        placeholders ("REDACTED FOR PRIVACY" hashes) are listed in redacted_fields, never as values.
+        Snapshots are newest first: when next_cursor is set, older ones (and the true registrar at
+        creation) are on later pages: pass cursor, or max_pages up to 10. Records merge several WHOIS
+        sources, so one-record name-server blips are smoothed (summary.smoothed_blips). Entities:
+        registrar ("registered at (<from>..<to>)"), name servers ("delegated to ..."; shared DNS
+        providers tagged noise) and non-privacy registrant e-mail domains."""
+        return await call(service.whois_history, domain, limit=limit, cursor=cursor, max_pages=max_pages,
+                          all_contacts=all_contacts, include_snapshots=include_snapshots, fresh=fresh,
+                          defang=defang)
+
+    @server.tool(annotations=passive)
+    async def whois_history_bulk(domains: list[str], on_budget: str = "refuse", max_pages: int = 1,
+                                 wait_seconds: float = 20.0, fresh: bool = False) -> dict[str, Any]:
+        """WHOIS history for up to 500 domains as a background job (passive, VirusTotal; poll with
+        bulk_status). The VirusTotal budget is planned first: plan.virustotal shows uncached calls
+        needed, budget left and estimated minutes (a public key allows 4 calls a minute);
+        on_budget="refuse" (default) runs nothing when it does not fit, "trim" runs as many uncached
+        domains as fit (cached ones are free). One row per domain: created, registrar_at_creation
+        (+ first_snapshot_days_after_creation), current_registrar, registrar_transfers, re_registered,
+        privacy_services, name_servers_now, registrant_email_domains, contact_pivots, more_history
+        (older snapshots not fetched: raise max_pages, up to 3, or run whois_history on that domain).
+        bulk_status adds shared_contact_values: registrant values (VirusTotal hashes or plain text)
+        found on more than one domain. Leads, not proof; privacy-service and placeholder values are
+        already excluded."""
+        return await call(service.whois_history_bulk, domains, on_budget=on_budget, max_pages=max_pages,
+                          wait_seconds=wait_seconds, fresh=fresh)
+
+    @server.tool(annotations=passive)
     async def baseline_check(name_pattern: str, asn: str | None = None, n: int = 20, observed: str | None = None,
                              seen_after: str | None = None, max_queries: int | None = None,
                              observed_basis: str = "all_ips") -> dict[str, Any]:
@@ -518,7 +564,7 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
 
     @server.tool(annotations=passive)
     async def bulk_status(job_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
-        """Progress and results of a bulk_lookup job: rows (paged with offset/limit, target order),
+        """Progress and results of a bulk_lookup or whois_history_bulk job: rows (paged with offset/limit, target order),
         shared networks, and merged entities (first page only). Jobs live in this server process."""
         return await call(service.bulk_status, job_id, offset=offset, limit=limit)
 

@@ -609,6 +609,82 @@ def _otx_pulse_lines(data: dict[str, Any], full: bool) -> list[str]:
     return out
 
 
+def _contact_text(item: dict[str, Any]) -> str:
+    value = str(item.get("value") or "")
+    flags = [f for f, k in (("hashed", "vt_hashed"), ("privacy", "privacy_value"), ("weak", "weak_pivot"))
+             if item.get(k)]
+    return value + (f" [{', '.join(flags)}]" if flags else "")
+
+
+def _whois_history_lines(data: dict[str, Any], full: bool) -> list[str]:
+    """whois_history: summary, periods, changes, then the newest snapshots."""
+    s = data.get("summary") or {}
+    out = [f"  {data.get('domain')}: {s.get('snapshots', 0)} snapshot(s) {s.get('first_seen') or '-'} .. "
+           f"{s.get('last_seen') or '-'}  (VirusTotal has {data.get('total') if data.get('total') is not None else '?'})",
+           f"  created {s.get('created') or '-'}   registrar now: {s.get('current_registrar') or '-'}"]
+    at = s.get("registrar_at_creation") or {}
+    if at:
+        out.append(f"  registrar at creation: {at.get('registrar')}  (first snapshot {at.get('first_snapshot')}, "
+                   f"{at.get('days_after_creation')} days after creation)")
+    flags = []
+    if s.get("re_registered"):
+        flags.append("RE-REGISTERED")
+    if s.get("registrar_transfers"):
+        flags.append(f"{s['registrar_transfers']} transfer(s)")
+    if s.get("privacy_services"):
+        flags.append("privacy: " + ", ".join(s["privacy_services"]))
+    if flags:
+        out.append("  " + "  |  ".join(flags))
+    periods = data.get("periods") or []
+    if periods:
+        out.append("  periods:")
+    for p in periods:
+        out.append(f"    {p.get('from')} .. {p.get('to')}  ({p.get('snapshots')})  {p.get('registrar') or '-'}  "
+                   f"created {p.get('created') or '-'}")
+        out.append(f"      ns: {_short(', '.join(p.get('name_servers') or []) or '-', 200 if full else 110)}")
+        reg = p.get("registrant") or {}
+        bits = [f"{f}={'; '.join(_contact_text(v) for v in vals)}" for f, vals in reg.items()]
+        if p.get("registrant_email_domains"):
+            bits.append("email domains=" + ", ".join(p["registrant_email_domains"]))
+        if p.get("privacy_services"):
+            bits.append("privacy=" + ", ".join(p["privacy_services"]))
+        if bits:
+            out.append(f"      registrant: {_short('  '.join(bits), 400 if full else 160)}")
+    changes = data.get("changes") or []
+    if changes:
+        out.append("  changes:")
+    for c in changes if full else changes[:30]:
+        when = f"{c.get('previous_seen') or '?'} -> {c.get('seen') or '?'}"
+        if c["type"] == "name_servers":
+            detail = "  ".join(f"{sign}{', '.join(c[key])}" for sign, key in (("+", "added"), ("-", "removed"))
+                               if c.get(key))
+        else:
+            detail = f"{c.get('field') + ': ' if c.get('field') else ''}{c.get('from')} -> {c.get('to')}"
+            if c.get("privacy_value"):
+                detail += "  [privacy value]"
+        out.append(f"    {when}  {c['type']}: {_short(detail, 200 if full else 120)}")
+    if not full and len(changes) > 30:
+        out.append(f"    (+{len(changes) - 30} more, use `full`)")
+    pivots = data.get("contact_pivots") or []
+    if pivots:
+        out.append("  registrant values to compare across domains (leads, not proof):")
+        for p in pivots:
+            out.append(f"    {p['field']}: {p['value']}{' [hashed]' if p.get('vt_hashed') else ''}  "
+                       f"{p.get('first_seen')} .. {p.get('last_seen')}")
+    snaps = data.get("snapshots") or []
+    if snaps and full:
+        out.append("  snapshots (newest first):")
+        for snap in snaps:
+            reg = snap.get("registrant") or {}
+            who = ", ".join(f"{k}={_contact_text(v)}" for k, v in reg.items() if k in ("organization", "email"))
+            out.append(f"    {str(snap.get('seen') or '')[:10]}  {snap.get('view'):<9}  {snap.get('registrar') or '-'}  "
+                       f"created {snap.get('created') or '-'}  exp {snap.get('expires') or '-'}"
+                       + (f"  {who}" if who else ""))
+    elif snaps:
+        out.append(f"  ({len(snaps)} snapshot rows: use `full` to list them)")
+    return out
+
+
 def _wayback_lines(tool: str, data: dict[str, Any], full: bool) -> list[str]:
     """wayback_versions: digest table + changes + captures; wayback_snapshot: capture facts + diff."""
     out: list[str] = []
@@ -725,6 +801,8 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
         lines.append(f"[{source}] {state}{cached}" + (f": {entry['error']}" if entry.get("error") else ""))
         if tool == "otx_pulse" and isinstance(entry.get("data"), dict) and entry["data"].get("pulse"):
             lines.extend(_otx_pulse_lines(entry["data"], full))
+        elif tool == "whois_history" and isinstance(entry.get("data"), dict) and entry["data"].get("summary"):
+            lines.extend(_whois_history_lines(entry["data"], full))
         elif tool in ("wayback_versions", "wayback_snapshot") and entry.get("ok"):
             lines.extend(_wayback_lines(tool, entry.get("data") or {}, full))
         else:

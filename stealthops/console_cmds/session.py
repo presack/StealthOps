@@ -68,6 +68,8 @@ class SessionCommandsMixin:
         print("                                     another capture); body shows the text")
         print("    otx pulse <id> [type=domain,ip] one OTX pulse: description, references and its indicators")
         print("                                     (co-listed = a lead, not a link); n=N per page")
+        print("    whois history <domain>         dated WHOIS snapshots (VirusTotal): registrar at creation,")
+        print("                                     transfers, re-registration, privacy; pages=N for older, all")
         print("    more                           next page of the last pivot or case result")
         print("    baseline <pattern> [asn=N]     how often a name shows up on random IPs (DNSDB; n=20 default)")
         print("")

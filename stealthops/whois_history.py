@@ -1,0 +1,446 @@
+"""Historical WHOIS: provider-neutral snapshots, periods and changes.
+
+Zero project imports, no network.  A provider turns its records into snapshots (``from_vt`` for
+VirusTotal's historical_whois); ``summarize`` builds periods and changes from any provider's
+snapshots, so a later DomainTools source can feed the same tool.
+
+Snapshot shape::
+
+    {"seen": ISO time the source captured it, "record_updated": ISO, "view": "registry" | "registrar",
+     "registrar", "registrar_variants", "iana_id", "created", "creation_dates", "updated", "expires",
+     "name_servers", "status", "dnssec",
+     "contacts": {role: {field: {"value", "vt_hashed"?, "hash"?, "email_domain"?, "weak_pivot"?,
+                                 "privacy_value"?, "variants"?}}},
+     "redacted_fields": {role: [field, ...]}, "registrant_email_domain", "privacy": {...} | None}
+
+VirusTotal specifics (checked against public domains on 2026-12-17):
+
+* A record merges several WHOIS sources at one time: values are joined with " | " (registrar and
+  registry spellings, both date formats).  Registry-only records ("registry" view) carry no contacts:
+  a missing contact is "not in this view", never a change.
+* Contact values are replaced with a 16-hex keyed hash (not a plain digest: it cannot be recomputed).
+  E-mails keep the domain: ``<hash>s@<domain>`` (an empty domain = the value was not an address).
+  The same input gives the same hash across domains, so redaction placeholders ("REDACTED FOR
+  PRIVACY") hash to values shared by every domain: those are dropped into ``redacted_fields``.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+PrivacyFn = Callable[[str], "str | None"]
+
+_SPLIT_RE = re.compile(r"\s*\|\s*")
+_ROLE_RE = re.compile(r"(?i)^(registrant|admin|tech|billing)\s+(.+)$")
+_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
+_EMAIL_HASH_RE = re.compile(r"^([0-9a-f]{16})s?@(.*)$")
+_DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+_HOST_RE = re.compile(r"^(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$")
+# Plain-text redaction placeholders (registrars that VT did not hash, or older records).
+_REDACTED_TEXT_RE = re.compile(
+    r"(?i)redacted\s*for\s*privacy|data\s*redacted|redacted\s*for\s*gdpr|non-public\s*data|not\s*disclosed|"
+    r"statutory\s*masking|please\s*query\s*the\s*rdap|select\s*request\s*email\s*form|gdpr\s*masked|"
+    r"^redacted$|^withheld$|^data\s*protected$|^not\s*available")
+# VirusTotal hashes of redaction placeholders: the same values on unrelated public domains with
+# different registrars (seen 2026-12-17; registrant name / city / street / organization / e-mail).
+KNOWN_PLACEHOLDER_HASHES = frozenset({
+    "3432650ec337c945", "1f8f4166599d23ee", "3495bcf1839c6374", "fb6ff66ef97c0518", "f651612a2f356ad3",
+    "2d8644446d24f14a",
+})
+# Low-cardinality fields: an equal value on two domains says little (same state, same country).
+WEAK_FIELDS = frozenset({"country", "state", "city", "postal_code", "phone_ext", "fax_ext"})
+# Fields compared for registrant-contact changes (others are weak or too noisy).
+CONTACT_CHANGE_FIELDS = ("organization", "name", "email")
+PERIOD_FIELDS = CONTACT_CHANGE_FIELDS + ("country",)
+_FIELD_ALIASES = {"organisation": "organization", "state_province": "state", "province": "state",
+                  "postal_code": "postal_code", "postcode": "postal_code", "e_mail": "email"}
+_REGISTRAR_SUFFIX_RE = re.compile(r"\b(inc|llc|ltd|limited|corp|corporation|co|sas|gmbh|bv|ag|sa|plc|pty|ehf)\b")
+
+
+# ---------------------------------------------------------------------------- parsing helpers
+
+def _parts(value: Any) -> list[str]:
+    if isinstance(value, list):
+        items = [str(v) for v in value]
+    else:
+        items = _SPLIT_RE.split(str(value or ""))
+    return list(dict.fromkeys(p.strip() for p in items if p and p.strip()))
+
+
+def _iso(epoch: Any) -> str | None:
+    try:
+        if epoch in (None, ""):
+            return None
+        return datetime.fromtimestamp(int(epoch), timezone.utc).isoformat().replace("+00:00", "Z")
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _date(text: Any) -> str | None:
+    s = str(text or "")
+    m = _DATE_RE.search(s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    for fmt in ("%d-%b-%Y", "%d.%m.%Y", "%Y.%m.%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s.strip()[:11], fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def _pick_date(values: list[str]) -> tuple[str | None, list[str]]:
+    """(most common date, all distinct dates).  A tie goes to the last variant (the registry's)."""
+    dates = [d for d in (_date(v) for v in values) if d]
+    if not dates:
+        return None, []
+    counts = Counter(dates)
+    best = max(range(len(dates)), key=lambda i: (counts[dates[i]], i))
+    return dates[best], sorted(set(dates))
+
+
+def _field_name(text: str) -> str:
+    name = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+    return _FIELD_ALIASES.get(name, name)
+
+
+def norm_registrar(name: Any) -> str:
+    text = re.sub(r"[^a-z0-9 ]+", " ", str(name or "").lower())
+    return " ".join(_REGISTRAR_SUFFIX_RE.sub(" ", text).split())
+
+
+def registrar_label(snap: dict[str, Any]) -> str | None:
+    name = snap.get("registrar")
+    if not name:
+        return None
+    return f"{name} (IANA {snap['iana_id']})" if snap.get("iana_id") else str(name)
+
+
+def _registrar_key(snap: dict[str, Any]) -> str | None:
+    if snap.get("iana_id"):
+        return f"iana:{snap['iana_id']}"
+    norm = norm_registrar(snap.get("registrar"))
+    return f"name:{norm}" if norm else None
+
+
+def _parse_value(field: str, text: str) -> dict[str, Any]:
+    low = text.strip()
+    if field == "email" or field.endswith("_email"):
+        m = _EMAIL_HASH_RE.match(low.lower())
+        if m:
+            return {"value": low, "vt_hashed": True, "hash": m.group(1),
+                    "email_domain": m.group(2).strip().lower().rstrip(".") or None}
+        if "@" in low:
+            return {"value": low, "email_domain": low.rsplit("@", 1)[1].strip().lower().rstrip(".") or None}
+    if _HASH_RE.match(low.lower()):
+        return {"value": low.lower(), "vt_hashed": True, "hash": low.lower()}
+    return {"value": low}
+
+
+def _is_placeholder(item: dict[str, Any], occurrences: Counter) -> bool:
+    if item.get("vt_hashed"):
+        h = item.get("hash")
+        if h in KNOWN_PLACEHOLDER_HASHES or occurrences.get(h, 0) >= 3:
+            return True
+        if "email_domain" in item and not item.get("email_domain"):
+            return True  # a hashed "e-mail" with no domain was not an address
+        return False
+    return bool(_REDACTED_TEXT_RE.search(str(item.get("value") or "")))
+
+
+# ---------------------------------------------------------------------------- VirusTotal records
+
+def from_vt(attrs: dict[str, Any], privacy_fn: PrivacyFn | None = None) -> dict[str, Any] | None:
+    """One VirusTotal historical_whois record (its ``attributes``) -> snapshot, or None when empty."""
+    wmap = attrs.get("whois_map") if isinstance(attrs.get("whois_map"), dict) else {}
+    if not wmap:
+        return None
+    registrar_variants = _parts(wmap.get("Registrar") or attrs.get("registrar_name"))
+    iana = next((p for p in _parts(wmap.get("Registrar IANA ID")) if p.isdigit()), None)
+    created, creation_dates = _pick_date(_parts(wmap.get("Creation Date")))
+    updated, _ = _pick_date(_parts(wmap.get("Updated Date")))
+    expires, _ = _pick_date(_parts(wmap.get("Registry Expiry Date"))
+                            or _parts(wmap.get("Registrar Registration Expiration Date")))
+    ns = sorted({h for h in (p.lower().rstrip(".") for p in _parts(wmap.get("Name Server")))
+                 if _HOST_RE.match(h)})
+    status = sorted({p.split()[0] for p in _parts(wmap.get("Domain Status")) if p.split()})
+    dnssec = _parts(wmap.get("DNSSEC"))
+
+    raw_fields: dict[str, dict[str, list[str]]] = {}
+    for key, value in wmap.items():
+        m = _ROLE_RE.match(str(key).strip())
+        if m:
+            role, field = m.group(1).lower(), _field_name(m.group(2))
+        elif _field_name(str(key)) == "organization":  # IANA-style records ("organisation")
+            role, field = "registrant", "organization"
+        else:
+            continue
+        raw_fields.setdefault(role, {}).setdefault(field, []).extend(_parts(value))
+    if attrs.get("registrant_country") and "country" not in raw_fields.get("registrant", {}):
+        raw_fields.setdefault("registrant", {})["country"] = [str(attrs["registrant_country"])]
+
+    parsed = {role: {field: [_parse_value(field, v) for v in dict.fromkeys(values)]
+                     for field, values in fields.items()} for role, fields in raw_fields.items()}
+    # A value under three or more different field names (name, city, street ...) is a placeholder; the
+    # same organization repeated for registrant / admin / tech counts once.
+    occurrences: Counter = Counter(h for h, _ in {(i["hash"], field) for fields in parsed.values()
+                                                  for field, items in fields.items() for i in items
+                                                  if i.get("hash")})
+    contacts: dict[str, dict[str, Any]] = {}
+    redacted: dict[str, list[str]] = {}
+    for role, fields in parsed.items():
+        for field, items in fields.items():
+            real = [i for i in items if not _is_placeholder(i, occurrences)]
+            if not real:
+                redacted.setdefault(role, []).append(field)
+                continue
+            item = dict(real[0])
+            if len(real) > 1:
+                item["variants"] = [i["value"] for i in real[1:]]
+            if field in WEAK_FIELDS:
+                item["weak_pivot"] = True
+            contacts.setdefault(role, {})[field] = item
+    for role in redacted:
+        redacted[role].sort()
+
+    registrant = contacts.get("registrant") or {}
+    email_domain = (registrant.get("email") or {}).get("email_domain")
+    privacy = _privacy(contacts, privacy_fn)
+    if privacy:
+        # Every hashed value of a privacy-protected record is the service's, not the customer's.
+        for fields in contacts.values():
+            for item in fields.values():
+                if item.get("vt_hashed") or item.get("email_domain"):
+                    item["privacy_value"] = True
+    if privacy_fn is not None:
+        for fields in contacts.values():
+            for item in fields.values():
+                if not item.get("vt_hashed") and privacy_fn(str(item.get("value") or "")):
+                    item["privacy_value"] = True
+    return {
+        "seen": _iso(attrs.get("first_seen_date")),
+        "record_updated": _iso(attrs.get("last_updated")),
+        "view": "registrar" if raw_fields else "registry",
+        "registrar": registrar_variants[0] if registrar_variants else None,
+        "registrar_variants": registrar_variants[1:] or None,
+        "iana_id": iana,
+        "created": created,
+        "creation_dates": creation_dates if len(creation_dates) > 1 else None,
+        "updated": updated,
+        "expires": expires,
+        "name_servers": ns,
+        "status": status,
+        "dnssec": dnssec or None,
+        "contacts": contacts,
+        "redacted_fields": redacted,
+        "registrant_email_domain": email_domain,
+        "privacy": privacy,
+    }
+
+
+def _privacy(contacts: dict[str, dict[str, Any]], privacy_fn: PrivacyFn | None) -> dict[str, Any] | None:
+    """The privacy service named by a visible value (e-mail domain first, then names)."""
+    if privacy_fn is None:
+        return None
+    for role in ("registrant", "admin", "tech", "billing"):
+        fields = contacts.get(role) or {}
+        candidates = [("email domain", (fields.get("email") or {}).get("email_domain"))]
+        for field in ("organization", "name", "street", "contact_url"):
+            item = fields.get(field) or {}
+            if not item.get("vt_hashed"):
+                candidates.append((field, item.get("value")))
+        for field, text in candidates:
+            if not text:
+                continue
+            service = privacy_fn(str(text))
+            if service:
+                return {"service": service, "basis": f"{role} {field}: {text}"}
+    return None
+
+
+# ---------------------------------------------------------------------------- periods and changes
+
+def _smooth(values: list[Any]) -> tuple[list[Any], int]:
+    """Drop one-snapshot blips (A, B, A -> A, A, A): VT merges several sources per record, so a
+    single record can list a stale or partial set."""
+    out = list(values)
+    blips = 0
+    for i in range(1, len(out) - 1):
+        if out[i] != out[i - 1] and out[i - 1] == values[i + 1] and out[i - 1] is not None:
+            out[i] = out[i - 1]
+            blips += 1
+    return out, blips
+
+
+def _day(iso: str | None) -> str | None:
+    return iso[:10] if iso else None
+
+
+def _registrant_values(snap: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    fields = (snap.get("contacts") or {}).get("registrant") or {}
+    return {f: fields[f] for f in CONTACT_CHANGE_FIELDS if f in fields}
+
+
+def summarize(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
+    """Periods (runs of the same registrar, creation date and name servers), changes and a summary."""
+    snaps = sorted((s for s in snapshots if s and s.get("seen")), key=lambda s: s["seen"])
+    if not snaps:
+        return {"periods": [], "changes": [], "summary": {"snapshots": 0}}
+    ns_seq, ns_blips = _smooth([tuple(s.get("name_servers") or ()) or None for s in snaps])
+    created_seq, created_blips = _smooth([s.get("created") for s in snaps])
+    reg_seq = [_registrar_key(s) for s in snaps]
+    # Fill gaps (a record without NS / creation date / registrar) from the previous one.
+    for seq in (ns_seq, created_seq, reg_seq):
+        for i in range(1, len(seq)):
+            if seq[i] is None:
+                seq[i] = seq[i - 1]
+    labels: dict[str, str] = {}
+    for s, key in zip(snaps, reg_seq):
+        if key and registrar_label(s):
+            labels.setdefault(key, registrar_label(s) or "")
+
+    periods: list[dict[str, Any]] = []
+    changes: list[dict[str, Any]] = []
+    prev_key: tuple | None = None
+    for i, s in enumerate(snaps):
+        key = (reg_seq[i], created_seq[i], ns_seq[i])
+        if key != prev_key:
+            if prev_key is not None:
+                prev_seen = _day(snaps[i - 1]["seen"])
+                between = {"seen": _day(s["seen"]), "previous_seen": prev_seen}
+                if reg_seq[i] != prev_key[0]:
+                    changes.append({"type": "registrar_transfer", **between,
+                                    "from": labels.get(prev_key[0] or "", prev_key[0]),
+                                    "to": labels.get(reg_seq[i] or "", reg_seq[i])})
+                if created_seq[i] != prev_key[1]:
+                    later = bool(created_seq[i] and prev_key[1] and created_seq[i] > prev_key[1])
+                    changes.append({"type": "re_registered" if later else "creation_date_changed", **between,
+                                    "from": prev_key[1], "to": created_seq[i],
+                                    "note": ("the domain was dropped and registered again" if later else
+                                             "creation date differs from earlier records (data correction "
+                                             "or a source disagreement)")})
+                if ns_seq[i] != prev_key[2]:
+                    old, new = set(prev_key[2] or ()), set(ns_seq[i] or ())
+                    changes.append({"type": "name_servers", **between, "added": sorted(new - old),
+                                    "removed": sorted(old - new)})
+            periods.append({"from": _day(s["seen"]), "to": _day(s["seen"]), "snapshots": 0,
+                            "registrar": labels.get(reg_seq[i] or "", None), "iana_id": s.get("iana_id"),
+                            "created": created_seq[i], "name_servers": list(ns_seq[i] or ()),
+                            "privacy_services": [], "registrant": {}, "_snaps": []})
+            prev_key = key
+        p = periods[-1]
+        p["to"] = _day(s["seen"])
+        p["snapshots"] += 1
+        p["_snaps"].append(s)
+        if not p.get("iana_id") and s.get("iana_id"):
+            p["iana_id"] = s["iana_id"]
+        svc = (s.get("privacy") or {}).get("service")
+        if svc and svc not in p["privacy_services"]:
+            p["privacy_services"].append(svc)
+        for field, item in ((s.get("contacts") or {}).get("registrant") or {}).items():
+            if field not in PERIOD_FIELDS:
+                continue
+            values = p["registrant"].setdefault(field, [])
+            if not any(v["value"] == item["value"] for v in values):
+                values.append({k: v for k, v in item.items() if k != "variants"})
+        if s.get("registrant_email_domain"):
+            doms = p.setdefault("registrant_email_domains", [])
+            if s["registrant_email_domain"] not in doms:
+                doms.append(s["registrant_email_domain"])
+
+    # Registrant contact and privacy changes: registrar-view records only (registry views have none).
+    last_contact: dict[str, dict[str, Any]] = {}
+    last_privacy: tuple[str | None, str | None] | None = None
+    for s in snaps:
+        if s.get("view") != "registrar":
+            continue
+        for field, item in _registrant_values(s).items():
+            before = last_contact.get(field)
+            if before and before["value"] != item["value"]:
+                change = {"type": "registrant_contact", "field": f"registrant.{field}",
+                          "seen": _day(s["seen"]), "previous_seen": before["_seen"],
+                          "from": before["value"], "to": item["value"],
+                          "vt_hashed": bool(item.get("vt_hashed") or before.get("vt_hashed")),
+                          "privacy_value": bool(item.get("privacy_value") or before.get("privacy_value"))}
+                if bool(item.get("vt_hashed")) != bool(before.get("vt_hashed")):
+                    change["note"] = "one side is hashed and the other plain: this may be the same value"
+                changes.append(change)
+            last_contact[field] = dict(item, _seen=_day(s["seen"]))
+        svc = (s.get("privacy") or {}).get("service")
+        if not svc and not s.get("registrant_email_domain"):
+            continue  # nothing visible to tell either way (e-mail redacted or missing)
+        if last_privacy is not None and svc != last_privacy[0]:
+            changes.append({"type": "privacy", "seen": _day(s["seen"]), "previous_seen": last_privacy[1],
+                            "from": last_privacy[0], "to": svc})
+        last_privacy = (svc, _day(s["seen"]))
+    changes.sort(key=lambda c: (c.get("seen") or "", c["type"]))
+
+    for p in periods:
+        p.pop("_snaps")
+        if not p["registrant"]:
+            p.pop("registrant")
+        if not p["privacy_services"]:
+            p.pop("privacy_services")
+
+    latest_created = created_seq[-1]
+    first_of_reg = next((s for s, c in zip(snaps, created_seq) if c == latest_created), snaps[0])
+    at_creation: dict[str, Any] | None = None
+    if latest_created and registrar_label(first_of_reg):
+        gap = _days_between(latest_created, _day(first_of_reg["seen"]))
+        at_creation = {"registrar": registrar_label(first_of_reg), "created": latest_created,
+                       "first_snapshot": _day(first_of_reg["seen"]), "days_after_creation": gap}
+        if gap is not None and gap > 30:
+            at_creation["note"] = (f"the first snapshot of this registration is {gap} days after creation: a "
+                                   "transfer before it would not show here")
+    services = sorted({(s.get("privacy") or {}).get("service") for s in snaps} - {None})
+    summary = {
+        "snapshots": len(snaps),
+        "first_seen": _day(snaps[0]["seen"]),
+        "last_seen": _day(snaps[-1]["seen"]),
+        "created": latest_created,
+        "current_registrar": labels.get(reg_seq[-1] or "", None),
+        "earliest_registrar": labels.get(reg_seq[0] or "", None),
+        "registrar_at_creation": at_creation,
+        "registrar_transfers": sum(1 for c in changes if c["type"] == "registrar_transfer"),
+        "re_registered": any(c["type"] == "re_registered" for c in changes),
+        "name_server_changes": sum(1 for c in changes if c["type"] == "name_servers"),
+        "privacy_services": services,
+        "current_name_servers": list(ns_seq[-1] or ()),
+        "smoothed_blips": {"name_servers": ns_blips, "created": created_blips} if ns_blips or created_blips
+        else None,
+    }
+    return {"periods": periods, "changes": changes, "summary": summary}
+
+
+def _days_between(a: str | None, b: str | None) -> int | None:
+    try:
+        return (datetime.strptime(str(b), "%Y-%m-%d") - datetime.strptime(str(a), "%Y-%m-%d")).days
+    except (TypeError, ValueError):
+        return None
+
+
+def contact_pivots(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Hashed / plain registrant values usable to compare domains: not placeholders, not weak, not a
+    privacy service's.  [{field, value, vt_hashed, first_seen, last_seen}]"""
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for s in snapshots:
+        for role in ("registrant",):
+            for field, item in ((s.get("contacts") or {}).get(role) or {}).items():
+                if field not in CONTACT_CHANGE_FIELDS or item.get("privacy_value") or item.get("weak_pivot"):
+                    continue
+                value = item.get("hash") if field == "email" and item.get("hash") else item.get("value")
+                if not value:
+                    continue
+                key = (f"{role}.{field}", str(value))
+                row = out.setdefault(key, {"field": key[0], "value": key[1],
+                                           "vt_hashed": bool(item.get("vt_hashed")),
+                                           "first_seen": _day(s.get("seen")), "last_seen": _day(s.get("seen"))})
+                day = _day(s.get("seen"))
+                if day and (not row["first_seen"] or day < row["first_seen"]):
+                    row["first_seen"] = day
+                if day and (not row["last_seen"] or day > row["last_seen"]):
+                    row["last_seen"] = day
+    return sorted(out.values(), key=lambda r: (r["field"], r["value"]))

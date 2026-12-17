@@ -29,6 +29,7 @@ PIVOT_USAGE = {
     "wayback": ("usage: wb versions <url> [from=YYYYMMDD] [to=YYYYMMDD] [all|day] [n=N]\n"
                 "       wb snap <url> <timestamp> [vs=<timestamp>] [body] [tag=<label>]   (archive.org only)"),
     "otx": "usage: otx pulse <id|link> [type=domain,ip] [n=N]",
+    "whois": "usage: whois history <domain> [pages=N] [n=N] [all]   (VirusTotal historical WHOIS)",
     "baseline": "usage: baseline <name-pattern> [asn=N] [n=20] [observed=0.4] [since=YYYY-MM-DD] [max=N]",
 }
 
@@ -138,6 +139,23 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         return "otx_pulse", kwargs
     elif cmd in ("wb", "wayback", "ar") and sub in ("versions", "ver", "snap", "snapshot"):
         return _parse_wayback(sub, parts[2:])
+    elif cmd in ("whois", "wh") and sub in ("history", "hist"):
+        words, opts = _split_options(parts[2:], {"pages", "n"})
+        flags = {w.lower() for w in words if w.lower() == "all"}
+        words = [w for w in words if w.lower() != "all"]
+        if len(words) > 1:
+            return PIVOT_USAGE["whois"]
+        domain = refang(words[0]) if words else last_target
+        if not domain:
+            return PIVOT_USAGE["whois"]
+        kwargs = {"domain": domain}
+        if opts.get("pages", "").isdigit():
+            kwargs["max_pages"] = int(opts["pages"])
+        if opts.get("n", "").isdigit():
+            kwargs["limit"] = int(opts["n"])
+        if "all" in flags:
+            kwargs["all_contacts"] = True
+        return "whois_history", kwargs
     elif cmd not in ("reverse", "record", "ct"):
         return None
     if cmd == "reverse":
@@ -353,7 +371,8 @@ def next_page(last: dict) -> tuple[str, dict] | None:
     if result.get("next_offset") is not None and method in _OFFSET_METHODS:
         kwargs["offset"] = result["next_offset"]
         return method, kwargs
-    if result.get("next_cursor") and method in ("urlscan_search", "censys_search", "wayback_versions"):
+    if result.get("next_cursor") and method in ("urlscan_search", "censys_search", "wayback_versions",
+                                                     "whois_history"):
         kwargs["cursor"] = result["next_cursor"]
         return method, kwargs
     if result.get("next_page") and method in ("shodan_search", "fingerprint_search"):

@@ -299,9 +299,22 @@ class BulkToolsMixin:
         if shared:
             warnings.append(f"{shared} entities are shared by more than one target (listed first): check noise "
                             "tags and the shared-infrastructure caveat before treating them as links")
+        kind_extra: dict[str, Any] = {}
+        if job.get("kind") == "whois_history":
+            from stealthops.service.whois_history_tools import PIVOT_NOTE, shared_contact_values
+            kind_extra["shared_contact_values"] = shared_contact_values(rows)
+            kind_extra["pivot_note"] = PIVOT_NOTE
+            if kind_extra["shared_contact_values"]:
+                warnings.append(f"{len(kind_extra['shared_contact_values'])} registrant values appear on more than "
+                                "one domain (shared_contact_values): leads, not proof (see pivot_note)")
+            deeper = sum(1 for r in rows if r.get("more_history"))
+            if deeper:
+                warnings.append(f"{deeper} domains have older snapshots than were fetched (more_history): their "
+                                "registrar_at_creation may be later than creation; run whois_history on them with "
+                                "max_pages=N")
         return self._envelope(
             _tool, job["id"], target_type="bulk", results={}, entities=merged if off == 0 else [],
             cap=MAX_LIST_CAP, warnings=warnings, job=progress, rows=page, rows_total=len(rows),
             next_rows_offset=off + lim if off + lim < len(rows) or not done else None, networks=clusters,
             plan=job["plan"], skipped=job["skipped"], trimmed=job["trimmed"],
-            quota={p: budget.snapshot(p) for p in job["plan"]})
+            quota={p: budget.snapshot(p) for p in job["plan"]}, **kind_extra)
