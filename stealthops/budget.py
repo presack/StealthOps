@@ -41,6 +41,8 @@ DEFAULT_LIMITS: dict[str, dict[str, int]] = {
     "shodan_scan": {"month": 20},               # on-demand scan credits (1 per IP); replaced by the account's
                                                 # balance from /api-info once a key is seen
     "securitytrails": {"month": 50},            # free tier
+    "wayback_archive": {"minute": 15},          # wayback_versions / wayback_snapshot HTTP calls: archive.org
+                                                # blocks clients that call too fast
 }
 
 _WINDOWS = ("minute", "day", "month")

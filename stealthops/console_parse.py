@@ -26,6 +26,8 @@ PIVOT_USAGE = {
              "[type=..] [nonoise]\n       case tag <value> <pivot|detect|review|context> [note] | "
              "case add <value ...> [tier=..] [note=..]"),
     "export": "usage: export [json|csv] [tier=pivot,detect] [noise] [raw] [case=<name>]",
+    "wayback": ("usage: wb versions <url> [from=YYYYMMDD] [to=YYYYMMDD] [all|day] [n=N]\n"
+                "       wb snap <url> <timestamp> [vs=<timestamp>] [body] [tag=<label>]   (archive.org only)"),
     "baseline": "usage: baseline <name-pattern> [asn=N] [n=20] [observed=0.4] [since=YYYY-MM-DD] [max=N]",
 }
 
@@ -123,6 +125,8 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         return _parse_case_command(cmd, parts)
     elif cmd in ("fp", "fingerprint"):
         return _parse_fingerprint(parts)
+    elif cmd in ("wb", "wayback", "ar") and sub in ("versions", "ver", "snap", "snapshot"):
+        return _parse_wayback(sub, parts[2:])
     elif cmd not in ("reverse", "record", "ct"):
         return None
     if cmd == "reverse":
@@ -224,6 +228,39 @@ def _parse_fingerprint(parts: list[str]) -> tuple[str, dict] | str:
     return "fingerprint_search", kwargs
 
 
+def _parse_wayback(sub: str, tokens: list[str]) -> tuple[str, dict] | str:
+    """wb versions <url> [from=] [to=] [all|day] [n=N]  |  wb snap <url> <ts> [vs=<ts>] [body] [tag=..]."""
+    if sub in ("versions", "ver"):
+        words, opts = _split_options(tokens, {"from", "to", "n"})
+        flags = {w.lower() for w in words if w.lower() in ("all", "day")}
+        words = [w for w in words if w.lower() not in ("all", "day")]
+        if len(words) != 1:
+            return PIVOT_USAGE["wayback"]
+        kwargs: dict = {"url": refang(words[0])}
+        if opts.get("from"):
+            kwargs["from_date"] = opts["from"]
+        if opts.get("to"):
+            kwargs["to_date"] = opts["to"]
+        if "all" in flags:
+            kwargs["collapse"] = "none"
+        elif "day" in flags:
+            kwargs["collapse"] = "timestamp:8"
+        if opts.get("n", "").isdigit():
+            kwargs["limit"] = int(opts["n"])
+        return "wayback_versions", kwargs
+    words, opts = _split_options(tokens, {"vs", "tag"})
+    body = any(w.lower() == "body" for w in words)
+    words = [w for w in words if w.lower() != "body"]
+    if len(words) != 2:
+        return PIVOT_USAGE["wayback"]
+    kwargs = {"url": refang(words[0]), "timestamp": words[1], "include_body": body}
+    if opts.get("vs"):
+        kwargs["compare_to"] = opts["vs"]
+    if opts.get("tag"):
+        kwargs["evidence_tag"] = opts["tag"]
+    return "wayback_snapshot", kwargs
+
+
 _OFFSET_METHODS = {"reverse_lookup", "record_search", "ct_search", "urlscan_result", "case_show"}
 
 
@@ -305,7 +342,7 @@ def next_page(last: dict) -> tuple[str, dict] | None:
     if result.get("next_offset") is not None and method in _OFFSET_METHODS:
         kwargs["offset"] = result["next_offset"]
         return method, kwargs
-    if result.get("next_cursor") and method in ("urlscan_search", "censys_search"):
+    if result.get("next_cursor") and method in ("urlscan_search", "censys_search", "wayback_versions"):
         kwargs["cursor"] = result["next_cursor"]
         return method, kwargs
     if result.get("next_page") and method in ("shodan_search", "fingerprint_search"):

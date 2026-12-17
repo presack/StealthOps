@@ -577,6 +577,92 @@ def _data_lines(data: Any, full: bool, indent: str = "  ") -> list[str]:
     return out
 
 
+def _wayback_lines(tool: str, data: dict[str, Any], full: bool) -> list[str]:
+    """wayback_versions: digest table + changes + captures; wayback_snapshot: capture facts + diff."""
+    out: list[str] = []
+    if tool == "wayback_versions":
+        out.append(f"  {data.get('capture_count', 0)} capture(s) listed  {str(data.get('first_capture') or '-')[:10]} .. "
+                   f"{str(data.get('last_capture') or '-')[:10]}  collapse={data.get('collapse')}  "
+                   f"distinct contents={data.get('distinct_digests', 0)}")
+        digests = data.get("digests") or []
+        if digests:
+            out.append("  contents (digest | first .. last capture | captures | status):")
+            for row in digests if full else digests[:15]:
+                out.append(f"    {str(row.get('digest'))[:12]}  {str(row.get('first_archived_at'))[:10]} .. "
+                           f"{str(row.get('last_archived_at'))[:10]}  x{row.get('captures')}  "
+                           f"{','.join(row.get('statuses') or [])}")
+            if not full and len(digests) > 15:
+                out.append(f"    (+{len(digests) - 15} more, use `full`)")
+        changes = data.get("changes") or []
+        if changes:
+            out.append("  content changes:")
+            for c in changes if full else changes[-15:]:
+                after = f"after {c['changed_after']} " if c.get("changed_after") else ""
+                out.append(f"    {after}by {c.get('changed_by')}: {str(c.get('from_digest'))[:12]} -> "
+                           f"{str(c.get('to_digest'))[:12]}  ({c.get('from_status')} -> {c.get('to_status')})")
+            if not full and len(changes) > 15:
+                out.append(f"    (last 15 of {len(changes)}, use `full`)")
+        caps = data.get("captures") or []
+        if caps:
+            out.append("  captures (timestamp | status | type | digest):")
+            for c in caps if full else caps[-25:]:
+                orig = f"  {c['original']}" if c.get("original") else ""
+                out.append(f"    {c.get('timestamp')}  {c.get('status') or '-':>3}  {str(c.get('mimetype') or '-'):<16} "
+                           f"{str(c.get('digest') or '-')[:12]}{orig}")
+            if not full and len(caps) > 25:
+                out.append(f"    (last 25 of {len(caps)}, use `full`)")
+        out.append(f"  view: {data.get('view_url_template')}")
+        return out
+    out.append(f"  archived_at={data.get('archived_at')}  status={data.get('status_code')}  "
+               f"type={_short(data.get('content_type'), 40)}  bytes={data.get('body_bytes_read')}"
+               + ("  (truncated)" if data.get("truncated") else ""))
+    out.append(f"  sha256={data.get('body_sha256')}")
+    if data.get("title"):
+        out.append(f"  title: {_short(data['title'], 100)}")
+    out.append(f"  view: {data.get('view_url')}")
+    for hop in data.get("redirects") or []:
+        out.append(f"  redirect ({hop.get('status')}) -> {hop.get('to_timestamp')} {_short(hop.get('to_url'), 80)}")
+    orig = data.get("original_headers") or {}
+    for name in ("server", "last-modified", "location", "content-type"):
+        if orig.get(name):
+            out.append(f"  original {name}: {_short(orig[name], 80)}")
+    for kind in ("trackers", "contacts"):
+        values = [str(t.get("value")) for t in data.get(kind) or [] if isinstance(t, dict)]
+        if values:
+            out.append(f"  {kind}: {', '.join(values[:10])}")
+    if data.get("asset_url_count"):
+        out.append(f"  asset URLs: {data['asset_url_count']}")
+    fp = data.get("fingerprints") or {}
+    if fp.get("html_hash") is not None:
+        out.append(f"  html_hash={fp.get('html_hash')}" + (f"  title_hash={fp['title_hash']}" if "title_hash" in fp else ""))
+    ev = data.get("evidence") or {}
+    if ev.get("saved"):
+        out.append(f"  evidence: {ev.get('record_path')}")
+    cmp_ = data.get("comparison")
+    if isinstance(cmp_, dict):
+        out.append("")
+        if cmp_.get("error"):
+            out.append(f"  compare with {cmp_.get('other_timestamp')}: {cmp_['error']}")
+        elif cmp_.get("same_body"):
+            out.append(f"  compare with {cmp_.get('other_archived_at')}: identical body")
+        else:
+            out.append(f"  compare with {cmp_.get('other_archived_at')} ({cmp_.get('compared')}): "
+                       f"+{cmp_.get('lines_added')} / -{cmp_.get('lines_removed')} lines")
+            diff = str(cmp_.get("diff") or "").splitlines()
+            shown = diff if full else diff[:80]
+            out.extend(f"    {line}" for line in shown)
+            if len(shown) < len(diff):
+                out.append(f"    (+{len(diff) - len(shown)} more diff lines, use `full`)")
+    if data.get("body"):
+        out.append("")
+        out.append("  --- body ---")
+        body_lines = str(data["body"]).splitlines()
+        out.extend(f"  {line}" for line in (body_lines if full else body_lines[:60]))
+        if not full and len(body_lines) > 60:
+            out.append(f"  (+{len(body_lines) - 60} more lines, use `full`)")
+    return out
+
+
 def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool = False) -> str:
     """Console rendering of any service-layer result (reverse/record/ct/shodan/urlscan ...):
     header, scalar extras, per-source data, entities, warnings and paging hints."""
@@ -605,7 +691,10 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
         cached = " (cached)" if entry.get("cached_at") else ""
         lines.append("")
         lines.append(f"[{source}] {state}{cached}" + (f": {entry['error']}" if entry.get("error") else ""))
-        lines.extend(_data_lines(entry.get("data"), full))
+        if tool in ("wayback_versions", "wayback_snapshot") and entry.get("ok"):
+            lines.extend(_wayback_lines(tool, entry.get("data") or {}, full))
+        else:
+            lines.extend(_data_lines(entry.get("data"), full))
     entities = result.get("entities") or []
     if entities:
         total = result.get("entity_count") or len(entities)

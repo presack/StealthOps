@@ -13,6 +13,11 @@ from stealthops.formatter import format_enrichment_report
 
 DOMAIN = "evil-target.example"
 
+@pytest.fixture(autouse=True)
+def _no_retry_wait(monkeypatch):  # noqa: ANN001
+    monkeypatch.setattr(wayback, "_RETRY_DELAYS", (0.0, 0.0))
+
+
 TIMELINE = [["timestamp", "statuscode"], ["20190105120000", "200"], ["20240301000000", "301"]]
 
 

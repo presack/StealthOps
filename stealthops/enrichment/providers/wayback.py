@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
@@ -39,6 +41,23 @@ _SNAPSHOT_LIMIT = 500
 
 _NOTABLE_PATH_CAP = 20
 
+# Retries for brief Wayback failures (503 "Temporarily Offline" HTML, 429, connection drops):
+# the wait before retry 1, 2, ...  Domain lookups retry once, the per-URL tools twice.
+_RETRY_DELAYS = (2.0, 5.0)
+_RETRY_STATUS = frozenset({429, 502, 503, 504})
+
+_REPLAY_BASE = "https://web.archive.org/web/"
+_ARCHIVE_HOST = "web.archive.org"
+_VERSIONS_TIMEOUT = (6, 30)
+_VERSIONS_DEADLINE = 45.0
+_VERSIONS_LIMIT_DEFAULT = 200
+_VERSIONS_LIMIT_MAX = 1000
+_SNAPSHOT_TIMEOUT = (10, 40)
+_SNAPSHOT_DEADLINE = 60.0
+_SNAPSHOT_MAX_REDIRECTS = 5
+_TIMESTAMP_RE = re.compile(r"^\d{4,14}$")
+_REPLAY_PATH_RE = re.compile(r"^/web/(\d{4,14})(?:[a-z]{2}_)?/(.+)$", re.S)
+
 # Path segments that warrant highlighting (admin panels, login pages, etc.)
 _NOTABLE_SEGMENTS = frozenset({
     "admin", "administrator", "login", "signin", "signup", "register",
@@ -70,10 +89,40 @@ def _timeout_text(exc: Exception, timeout: Any) -> str:
     return short_http_error(exc) if hasattr(exc, "response") else str(exc)[:200]
 
 
+def _retryable(resp: requests.Response | None, exc: Exception | None) -> bool:
+    """A brief Wayback failure worth one more try: connection drop, 429/5xx, or an HTML outage page
+    from the CDX API.  A read timeout is not retried here (the call was already slow)."""
+    if exc is not None:
+        return isinstance(exc, requests.ConnectionError) and "timed out" not in str(exc).lower()
+    if resp is None:
+        return False
+    if resp.status_code in _RETRY_STATUS:
+        return True
+    return "html" in str(resp.headers.get("content-type", "")).lower()
+
+
+def _get_with_retry(url: str, retries: int = 1, **kwargs: Any) -> requests.Response:
+    """requests.get plus up to `retries` retries after _RETRY_DELAYS on brief failures."""
+    for attempt in range(retries + 1):
+        try:
+            resp = requests.get(url, **kwargs)
+        except requests.RequestException as exc:
+            if attempt < retries and _retryable(None, exc):
+                time.sleep(_RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)])
+                continue
+            raise
+        if attempt < retries and _retryable(resp, None):
+            resp.close()
+            time.sleep(_RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)])
+            continue
+        return resp
+    raise RuntimeError("unreachable")  # pragma: no cover
+
+
 def _fetch_timeline(domain: str) -> dict[str, Any]:
     """Monthly-collapsed snapshot history for the root domain."""
     try:
-        resp = requests.get(
+        resp = _get_with_retry(
             _CDX_BASE,
             params={
                 "url": domain,
@@ -151,7 +200,7 @@ def _fetch_urls(domain: str) -> dict[str, Any]:
     """Wildcard URL/subdomain discovery for the domain."""
     limit = _url_limit()
     try:
-        resp = requests.get(
+        resp = _get_with_retry(
             _CDX_BASE,
             params={
                 "url": domain,
@@ -229,6 +278,299 @@ def _fetch_urls(domain: str) -> dict[str, Any]:
         out["url_discovery_error"] = f"partial: URL list cut at the {why} ({len(url_data)} rows kept)"
         out["partial"] = True
     return out
+
+
+# ---------------------------------------------------------------------------
+# Per-URL tools (service.wayback_versions / wayback_snapshot).  Both talk to the
+# archive only: the archived site is never contacted.  `proxies` (Tor in strict
+# mode) come from the caller; with proxies, environment proxy settings are ignored.
+# ---------------------------------------------------------------------------
+
+def _session(proxies: dict[str, str] | None) -> requests.Session:
+    session = requests.Session()
+    if proxies:
+        session.trust_env = False
+    return session
+
+
+def clean_timestamp(value: Any) -> str | None:
+    """YYYY[MM[DD[hh[mm[ss]]]]] digits from '2024', '2024-03-01', '20240301120000'; None if invalid."""
+    digits = re.sub(r"[-:TZ ]", "", str(value or "").strip())
+    return digits if _TIMESTAMP_RE.match(digits) else None
+
+
+def _iso_ts(ts: str) -> str | None:
+    ts = str(ts or "")
+    if len(ts) < 8 or not ts[:8].isdigit():
+        return None
+    ts = (ts + "000000")[:14]
+    return f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}T{ts[8:10]}:{ts[10:12]}:{ts[12:14]}Z"
+
+
+def _attempt(session: requests.Session, url: str, retries: int, transient: Any, **kwargs: Any,
+             ) -> tuple[requests.Response, int]:
+    """session.get with retries on brief failures; transient(resp) decides for answers.
+    Returns (response, attempts made)."""
+    for attempt in range(retries + 1):
+        try:
+            resp = session.get(url, **kwargs)
+        except requests.RequestException as exc:
+            if attempt < retries and _retryable(None, exc):
+                time.sleep(_RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)])
+                continue
+            exc.attempts = attempt + 1  # type: ignore[attr-defined]
+            raise
+        if attempt < retries and transient(resp):
+            resp.close()
+            time.sleep(_RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)])
+            continue
+        return resp, attempt + 1
+    raise RuntimeError("unreachable")  # pragma: no cover
+
+
+def versions(url: str, from_: str | None = None, to: str | None = None, collapse: str = "digest",
+             limit: int = _VERSIONS_LIMIT_DEFAULT, cursor: str | None = None,
+             proxies: dict[str, str] | None = None) -> dict[str, Any]:
+    """Archived captures of ONE URL (CDX exact match), oldest first.
+
+    collapse: "digest" (drop back-to-back identical captures), "none", or "timestamp:N".
+    cursor: the resume_key of the previous page.  The CDX `length` field is the size of the
+    archived (compressed) WARC record, not of the page: reported as record_length."""
+    limit = max(1, min(_VERSIONS_LIMIT_MAX, int(limit or _VERSIONS_LIMIT_DEFAULT)))
+    params: dict[str, str] = {"url": url, "fl": "timestamp,statuscode,mimetype,digest,length,original",
+                              "limit": str(limit), "showResumeKey": "true"}
+    if collapse and collapse != "none":
+        params["collapse"] = collapse
+    if from_:
+        params["from"] = from_
+    if to:
+        params["to"] = to
+    if cursor:
+        params["resumeKey"] = cursor
+    session = _session(proxies)
+    calls = 0
+    try:
+        try:
+            resp, calls = _attempt(session, _CDX_BASE, 2, lambda r: _retryable(r, None), params=params,
+                                   timeout=_VERSIONS_TIMEOUT, stream=True, proxies=proxies)
+        except requests.RequestException as exc:
+            return {"error": _timeout_text(exc, _VERSIONS_TIMEOUT), "transient": True,
+                    "calls_made": getattr(exc, "attempts", 1)}
+        try:
+            if "html" in str(resp.headers.get("content-type", "")).lower():
+                return {"error": f"http {resp.status_code}: Wayback CDX answered with an HTML page "
+                                 "(temporarily offline or overloaded; try again later)",
+                        "transient": True, "calls_made": calls}
+            if resp.status_code >= 400:
+                return {"error": short_http_error(resp), "transient": resp.status_code >= 500,
+                        "calls_made": calls}
+            lines, stop = _read_lines(resp, _VERSIONS_DEADLINE)
+        except requests.RequestException as exc:
+            return {"error": _timeout_text(exc, _VERSIONS_TIMEOUT), "transient": True, "calls_made": calls}
+        finally:
+            resp.close()
+    finally:
+        session.close()
+
+    captures: list[dict[str, Any]] = []
+    resume_key = None
+    blank_seen = False
+    for line in lines:
+        if not line.strip():
+            blank_seen = True
+            continue
+        parts = line.strip().split(" ")
+        if blank_seen and len(parts) == 1:
+            resume_key = parts[0]
+            continue
+        if len(parts) < 6 or not parts[0].isdigit():
+            continue
+        ts, status, mime, digest, length = parts[:5]
+        original = " ".join(parts[5:])
+        captures.append({
+            "timestamp": ts,
+            "archived_at": _iso_ts(ts),
+            "status": None if status in ("-", "") else status,
+            "mimetype": None if mime in ("-", "", "unk") else mime,
+            "digest": None if digest in ("-", "") else digest,
+            "record_length": int(length) if length.isdigit() else None,
+            "original": original,
+            "snapshot_url": f"{_REPLAY_BASE}{ts}/{original}",
+        })
+        if len(captures) >= limit:
+            break
+    out: dict[str, Any] = {"captures": captures, "calls_made": calls,
+                           "resume_key": resume_key if captures else None}
+    if stop:
+        out["partial"] = True
+        out["transient"] = True
+        out["partial_error"] = (f"partial: capture list cut at the {int(_VERSIONS_DEADLINE)}s read deadline"
+                                if stop == "deadline" else "partial: capture list cut at the 2 MB read cap")
+    return out
+
+
+def _read_lines(resp: requests.Response, deadline: float) -> tuple[list[str], str]:
+    """Every line of a streamed text body, bounded by _URL_MAX_BYTES and a wall-clock deadline."""
+    lines: list[str] = []
+    buffer = b""
+    read = 0
+    started = time.monotonic()
+    for chunk in resp.iter_content(chunk_size=16384):
+        if not chunk:
+            continue
+        read += len(chunk)
+        buffer += chunk
+        *complete, buffer = buffer.split(b"\n")
+        lines.extend(c.decode("utf-8", "replace") for c in complete)
+        if read > _URL_MAX_BYTES:
+            return lines, "byte_cap"
+        if time.monotonic() - started > deadline:
+            return lines, "deadline"
+    if buffer:
+        lines.append(buffer.decode("utf-8", "replace"))
+    return lines, ""
+
+
+def summarize_versions(captures: list[dict[str, Any]], collapsed: bool) -> dict[str, Any]:
+    """Per-digest table (first/last capture, count) and the points where the content changed.
+
+    With collapse=digest, back-to-back identical captures are hidden: a change happened after the
+    previous listed capture's run and at or before the next listed capture (changed_by).  Without
+    collapse, changed_after is the last capture with the old content: an exact bracket."""
+    digests: dict[str, dict[str, Any]] = {}
+    changes: list[dict[str, Any]] = []
+    previous: dict[str, Any] | None = None
+    for cap in captures:
+        digest = cap.get("digest")
+        if not digest:
+            continue
+        row = digests.setdefault(digest, {"digest": digest, "first_capture": cap["timestamp"],
+                                          "last_capture": cap["timestamp"], "captures": 0,
+                                          "statuses": [], "mimetype": cap.get("mimetype")})
+        row["last_capture"] = cap["timestamp"]
+        row["captures"] += 1
+        if cap.get("status") and cap["status"] not in row["statuses"]:
+            row["statuses"].append(cap["status"])
+        if previous is not None and previous.get("digest") != digest:
+            change = {"from_digest": previous["digest"], "to_digest": digest, "changed_by": cap["timestamp"],
+                      "from_status": previous.get("status"), "to_status": cap.get("status")}
+            if not collapsed:
+                change["changed_after"] = previous["timestamp"]
+            changes.append(change)
+        previous = cap
+    table = sorted(digests.values(), key=lambda r: r["first_capture"])
+    for row in table:
+        row["first_archived_at"] = _iso_ts(row["first_capture"])
+        row["last_archived_at"] = _iso_ts(row["last_capture"])
+    return {"distinct_digests": len(table), "digests": table, "changes": changes,
+            "returned_to_earlier_content": [c["changed_by"] for i, c in enumerate(changes)
+                                            if any(p["from_digest"] == c["to_digest"] for p in changes[:i])]}
+
+
+def _replay_url(timestamp: str, url: str) -> str:
+    return f"{_REPLAY_BASE}{timestamp}id_/{url}"
+
+
+def _replay_parts(location: str) -> tuple[str, str] | None:
+    """(timestamp, original URL) when location is a web.archive.org replay URL, else None."""
+    parsed = urlparse(location)
+    if (parsed.hostname or "").lower() != _ARCHIVE_HOST or parsed.scheme != "https":
+        return None
+    path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    m = _REPLAY_PATH_RE.match(path)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def snapshot(url: str, timestamp: str, max_bytes: int, proxies: dict[str, str] | None = None) -> dict[str, Any]:
+    """The archived body of `url` at (or nearest to) `timestamp`, as captured (`id_` replay: no
+    archive toolbar, no rewritten links).  Redirects are followed only inside web.archive.org
+    (the archive moving to the nearest capture, or a capture that was itself a redirect).
+    Returns the raw body bytes under `body` for the caller to store; never interpreted here."""
+    from urllib.parse import urljoin
+
+    session = _session(proxies)
+    calls = 0
+    hops: list[dict[str, Any]] = []
+    current = _replay_url(timestamp, url)
+
+    def transient(resp: requests.Response) -> bool:
+        return resp.status_code in _RETRY_STATUS and not resp.headers.get("memento-datetime")
+
+    try:
+        while True:
+            try:
+                resp, made = _attempt(session, current, 2, transient, timeout=_SNAPSHOT_TIMEOUT, stream=True,
+                                      allow_redirects=False, proxies=proxies)
+            except requests.RequestException as exc:
+                calls += getattr(exc, "attempts", 1)
+                return {"error": _timeout_text(exc, _SNAPSHOT_TIMEOUT).replace("Wayback CDX", "Wayback"),
+                        "transient": True, "calls_made": calls, "redirects": hops}
+            calls += made
+            if resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308):
+                location = urljoin(current, resp.headers.get("location") or "")
+                resp.close()
+                parts = _replay_parts(location)
+                if parts is None:
+                    return {"error": "redirect_outside_archive", "location": location[:500],
+                            "calls_made": calls, "redirects": hops}
+                hops.append({"status": resp.status_code, "to_timestamp": parts[0], "to_url": parts[1][:500]})
+                if len(hops) > _SNAPSHOT_MAX_REDIRECTS:
+                    return {"error": "too_many_redirects", "calls_made": calls, "redirects": hops}
+                current = _replay_url(parts[0], parts[1])
+                continue
+            break
+        try:
+            if transient(resp):
+                return {"error": f"http {resp.status_code}: Wayback replay unavailable (try again later)",
+                        "transient": True, "calls_made": calls, "redirects": hops}
+            memento = resp.headers.get("memento-datetime")
+            if resp.status_code == 404 and not memento:
+                return {"error": "not_archived", "calls_made": calls, "redirects": hops}
+            digest = hashlib.sha256()
+            body = b""
+            truncated = False
+            started = time.monotonic()
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                if len(body) >= max_bytes:  # more data after the cap
+                    truncated = True
+                    break
+                room = max_bytes - len(body)
+                body += chunk[:room]
+                if len(chunk) > room:
+                    truncated = True
+                    break
+                if time.monotonic() - started > _SNAPSHOT_DEADLINE:
+                    truncated = True
+                    break
+            digest.update(body)
+            headers = resp.headers
+            parts = _replay_parts(current) or (timestamp, url)
+            orig = {k[len("x-archive-orig-"):]: ("[cookie value omitted]" if k.lower().endswith("set-cookie") else v)
+                    for k, v in headers.items() if k.lower().startswith("x-archive-orig-")}
+            return {
+                "requested_timestamp": timestamp,
+                "archived_timestamp": parts[0],
+                "archived_at": _iso_ts(parts[0]),
+                "memento_datetime": memento,
+                "original_url": parts[1],
+                "replay_url": current,
+                "view_url": f"{_REPLAY_BASE}{parts[0]}/{parts[1]}",
+                "status_code": resp.status_code,
+                "content_type": headers.get("content-type", ""),
+                "original_headers": orig,
+                "redirects": hops,
+                "body": body,
+                "sha256": digest.hexdigest(),
+                "size": len(body),
+                "truncated": truncated,
+                "calls_made": calls,
+            }
+        finally:
+            resp.close()
+    finally:
+        session.close()
 
 
 def run(target: str, key: str) -> dict[str, Any]:

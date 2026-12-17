@@ -38,7 +38,7 @@ StealthOps: privacy-hardened infrastructure OSINT (domains, IPs, URLs, ASNs).
 Rules this server enforces:
 - Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, vt_file, reverse_lookup,
   record_search, shodan_search, shodan_history, censys_search, censys_history, fingerprint_search, bulk_lookup, bulk_status, urlscan_result, ct_search,
-  baseline_check,
+  baseline_check, wayback_versions, wayback_snapshot,
   list_providers) use
   third-party data only and never contact the target or its nameservers. evidence_list / evidence_get
   read the local evidence store and use no network.
@@ -371,6 +371,47 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         20-60 s) and sometimes overloaded; results are cached. include_expired=true for history."""
         return await call(service.ct_search, domain, include_expired=include_expired, fresh=fresh,
                           defang=defang, offset=offset, limit=limit)
+
+    @server.tool(annotations=passive)
+    async def wayback_versions(url: str, from_date: str | None = None, to_date: str | None = None,
+                               collapse: str = "digest", limit: int = 100, cursor: str | None = None,
+                               fresh: bool = False, defang: bool = False) -> dict[str, Any]:
+        """Archived versions of ONE URL in the Wayback Machine (passive: archive.org only, the site is
+        never contacted). Exact-URL match, oldest first: timestamp, status, mimetype, digest
+        (content hash), record_length (archived record size, NOT page size). Also `digests` (each
+        distinct content with first/last capture and count), `changes` (where the digest changed;
+        changed_by = first capture with the new content) and returned_to_earlier_content. collapse:
+        "digest" (default, drops back-to-back identical captures, so a change happened at or before
+        changed_by), "none" (every capture; changes also get changed_after = the last capture with
+        the old content, an exact bracket), or "timestamp:N" (one per N-digit timestamp prefix, e.g.
+        timestamp:8 = one per day). from_date/to_date: YYYY, YYYYMMDD, YYYY-MM-DD. limit up to 1000;
+        page with next_cursor -> cursor. No captures: try the http/https or www variant. Then read a
+        capture with wayback_snapshot. Retries brief archive outages; calls count against the
+        wayback_archive budget (15/minute)."""
+        return await call(service.wayback_versions, url, from_date=from_date, to_date=to_date, collapse=collapse,
+                          limit=limit, cursor=cursor, fresh=fresh, defang=defang)
+
+    @server.tool(annotations=passive)
+    async def wayback_snapshot(url: str, timestamp: str, max_bytes: int = 524288, include_body: bool = False,
+                               save_evidence: bool = True, compare_to: str | None = None,
+                               evidence_tag: str | None = None, fresh: bool = False,
+                               defang: bool = False) -> dict[str, Any]:
+        """One archived capture of a URL, byte for byte as captured (Wayback id_ replay: no archive
+        toolbar, no rewritten links), from archive.org only: the site is never contacted
+        (route.touches_target=false). timestamp: a capture's timestamp from wayback_versions (a prefix
+        such as 2024 or 20240301 works: the archive serves the nearest capture, reported in
+        archived_at with a warning). The body is saved to the local evidence store (read-only,
+        sha256, never opened; evidence_tag labels it) and analysed like active_fetch: title, trackers,
+        contacts, asset URLs, page flags, Shodan-style html/title hashes (a current Shodan host with
+        the same html_hash serves the same page today), the original response headers the archive
+        kept (original_headers). include_body returns the text up to 64 KB. compare_to=<timestamp>
+        fetches a second capture and returns comparison.diff: a unified diff of the visible text, old
+        -> new, with lines_added/lines_removed and same_body (dates a wording change or a key
+        rotation). Archived redirects are followed inside the archive only and reported. Errors:
+        not_archived (no capture), redirect_outside_archive, budget_exhausted."""
+        return await call(service.wayback_snapshot, url, timestamp, max_bytes=max_bytes, include_body=include_body,
+                          save_evidence=save_evidence, compare_to=compare_to, evidence_tag=evidence_tag,
+                          fresh=fresh, defang=defang)
 
     @server.tool(annotations=passive)
     async def baseline_check(name_pattern: str, asn: str | None = None, n: int = 20, observed: str | None = None,

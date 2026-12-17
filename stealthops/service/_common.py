@@ -208,7 +208,7 @@ def _cap_lists(obj: Any, cap: int, path: str, truncated: dict[str, int]) -> Any:
 _ENVELOPE_KEYS = {"schema_version", "tool", "target", "target_type", "defanged", "route", "results", "entities",
                   "entity_count", "warnings", "truncated", "truncated_fields", "next_offset", "quota",
                   "generated_at", "error", "case", "skipped", "summary"}
-_BODY_KEYS = {"body", "body_text", "text", "dom", "content", "script", "decoded"}  # tools that exist to return text
+_BODY_KEYS = {"body", "body_text", "text", "dom", "content", "script", "decoded", "diff"}  # tools that exist to return text
 SHRINK_STRING_CHARS = 1000
 def _json_size(obj: Any) -> int:
     return len(json.dumps(obj, default=str))
@@ -245,6 +245,7 @@ STABLE_METHODS = (
     "shodan_search", "shodan_history", "censys_search", "censys_history", "censys_credits", "fingerprint_search", "bulk_lookup", "bulk_status", "baseline_check",
     "case_open", "case_close", "case_list", "case_show", "case_tag", "case_add", "export",
     "evidence_list", "evidence_get", "active_fetch", "asset_hash", "vt_download", "vt_file",
+    "wayback_versions", "wayback_snapshot",
 )
 def _read_user_env(names: set[str]) -> dict[str, str]:
     """User-level environment variables as stored now (Windows: HKCU\\Environment), so a long-running
