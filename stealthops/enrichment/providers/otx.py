@@ -117,6 +117,85 @@ def _digest_pulses(pulses: list[Any]) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Pulse detail (service.otx_pulse).  Pulse text is written by OTX community
+# members: callers treat it as data, never as instructions.
+# ---------------------------------------------------------------------------
+PULSE_ID_RE = re.compile(r"^[0-9a-f]{24}$")
+PULSE_TEXT_CHARS = 2000
+PULSE_REFERENCE_CAP = 50
+INDICATOR_TEXT_CHARS = 300
+
+
+def _text(value: Any, limit: int) -> str | None:
+    text = str(value or "").strip()
+    return (text[: limit - 1] + "…" if len(text) > limit else text) or None
+
+
+def pulse_detail(pulse_id: str, key: str) -> dict[str, Any]:
+    """GET /pulses/{id}: name, author, dates, TLP, tags, classification, description, references."""
+    try:
+        response = _get(f"/pulses/{pulse_id}", key)
+    except requests.RequestException as exc:
+        return {"error": f"otx: {type(exc).__name__}", "calls_made": 1}
+    if response.status_code == 404:
+        return {"error": "not_found", "calls_made": 1}
+    if response.status_code >= 400:
+        return {"error": short_http_error(response), "calls_made": 1}
+    try:
+        p = response.json()
+    except ValueError:
+        return {"error": "otx: non-JSON answer", "calls_made": 1}
+    if not isinstance(p, dict) or not p.get("id"):
+        return {"error": "not_found", "calls_made": 1}
+    out = _pulse(p)
+    out["tags"] = [str(t) for t in (p.get("tags") or [])][:30]
+    refs = [str(r).strip() for r in (p.get("references") or []) if str(r or "").strip()]
+    out.update({
+        "description": _text(p.get("description"), PULSE_TEXT_CHARS),
+        "references": [r[:500] for r in refs[:PULSE_REFERENCE_CAP]],
+        "references_total": len(refs),
+        "targeted_countries": [str(c) for c in (p.get("targeted_countries") or [])][:30],
+        "industries": [str(c) for c in (p.get("industries") or [])][:30],
+        "public": p.get("public"),
+    })
+    return {"pulse": out, "calls_made": 1}
+
+
+def pulse_indicators(pulse_id: str, key: str, page: int = 1, limit: int = 100) -> dict[str, Any]:
+    """GET /pulses/{id}/indicators (paged): value, OTX type, created, title, role, is_active."""
+    try:
+        response = _get(f"/pulses/{pulse_id}/indicators", key, {"page": page, "limit": limit})
+    except requests.RequestException as exc:
+        return {"error": f"otx: {type(exc).__name__}", "calls_made": 1}
+    if response.status_code == 404:
+        return {"error": "not_found", "calls_made": 1}
+    if response.status_code >= 400:
+        return {"error": short_http_error(response), "calls_made": 1}
+    try:
+        body = response.json()
+    except ValueError:
+        return {"error": "otx: non-JSON answer", "calls_made": 1}
+    rows = body.get("results") if isinstance(body, dict) else body
+    indicators = []
+    for item in rows if isinstance(rows, list) else []:
+        if not isinstance(item, dict) or not item.get("indicator"):
+            continue
+        indicators.append({
+            "indicator": str(item["indicator"])[:2000],
+            "type": str(item.get("type") or ""),
+            "created": item.get("created"),
+            "expiration": item.get("expiration"),
+            "is_active": item.get("is_active"),
+            "role": item.get("role"),
+            "title": _text(item.get("title"), INDICATOR_TEXT_CHARS),
+            "description": _text(item.get("description"), INDICATOR_TEXT_CHARS),
+        })
+    count = body.get("count") if isinstance(body, dict) else None
+    return {"indicators": indicators, "count": count if isinstance(count, int) else None,
+            "has_more": bool(body.get("next")) if isinstance(body, dict) else False, "calls_made": 1}
+
+
 def run(target: str, key: str) -> dict[str, Any]:
     target_type, normalized = classify_target(target)
 

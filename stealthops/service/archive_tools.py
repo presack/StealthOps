@@ -171,6 +171,12 @@ class ArchiveToolsMixin:
                                        "bracket (changed_after .. changed_by)")
             if raw.get("partial_error"):
                 warnings.append(raw["partial_error"])
+            if raw.get("possibly_truncated"):
+                data["possibly_truncated"] = True
+                warnings.append(f"{len(captures)} captures = limit and the archive sent no resume key: the list may be "
+                                "truncated (raise limit, up to 1000, or narrow from_date/to_date)")
+            elif raw.get("resume_key"):
+                warnings.append(f"more captures: page with cursor=next_cursor (this page has {len(captures)})")
             if not captures:
                 warnings.append("no captures of this exact URL in the Wayback Machine"
                                 + (" for that date range" if start or end else "")
@@ -231,6 +237,10 @@ class ArchiveToolsMixin:
                     assets.append(absolute)
             data.update(page_flags(text))
         data["title"] = title
+        signals = wayback.challenge_signals(text, raw.get("status_code"), raw.get("original_headers"))
+        data["challenge_page_suspected"] = bool(signals)
+        if signals:
+            data["challenge_signals"] = signals
         data["asset_urls"] = assets[:200]
         data["asset_url_count"] = len(assets)
         if is_html or any(t in ctype.lower() for t in ("javascript", "json", "text", "xml")):
@@ -316,6 +326,9 @@ class ArchiveToolsMixin:
                 warnings.append(f"the capture redirected to {data['original_url'][:200]} (archived redirect)")
             if data.get("truncated"):
                 warnings.append(f"body cut at {data['body_bytes_read']} bytes (max_bytes); hashes cover that part")
+            if data.get("challenge_page_suspected"):
+                warnings.append("the archive saved a bot-check / WAF page, not the site's content ("
+                                + "; ".join(data.get("challenge_signals") or []) + "): pick another capture")
             if data.get("obfuscated_inline_script"):
                 warnings.append("obfuscated inline script: " + ", ".join(data.get("obfuscation_signals") or []))
             if data.get("status_code", 200) >= 400:
@@ -363,6 +376,7 @@ class ArchiveToolsMixin:
         if odata.get("error"):
             return {"other_timestamp": other, "error": odata["error"]}
         out: dict[str, Any] = {"other_timestamp": odata["archived_timestamp"], "other_archived_at": odata["archived_at"],
+                               "other_challenge_page_suspected": bool(odata.get("challenge_page_suspected")),
                                "other_body_sha256": odata["body_sha256"],
                                "other_evidence": (odata.get("evidence") or {}).get("record_path"),
                                "same_body": odata["body_sha256"] == data["body_sha256"]}
@@ -390,6 +404,9 @@ class ArchiveToolsMixin:
             warnings.append(f"diff cut to {DIFF_MAX_LINES} lines / {DIFF_MAX_CHARS} characters; the full bodies "
                             "are in the evidence store")
         out["diff"] = joined[:DIFF_MAX_CHARS]
+        if odata.get("challenge_page_suspected") or data.get("challenge_page_suspected"):
+            warnings.append("one side of the comparison looks like a bot-check page: the diff may show the check, "
+                            "not a change on the site")
         if data.get("truncated") or odata.get("truncated"):
             warnings.append("a compared body was truncated: the diff covers the bytes read")
         return out

@@ -104,6 +104,16 @@ class TestSearch:
         assert empty["credit_cost"] == 0 and not any("/host/search" in c.url for c in netjail.calls)
         assert budget.usage("shodan_search")["month"] == 0
 
+    def test_count_only_mirrored_under_results(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = self._responder()
+        out = svc_keyed.shodan_search('http.title:"Panel"', count_only=True, facets="country:3")
+        data = out["results"]["shodan"]["data"]
+        assert data["count_only"] is True and data["total"] == out["total"]
+        assert data["facets"]["country"][0]["value"] == "NL" and out["results"]["shodan"]["ok"] is True
+        netjail.responder = self._responder(total=0)
+        empty = svc_keyed.shodan_search("http.title_hash:1")
+        assert empty["results"]["shodan"]["data"]["count_only"] is True and empty["results"]["shodan"]["data"]["total"] == 0
+
     def test_budget_exhausted_spends_nothing(self, netjail, svc_keyed, monkeypatch) -> None:  # noqa: ANN001
         monkeypatch.setenv("STEALTHOPS_BUDGET_SHODAN_SEARCH", "month=1")
         budget.record("shodan_search")

@@ -66,6 +66,8 @@ class SessionCommandsMixin:
         print("                                     content changes by digest; from= to= YYYYMMDD, n=N")
         print("    wb snap <url> <ts> [vs=<ts>]   one archived capture -> evidence store (+ text diff vs")
         print("                                     another capture); body shows the text")
+        print("    otx pulse <id> [type=domain,ip] one OTX pulse: description, references and its indicators")
+        print("                                     (co-listed = a lead, not a link); n=N per page")
         print("    more                           next page of the last pivot or case result")
         print("    baseline <pattern> [asn=N]     how often a name shows up on random IPs (DNSDB; n=20 default)")
         print("")

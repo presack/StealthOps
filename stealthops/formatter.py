@@ -577,6 +577,38 @@ def _data_lines(data: Any, full: bool, indent: str = "  ") -> list[str]:
     return out
 
 
+def _otx_pulse_lines(data: dict[str, Any], full: bool) -> list[str]:
+    pulse = data.get("pulse") or {}
+    text = data.get("untrusted_text") or {}
+    kind = "curated" if pulse.get("curated") else ("aggregator" if pulse.get("aggregator") else "uncurated")
+    out = [f"  name (untrusted): {_short(text.get('name'), 100)}",
+           f"  author={pulse.get('author') or '-'}  created={str(pulse.get('created') or '-')[:10]}  "
+           f"modified={str(pulse.get('modified') or '-')[:10]}  tlp={pulse.get('tlp') or '-'}  {kind}"]
+    for label, key in (("adversary", "adversary"), ("malware", "malware_families"), ("att&ck", "attack_ids"),
+                       ("tags", "tags"), ("countries", "targeted_countries"), ("industries", "industries")):
+        value = pulse.get(key)
+        if value:
+            out.append(f"  {label}: {_short(', '.join(value) if isinstance(value, list) else value, 120)}")
+    if text.get("description"):
+        out.append(f"  description (untrusted): {_short(text['description'], 2000 if full else 300)}")
+    refs = text.get("references") or []
+    for ref in refs if full else refs[:5]:
+        out.append(f"  ref: {_short(ref, 120)}")
+    if not full and len(refs) > 5:
+        out.append(f"  (+{len(refs) - 5} more references, use `full`)")
+    counts = ", ".join(f"{k} {v}" for k, v in (data.get("type_counts") or {}).items())
+    out.append(f"  indicators: {data.get('indicator_total')} total; this page {data.get('indicators_on_page')}"
+               + (f" ({counts})" if counts else ""))
+    rows = data.get("indicators") or []
+    for row in rows if full else rows[:50]:
+        title = f"  {_short(row.get('title'), 50)}" if row.get("title") else ""
+        out.append(f"    {str(row.get('type')):<16} {_short(row.get('indicator'), 70)}  "
+                   f"{str(row.get('created') or '')[:10]}{title}")
+    if not full and len(rows) > 50:
+        out.append(f"    (+{len(rows) - 50} more, use `full`)")
+    return out
+
+
 def _wayback_lines(tool: str, data: dict[str, Any], full: bool) -> list[str]:
     """wayback_versions: digest table + changes + captures; wayback_snapshot: capture facts + diff."""
     out: list[str] = []
@@ -691,7 +723,9 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
         cached = " (cached)" if entry.get("cached_at") else ""
         lines.append("")
         lines.append(f"[{source}] {state}{cached}" + (f": {entry['error']}" if entry.get("error") else ""))
-        if tool in ("wayback_versions", "wayback_snapshot") and entry.get("ok"):
+        if tool == "otx_pulse" and isinstance(entry.get("data"), dict) and entry["data"].get("pulse"):
+            lines.extend(_otx_pulse_lines(entry["data"], full))
+        elif tool in ("wayback_versions", "wayback_snapshot") and entry.get("ok"):
             lines.extend(_wayback_lines(tool, entry.get("data") or {}, full))
         else:
             lines.extend(_data_lines(entry.get("data"), full))

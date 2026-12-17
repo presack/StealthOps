@@ -429,3 +429,104 @@ class TestConsoleAndRender:
         tools = asyncio.run(names())
         for name in ("wayback_versions", "wayback_snapshot"):
             assert name in tools and tools[name].annotations.read_only_hint
+
+
+# --------------------------------------------------------------------- v1.1.58: paging + challenge pages
+
+def _rows(n: int, start: int = 0):  # noqa: ANN202
+    return [(f"2020{(i // 28) % 12 + 1:02d}{i % 28 + 1:02d}000000", "200", "text/plain", f"D{i:07d}", "500", URL)
+            for i in range(start, start + n)]
+
+
+class _PagedCdx:
+    """CDX that honours limit + resumeKey like the real server: `limit` rows, blank line, key."""
+
+    def __init__(self, netjail, total: int) -> None:  # noqa: ANN001
+        self.all = _rows(total)
+        netjail.responder = self
+
+    def __call__(self, method, url, kw):  # noqa: ANN001
+        from urllib.parse import parse_qs, urlparse
+        q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+        start = int(q.get("resumeKey", "key-0").split("-")[1])
+        limit = int(q["limit"])
+        page = self.all[start:start + limit]
+        more = start + limit < len(self.all)
+        return make_response(url, 200, _cdx_lines(page, resume=f"key-{start + limit}" if more else None),
+                             content_type="text/plain")
+
+
+class TestVersionsPaging:
+    def test_full_page_returns_cursor(self, netjail):  # noqa: ANN001
+        _PagedCdx(netjail, 40)
+        out = wayback.versions(URL, limit=10)
+        assert len(out["captures"]) == 10 and out["resume_key"] == "key-10"
+        assert not out.get("possibly_truncated")
+
+    def test_pages_join_to_one_call(self, svc, netjail):  # noqa: ANN001
+        _PagedCdx(netjail, 25)
+        seen, cursor = [], None
+        for _ in range(5):
+            out = svc.wayback_versions(URL, limit=10, cursor=cursor)
+            seen += [c["timestamp"] for c in out["results"]["wayback"]["data"]["captures"]]
+            cursor = out.get("next_cursor")
+            if not cursor:
+                break
+        whole = svc.wayback_versions(URL, limit=1000)
+        assert seen == [c["timestamp"] for c in whole["results"]["wayback"]["data"]["captures"]]
+        assert len(seen) == 25 and whole.get("next_cursor") is None
+        assert "resumeKey=key-10" in netjail.calls[1].url  # page 2 starts at capture 11
+
+    def test_cursor_page_not_served_from_page_one_cache(self, svc, netjail):  # noqa: ANN001
+        _PagedCdx(netjail, 25)
+        first = svc.wayback_versions(URL, limit=10)
+        second = svc.wayback_versions(URL, limit=10, cursor=first["next_cursor"])
+        a = first["results"]["wayback"]["data"]["captures"]
+        b = second["results"]["wayback"]["data"]["captures"]
+        assert a[0]["timestamp"] != b[0]["timestamp"]
+
+    def test_server_ignoring_limit_still_gives_key(self, netjail):  # noqa: ANN001
+        _Archive(netjail, cdx=_cdx_lines(_rows(15), resume="key-x"))
+        out = wayback.versions(URL, limit=10)
+        assert len(out["captures"]) == 10 and out["resume_key"] == "key-x"
+
+    def test_full_page_without_key_warns(self, svc, netjail):  # noqa: ANN001
+        _Archive(netjail, cdx=_cdx_lines(_rows(10)))
+        out = svc.wayback_versions(URL, limit=10)
+        assert out["results"]["wayback"]["data"]["possibly_truncated"] is True
+        assert any("may be truncated" in w for w in out["warnings"])
+
+    def test_cursor_warning(self, svc, netjail):  # noqa: ANN001
+        _PagedCdx(netjail, 12)
+        out = svc.wayback_versions(URL, limit=10)
+        assert out["next_cursor"] and any("page with cursor" in w for w in out["warnings"])
+
+
+JS_CHECK = (b"<html><head><title></title></head><body><noscript>Please turn JavaScript on and reload "
+            b"the page.</noscript><script src='/challenge.js'></script></body></html>")
+
+
+class TestChallengePages:
+    def test_signals(self):  # noqa: ANN001
+        assert wayback.challenge_signals("<p>Please turn JavaScript on and reload</p>")
+        assert wayback.challenge_signals("", 503, {"server": "ddos-guard"}) == ["archived HTTP 503 from ddos-guard"]
+        assert wayback.challenge_signals("<p>We keep no logs.</p>", 200, {"server": "nginx"}) == []
+
+    def test_snapshot_flagged(self, svc, netjail):  # noqa: ANN001
+        _Archive(netjail, bodies={("20220101000000", PAGE): (JS_CHECK, "text/html")})
+        out = svc.wayback_snapshot(PAGE, "20220101000000")
+        data = out["results"]["wayback"]["data"]
+        assert data["challenge_page_suspected"] is True and data["challenge_signals"]
+        assert any("bot-check" in w for w in out["warnings"])
+
+    def test_normal_page_not_flagged(self, svc, netjail):  # noqa: ANN001
+        _Archive(netjail, bodies={("20200101000000", PAGE): (HTML_V1, "text/html")})
+        data = svc.wayback_snapshot(PAGE, "20200101000000")["results"]["wayback"]["data"]
+        assert data["challenge_page_suspected"] is False and "challenge_signals" not in data
+
+    def test_compare_against_challenge_warns(self, svc, netjail):  # noqa: ANN001
+        _Archive(netjail, bodies={("20200101000000", PAGE): (HTML_V1, "text/html"),
+                                  ("20220101000000", PAGE): (JS_CHECK, "text/html")})
+        out = svc.wayback_snapshot(PAGE, "20200101000000", compare_to="20220101000000")
+        assert out["results"]["wayback"]["data"]["comparison"]["other_challenge_page_suspected"] is True
+        assert any("one side of the comparison" in w for w in out["warnings"])

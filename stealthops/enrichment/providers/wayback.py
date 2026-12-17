@@ -385,6 +385,8 @@ def versions(url: str, from_: str | None = None, to: str | None = None, collapse
             continue
         if len(parts) < 6 or not parts[0].isdigit():
             continue
+        if len(captures) >= limit:
+            continue  # the server enforces limit; keep reading for the blank line + resume key
         ts, status, mime, digest, length = parts[:5]
         original = " ".join(parts[5:])
         captures.append({
@@ -397,10 +399,10 @@ def versions(url: str, from_: str | None = None, to: str | None = None, collapse
             "original": original,
             "snapshot_url": f"{_REPLAY_BASE}{ts}/{original}",
         })
-        if len(captures) >= limit:
-            break
     out: dict[str, Any] = {"captures": captures, "calls_made": calls,
                            "resume_key": resume_key if captures else None}
+    if len(captures) >= limit and not out["resume_key"]:
+        out["possibly_truncated"] = True
     if stop:
         out["partial"] = True
         out["transient"] = True
@@ -465,6 +467,37 @@ def summarize_versions(captures: list[dict[str, Any]], collapsed: bool) -> dict[
     return {"distinct_digests": len(table), "digests": table, "changes": changes,
             "returned_to_earlier_content": [c["changed_by"] for i, c in enumerate(changes)
                                             if any(p["from_digest"] == c["to_digest"] for p in changes[:i])]}
+
+
+_CHALLENGE_PHRASES = (
+    ("please turn javascript on", "'Please turn JavaScript on' bot check"),
+    ("checking your browser", "'Checking your browser' interstitial"),
+    ("just a moment...", "'Just a moment...' interstitial"),
+    ("enable javascript and cookies to continue", "'Enable JavaScript and cookies' interstitial"),
+    ("attention required! | cloudflare", "Cloudflare 'Attention Required' page"),
+    ("cf-browser-verification", "Cloudflare browser verification"),
+    ("/cdn-cgi/challenge-platform/", "Cloudflare challenge script"),
+    ("ddos-guard", "DDoS-Guard page"),
+    ("sucuri website firewall", "Sucuri firewall page"),
+    ("verifying you are human", "'Verifying you are human' check"),
+    ("ddos protection by", "DDoS-protection interstitial"),
+)
+_CHALLENGE_SERVERS = ("cloudflare", "ddos-guard", "sucuri", "akamai", "stormwall", "qrator")
+
+
+def challenge_signals(text: str, status: int | None = None, original_headers: dict[str, str] | None = None,
+                      ) -> list[str]:
+    """Why an archived capture looks like a bot check / WAF page instead of the site's content
+    (judged from the page and the archived original headers; empty when nothing matched)."""
+    head = (text or "")[:20000].lower()
+    found = [label for phrase, label in _CHALLENGE_PHRASES if phrase in head]
+    headers = {str(k).lower(): str(v).lower() for k, v in (original_headers or {}).items()}
+    if headers.get("cf-mitigated") == "challenge":
+        found.append("archived header cf-mitigated: challenge")
+    server = headers.get("server", "")
+    if status in (403, 429, 503) and any(name in server for name in _CHALLENGE_SERVERS):
+        found.append(f"archived HTTP {status} from {server[:40]}")
+    return found
 
 
 def _replay_url(timestamp: str, url: str) -> str:

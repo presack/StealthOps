@@ -28,6 +28,7 @@ PIVOT_USAGE = {
     "export": "usage: export [json|csv] [tier=pivot,detect] [noise] [raw] [case=<name>]",
     "wayback": ("usage: wb versions <url> [from=YYYYMMDD] [to=YYYYMMDD] [all|day] [n=N]\n"
                 "       wb snap <url> <timestamp> [vs=<timestamp>] [body] [tag=<label>]   (archive.org only)"),
+    "otx": "usage: otx pulse <id|link> [type=domain,ip] [n=N]",
     "baseline": "usage: baseline <name-pattern> [asn=N] [n=20] [observed=0.4] [since=YYYY-MM-DD] [max=N]",
 }
 
@@ -125,6 +126,16 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         return _parse_case_command(cmd, parts)
     elif cmd in ("fp", "fingerprint"):
         return _parse_fingerprint(parts)
+    elif cmd == "otx" and sub == "pulse":
+        words, opts = _split_options(parts[2:], {"type", "n"})
+        if len(words) != 1:
+            return PIVOT_USAGE["otx"]
+        kwargs: dict = {"pulse_id": words[0]}
+        if opts.get("type"):
+            kwargs["types"] = opts["type"]
+        if opts.get("n", "").isdigit():
+            kwargs["limit"] = int(opts["n"])
+        return "otx_pulse", kwargs
     elif cmd in ("wb", "wayback", "ar") and sub in ("versions", "ver", "snap", "snapshot"):
         return _parse_wayback(sub, parts[2:])
     elif cmd not in ("reverse", "record", "ct"):
@@ -261,7 +272,7 @@ def _parse_wayback(sub: str, tokens: list[str]) -> tuple[str, dict] | str:
     return "wayback_snapshot", kwargs
 
 
-_OFFSET_METHODS = {"reverse_lookup", "record_search", "ct_search", "urlscan_result", "case_show"}
+_OFFSET_METHODS = {"otx_pulse", "reverse_lookup", "record_search", "ct_search", "urlscan_result", "case_show"}
 
 
 CASE_TIERS = ("pivot", "detect", "review", "context")

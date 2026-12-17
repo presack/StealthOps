@@ -94,6 +94,7 @@ fp <kind> <value> [count]     hosts sharing a fingerprint: favicon, html, title,
                               cert, serial; fp favicon file=<sha256> hashes a saved evidence file
 urlscan search <query>        search existing urlscan.io scans (never submits a scan)
 urlscan result <uuid>         a stored scan: page, scripts, trackers, statically decoded payloads
+otx pulse <id> [type=domain,ip] one OTX pulse: description, references, its indicators (n=N; more)
 wb versions <url> [all|day]   archived versions of one URL (Wayback): content changes by digest;
                               from=YYYYMMDD to=YYYYMMDD n=N; archive.org only, never the site
 wb snap <url> <ts> [vs=<ts>]  one archived capture -> evidence store, plus a text diff against
@@ -369,6 +370,7 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 | `censys_credits` | Censys organization credit balance and expiry (free) | Censys only |
 | `fingerprint_search` | Hosts sharing a favicon, title/HTML/header/DOM hash, JARM or certificate; favicon/title/HTML hashes can be computed from files in the evidence store | Shodan only |
 | `ct_search` | Certificate-transparency names for a domain and its subdomains (crt.sh), with validity windows, issuers and names on other domains sharing a certificate | crt.sh only |
+| `otx_pulse` | One AlienVault OTX pulse (IDs come from `lookup`'s OTX pulses): author, dates, TLP, malware families, ATT&CK IDs, curated/aggregator flags, description and references (returned as untrusted text), and its indicators, paged, as entities "co-listed in OTX pulse <id>" | OTX only |
 | `wayback_versions` | Archived versions of one URL in the Wayback Machine: timestamp, status, type, content digest; a table of distinct contents (first/last capture) and the points where the content changed (`collapse`: digest, none, timestamp:N; date range; cursor paging) | archive.org only |
 | `wayback_snapshot` | One archived capture as it was captured (no archive toolbar or rewritten links), saved to the evidence store and analysed like `active_fetch` (title, trackers, contacts, asset URLs, page hashes, the original response headers); `compare_to` adds a text diff against another capture | archive.org only |
 | `baseline_check` | Background rate of a recurring name on random IPs (same ASN or global) via reverse passive DNS, with a verdict against your observed rate | DNSDB + RIPEstat only |

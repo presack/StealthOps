@@ -81,6 +81,12 @@ class ShodanToolsMixin:
                 if not counted.get("total"):
                     extra["credit_cost"] = 0
                     warnings.append("no matches: nothing fetched, no credit spent")
+                # mirror the count under results so an empty `results` is never read as "no results"
+                count_data: dict[str, Any] = {"count_only": True, "total": counted.get("total")}
+                if counted.get("facets"):
+                    count_data["facets"] = counted["facets"]
+                results["shodan"] = {"ok": True, "class": "passive-third-party", "cached_at": None,
+                                     "data": count_data, "error": None}
             else:
                 page_key = f"{key_q}\x1f{pg}"
                 hit = None if fresh else cache.get(page_key, "shodan:search")

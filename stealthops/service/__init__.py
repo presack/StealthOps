@@ -99,6 +99,7 @@ from stealthops.service.censys_tools import CensysToolsMixin
 from stealthops.service.vt_tools import VirusTotalToolsMixin
 from stealthops.service.active_tools import ActiveToolsMixin
 from stealthops.service.archive_tools import ArchiveToolsMixin
+from stealthops.service.otx_tools import OtxToolsMixin
 
 # A bare MD5 / SHA-1 / SHA-256 (lookup refuses it: see vt_file).
 _HASH_RE = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
@@ -154,6 +155,7 @@ class StealthService(
     VirusTotalToolsMixin,
     ActiveToolsMixin,
     ArchiveToolsMixin,
+    OtxToolsMixin,
     ShodanScanMixin,
 ):
     def __init__(
