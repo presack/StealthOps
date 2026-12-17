@@ -88,9 +88,10 @@ def _open() -> sqlite3.Connection:
 # (or computed) by an older build: after an upgrade every lookup is fresh once.
 # Bump CACHE_SCHEMA to invalidate between releases (source runs).
 CACHE_SCHEMA = 1
-# Scopes kept across upgrades to protect tight quotas (Validin: 10/day); their
-# payloads are raw provider data that doesn't depend on our parsing fixes.
-_UNVERSIONED_PREFIXES = ("validin:",)
+# Scopes kept across upgrades to protect tight quotas (Validin: 10/day; VirusTotal WHOIS history
+# pages: one metered call each, bulk jobs run hundreds); their payloads are raw provider data
+# parsed after reading, so parser fixes apply without new calls.
+_UNVERSIONED_PREFIXES = ("validin:", "vt:whois_history:raw")
 
 
 def _version_tag() -> str:

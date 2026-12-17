@@ -251,10 +251,9 @@ def relations(target: str, relationship: str, key: str, limit: int = 10, cursor:
 HISTORICAL_WHOIS_MAX = 40
 
 
-def historical_whois(domain: str, key: str, limit: int = HISTORICAL_WHOIS_MAX, cursor: str | None = None,
-                     privacy_fn: Any = None) -> dict[str, Any]:
-    """One page of dated WHOIS snapshots, normalized by stealthops.whois_history.from_vt."""
-    from stealthops import whois_history
+def historical_whois_raw(domain: str, key: str, limit: int = HISTORICAL_WHOIS_MAX,
+                         cursor: str | None = None) -> dict[str, Any]:
+    """One page of VirusTotal's records, unparsed ({id, attributes}): cached across releases."""
     params: dict[str, Any] = {"limit": max(1, min(int(limit or HISTORICAL_WHOIS_MAX), HISTORICAL_WHOIS_MAX))}
     if cursor:
         params["cursor"] = cursor
@@ -264,27 +263,41 @@ def historical_whois(domain: str, key: str, limit: int = HISTORICAL_WHOIS_MAX, c
     except requests.RequestException as exc:
         return {"source": "virustotal", "error": f"virustotal: {type(exc).__name__}"}
     if response.status_code == 404:
-        return {"source": "virustotal", "found": False, "total": 0, "snapshots": [], "empty_records": 0,
-                "next_cursor": None}
+        return {"source": "virustotal", "found": False, "total": 0, "records": [], "next_cursor": None}
     if response.status_code >= 400:
         return {"source": "virustotal", "error": short_http_error(response)}
     try:
         body = response.json()
     except ValueError:
         return {"source": "virustotal", "error": "virustotal: answer was not JSON"}
+    records = [{"id": obj.get("id"), "attributes": obj.get("attributes")}
+               for obj in body.get("data") or [] if isinstance(obj, dict) and isinstance(obj.get("attributes"), dict)]
+    meta = body.get("meta") or {}
+    return {"source": "virustotal", "found": bool(records), "total": meta.get("count"), "records": records,
+            "next_cursor": meta.get("cursor")}
+
+
+def parse_historical_whois(raw: dict[str, Any], privacy_fn: Any = None) -> dict[str, Any]:
+    """A raw page -> snapshots (stealthops.whois_history.from_vt), empty records counted."""
+    from stealthops import whois_history
     snapshots: list[dict[str, Any]] = []
     empty = 0
-    for obj in body.get("data") or []:
-        attrs = obj.get("attributes") if isinstance(obj, dict) and isinstance(obj.get("attributes"), dict) else {}
-        snap = whois_history.from_vt(attrs, privacy_fn)
+    for obj in raw.get("records") or []:
+        snap = whois_history.from_vt(obj.get("attributes") or {}, privacy_fn)
         if snap is None:
             empty += 1
             continue
         snap["record_id"] = obj.get("id")
         snapshots.append(snap)
-    meta = body.get("meta") or {}
-    return {"source": "virustotal", "found": bool(snapshots), "total": meta.get("count"),
-            "snapshots": snapshots, "empty_records": empty, "next_cursor": meta.get("cursor")}
+    return {"source": "virustotal", "found": bool(snapshots), "total": raw.get("total"), "snapshots": snapshots,
+            "empty_records": empty, "next_cursor": raw.get("next_cursor")}
+
+
+def historical_whois(domain: str, key: str, limit: int = HISTORICAL_WHOIS_MAX, cursor: str | None = None,
+                     privacy_fn: Any = None) -> dict[str, Any]:
+    """One page of dated WHOIS snapshots, normalized by stealthops.whois_history.from_vt."""
+    raw = historical_whois_raw(domain, key, limit, cursor)
+    return raw if raw.get("error") else parse_historical_whois(raw, privacy_fn)
 
 
 # ---------------------------------------------------------------------------

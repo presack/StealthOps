@@ -311,7 +311,7 @@ class BulkToolsMixin:
             if kind_extra["privacy_shared_values"]:
                 warnings.append(f"{len(kind_extra['privacy_shared_values'])} shared values are known privacy-service "
                                 "hashes (privacy_shared_values): noise, not links")
-            if kind_extra["shared_email_domains"]:
+            if any(e.get("possible_privacy") for e in kind_extra["shared_email_domains"]):
                 warnings.append("registrant e-mail domains shared by many domains (shared_email_domains) may be a "
                                 "privacy / forwarding service: check before treating their hashes as one owner")
             deeper = sum(1 for r in rows if r.get("more_history"))

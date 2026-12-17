@@ -61,6 +61,25 @@ SEED_PRIVACY_HASHES: dict[str, str] = {h: "Withheld for Privacy (Namecheap)" for
     "f206c9d9737ad45d", "3e0204199d8ebf9c", "236112bcec420c35", "96706365bff7f8ea", "b93a374691efa66a",
     "9ac59f99cec77452", "8d6f419cbd7fe0f3",
 )}
+# PrivacyGuardian.org (NameSilo): organization, street and phone from the service's own domain record
+# (2026-12-17).  Its state / city / postal code hashes are left out: they are the plain place values
+# (the state hash also shows on unrelated registrants in that state).
+SEED_PRIVACY_HASHES.update({h: "PrivacyGuardian.org (NameSilo)" for h in (
+    "566bb814321610e4", "4450dc66882e5a1e", "4e9226e7e27a4c0c",
+)})
+# Free-mail providers: a shared registrant e-mail domain there is neither a privacy service nor a link.
+FREEMAIL_DOMAINS = frozenset({
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com", "ymail.com",
+    "aol.com", "icloud.com", "me.com", "mac.com", "proton.me", "protonmail.com", "pm.me", "tutanota.com",
+    "tuta.io", "gmx.com", "gmx.net", "gmx.de", "web.de", "mail.com", "yandex.com", "yandex.ru", "ya.ru",
+    "mail.ru", "inbox.ru", "list.ru", "bk.ru", "rambler.ru", "qq.com", "163.com", "126.com", "sina.com",
+    "foxmail.com", "naver.com", "zoho.com", "zohomail.com", "fastmail.com", "hushmail.com", "cock.li",
+    "onionmail.org", "firemail.cc", "airmail.cc", "dnmx.org", "rediffmail.com", "seznam.cz", "op.pl", "wp.pl",
+})
+
+
+def is_freemail(domain: Any) -> bool:
+    return str(domain or "").lower().rstrip(".") in FREEMAIL_DOMAINS
 # Services that only forward or mask the e-mail address: the rest of the record is still the owner's.
 EMAIL_ONLY_SERVICE_RE = re.compile(r"(?i)relay|forward")
 
@@ -276,7 +295,7 @@ def from_vt(attrs: dict[str, Any], privacy_fn: PrivacyFn | None = None) -> dict[
                 if not item.get("vt_hashed") and privacy_fn(str(item.get("value") or "")):
                     item["privacy_value"] = True
     possible = None
-    if not privacy and email_domain and POSSIBLE_PRIVACY_RE.search(email_domain):
+    if not privacy and email_domain and not is_freemail(email_domain) and POSSIBLE_PRIVACY_RE.search(email_domain):
         possible = {"email_domain": email_domain,
                     "basis": "the e-mail domain's name looks like a privacy / proxy service (unconfirmed)"}
         for item in registrant.values():
@@ -342,7 +361,10 @@ def learn_privacy(snapshots: list[dict[str, Any]]) -> dict[str, str]:
             continue
         scope = privacy.get("scope") or privacy_scope(privacy["service"])
         for fields in (snap.get("contacts") or {}).values():
-            for item in fields.values():
+            for field, item in fields.items():
+                # Weak fields (state, city, postal code ...) are place values, not the service's own.
+                if field in WEAK_FIELDS:
+                    continue
                 if item.get("vt_hashed") and item.get("hash") and _covered(item, scope):
                     out.setdefault(item["hash"], privacy["service"])
     return out
@@ -542,14 +564,18 @@ def _days_between(a: str | None, b: str | None) -> int | None:
         return None
 
 
-def contact_pivots(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def contact_pivots(snapshots: list[dict[str, Any]], include_privacy: bool = False) -> list[dict[str, Any]]:
     """Hashed / plain registrant values usable to compare domains: not placeholders, not weak, not a
-    privacy service's.  [{field, value, vt_hashed, first_seen, last_seen}]"""
+    privacy service's (include_privacy keeps those, marked privacy_value + privacy_service, so a bulk
+    job can report which service values its domains share).
+    [{field, value, vt_hashed, first_seen, last_seen}]"""
     out: dict[tuple[str, str], dict[str, Any]] = {}
     for s in snapshots:
         for role in ("registrant",):
             for field, item in ((s.get("contacts") or {}).get(role) or {}).items():
-                if field not in CONTACT_CHANGE_FIELDS or item.get("privacy_value") or item.get("weak_pivot"):
+                if field not in CONTACT_CHANGE_FIELDS or item.get("weak_pivot"):
+                    continue
+                if item.get("privacy_value") and not include_privacy:
                     continue
                 value = item.get("hash") if field == "email" and item.get("hash") else item.get("value")
                 if not value:
@@ -560,6 +586,11 @@ def contact_pivots(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
                                            "first_seen": _day(s.get("seen")), "last_seen": _day(s.get("seen"))})
                 if item.get("possible_privacy"):
                     row["possible_privacy"] = True
+                if item.get("privacy_value"):
+                    row["privacy_value"] = True
+                    svc = item.get("privacy_service") or (s.get("privacy") or {}).get("service")
+                    if svc:
+                        row.setdefault("privacy_service", svc)
                 day = _day(s.get("seen"))
                 if day and (not row["first_seen"] or day < row["first_seen"]):
                     row["first_seen"] = day

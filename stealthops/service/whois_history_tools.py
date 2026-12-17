@@ -33,7 +33,7 @@ from stealthops.service._common import (
 )
 from stealthops.service.registration import privacy_service_name
 
-WHOIS_HISTORY_SCOPE = "vt:whois_history"
+WHOIS_HISTORY_SCOPE = "vt:whois_history:raw"  # unversioned (cache._UNVERSIONED_PREFIXES): raw pages
 WHOIS_HISTORY_TTL = 86400
 MAX_PAGES = 10
 BULK_MAX_PAGES = 3
@@ -154,14 +154,15 @@ class WhoisHistoryMixin:
             key = f"{domain}\x1f{limit}\x1f{(page_cursor or '').encode().hex()}"
             hit = None if fresh else cache.get(key, WHOIS_HISTORY_SCOPE, ttl=WHOIS_HISTORY_TTL)
             if hit:
-                payload, fetched = hit
+                raw, fetched = hit
                 out["cached_pages"] += 1
                 out["cached_at"] = out["cached_at"] or _iso(fetched)
             else:
-                payload = self._vt_call(lambda key, c=page_cursor: vt.historical_whois(
-                    domain, key, limit, c, privacy_service_name))
-                if not payload.get("error"):
-                    cache.put(key, WHOIS_HISTORY_SCOPE, payload)
+                raw = self._vt_call(lambda key, c=page_cursor: vt.historical_whois_raw(domain, key, limit, c))
+                if not raw.get("error"):
+                    cache.put(key, WHOIS_HISTORY_SCOPE, raw)
+            # Parsed after every read: parser fixes apply to cached pages without new calls.
+            payload = raw if raw.get("error") else vt.parse_historical_whois(raw, privacy_service_name)
             if payload.get("error"):
                 out["error"] = payload["error"]
                 out["error_window"] = payload.get("window")
@@ -198,8 +199,12 @@ class WhoisHistoryMixin:
             for dom in p.get("registrant_email_domains") or []:
                 if dom == domain or privacy_service_name(dom) or ent.classify(dom) != "domain":
                     continue
-                found.append(ent._entity("domain", dom, "virustotal", f"registrant email domain ({span})",
-                                         first_seen=p["from"], last_seen=p["to"], link=link))
+                item = ent._entity("domain", dom, "virustotal", f"registrant email domain ({span})",
+                                   first_seen=p["from"], last_seen=p["to"], link=link)
+                if wh.is_freemail(dom):
+                    item["noise"] = "freemail"
+                    item["noise_reason"] = "free-mail provider: shared by unrelated registrants"
+                found.append(item)
         return found
 
     def _whois_history_view(self, domain: str, limit: int, cursor: str | None, max_pages: int, fresh: bool,
@@ -216,6 +221,8 @@ class WhoisHistoryMixin:
         built = wh.summarize(snaps)
         fetched.update(built)
         fetched["contact_pivots"] = wh.contact_pivots(snaps)
+        fetched["privacy_pivots"] = [p for p in wh.contact_pivots(snaps, include_privacy=True)
+                                     if p.get("privacy_value")]
         fetched["entities"] = self._whois_entities(domain, built["periods"])
         return fetched
 
@@ -432,6 +439,8 @@ class WhoisHistoryMixin:
             "registrant_email_domains": emails,
             "contact_pivots": [{k: p[k] for k in ("field", "value", "possible_privacy") if k in p}
                                for p in view.get("contact_pivots") or []],
+            "privacy_pivots": [{k: p[k] for k in ("field", "value", "privacy_service") if k in p}
+                               for p in view.get("privacy_pivots") or []],
             "possible_privacy_email_domains": summary.get("possible_privacy_email_domains") or [],
             "more_history": bool(view.get("next_cursor")),
             "from_cache": bool(view.get("pages")) and view.get("cached_pages") == view.get("pages"),
@@ -452,10 +461,13 @@ def bulk_extras(rows: list[dict[str, Any]], page: list[dict[str, Any]]) -> dict[
     private: dict[tuple[str, str], list[str]] = {}
     possible: dict[tuple[str, str], bool] = {}
     emails: dict[str, list[str]] = {}
+    services: dict[str, str] = dict(known)
     for r in rows:
-        for p in r.get("contact_pivots") or []:
+        for p in r.get("privacy_pivots") or []:
+            services.setdefault(p["value"], p.get("privacy_service") or "privacy service")
+        for p in (r.get("contact_pivots") or []) + (r.get("privacy_pivots") or []):
             key = (p["field"], p["value"])
-            bucket = private if p["value"] in known else leads
+            bucket = private if p["value"] in services else leads
             if r["target"] not in bucket.setdefault(key, []):
                 bucket[key].append(r["target"])
             possible[key] = possible.get(key, False) or bool(p.get("possible_privacy"))
@@ -478,16 +490,21 @@ def bulk_extras(rows: list[dict[str, Any]], page: list[dict[str, Any]]) -> dict[
             out.append(item)
         return sorted(out, key=lambda x: (-x["domain_count"], x["field"], x["value"]))
 
-    shared_emails = sorted(({"email_domain": d, "domain_count": len(ts), "domains": ts[:50],
-                             "possible_privacy": True,
-                             "basis": f"registrant e-mail domain of {len(ts)} registered domains"}
-                            for d, ts in emails.items()
+    def email_row(d: str, ts: list[str]) -> dict[str, Any]:
+        row: dict[str, Any] = {"email_domain": d, "domain_count": len(ts), "domains": ts[:50]}
+        if wh.is_freemail(d):
+            row.update(freemail=True, basis="free-mail provider: shared by unrelated registrants, not a link")
+        else:
+            row.update(possible_privacy=True, basis=f"registrant e-mail domain of {len(ts)} registered domains")
+        return row
+
+    shared_emails = sorted((email_row(d, ts) for d, ts in emails.items()
                             if len(ts) >= SHARED_EMAIL_DOMAIN_MIN and not privacy_service_name(d)),
-                           key=lambda x: -x["domain_count"])
+                           key=lambda x: (bool(x.get("freemail")), -x["domain_count"]))
     return {
         "shared_contact_values": listing(leads, lambda f, v: {"possible_privacy": True} if possible.get((f, v))
                                          else {}),
-        "privacy_shared_values": listing(private, lambda f, v: {"privacy_service": known[v]}),
+        "privacy_shared_values": listing(private, lambda f, v: {"privacy_service": services[v]}),
         "shared_email_domains": shared_emails,
     }
 

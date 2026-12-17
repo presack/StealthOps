@@ -444,3 +444,66 @@ class TestEmailOnlyRelay:
         assert "privacy_value" not in reg["organization"]  # the owner's organization, still a lead
         assert wh.learn_privacy([snap]) == {EMAIL_HASH: "Gandi contact relay"}
         assert ("registrant.organization", ORG_HASH) in {(p["field"], p["value"]) for p in wh.contact_pivots([snap])}
+
+
+# ---------------------------------------------------------------------------- v1.1.61 fixes
+
+class TestRawCacheAcrossReleases:
+    def test_pages_survive_a_version_change(self, svc_keyed, netjail, vt_fast, monkeypatch):  # noqa: ANN001
+        from stealthops import _version
+        _Vt(netjail, [record("2025-01-01")])
+        first = svc_keyed.whois_history(DOMAIN)
+        assert len(netjail.calls) == 1 and not first["results"]["virustotal"]["cached_at"]
+        monkeypatch.setattr(_version, "__version__", "99.0.0")
+        again = svc_keyed.whois_history(DOMAIN)
+        assert len(netjail.calls) == 1 and again["results"]["virustotal"]["cached_at"]
+        assert again["results"]["virustotal"]["data"]["summary"] == first["results"]["virustotal"]["data"]["summary"]
+
+    def test_cached_page_is_parsed_after_reading(self, svc_keyed, netjail, vt_fast, monkeypatch):  # noqa: ANN001
+        _Vt(netjail, [record("2025-01-01", org="7777aaaa7777aaaa", email="9876fedc9876fedcs@")])
+        assert svc_keyed.whois_history(DOMAIN)["results"]["virustotal"]["data"]["contact_pivots"]
+        # A later release learns the hash: the cached page shows it without a new call.
+        monkeypatch.setitem(wh.SEED_PRIVACY_HASHES, "7777aaaa7777aaaa", "Example privacy service")
+        out = svc_keyed.whois_history(DOMAIN)
+        assert len(netjail.calls) == 1 and out["results"]["virustotal"]["data"]["contact_pivots"] == []
+
+
+class TestPrivacyGuardianSeedAndWeakFields:
+    def test_seeded_organization(self):
+        snap = wh.from_vt(record("2025-01-01", org="566bb814321610e4", email="9876fedc9876fedcs@")["attributes"])
+        wh.apply_known_privacy([snap], wh.SEED_PRIVACY_HASHES)
+        assert snap["privacy"]["service"].startswith("PrivacyGuardian")
+        assert wh.contact_pivots([snap]) == []
+
+    def test_weak_fields_are_never_learned(self):
+        snap = wh.from_vt(record("2025-01-01", **PROTECTED)["attributes"], privacy_service_name)
+        learned = wh.learn_privacy([snap])
+        assert PRIV_HASH in learned and "eeee5555ffff6666" not in learned  # state hash stays out
+
+
+class TestPrivacySharedValues:
+    def test_filled_from_visible_privacy(self, svc_keyed, netjail, vt_fast):  # noqa: ANN001
+        names = ["a-target.example", "b-target.example"]
+        _Vt(netjail, {n: [record("2025-01-01", **PROTECTED)] for n in names})
+        started = svc_keyed.whois_history_bulk(names, wait_seconds=5)
+        out = TestBulk()._wait(svc_keyed, started["job"]["id"])
+        priv = next(s for s in out["privacy_shared_values"] if s["value"] == PRIV_HASH)
+        assert priv["domain_count"] == 2 and priv["privacy_service"].startswith("Withheld")
+        assert not any(s["value"] == PRIV_HASH for s in out["shared_contact_values"])
+        assert any("known privacy-service hashes" in w for w in out["warnings"])
+
+
+class TestFreemail:
+    def test_freemail_is_neither_privacy_nor_a_link(self, svc_keyed, netjail, vt_fast):  # noqa: ANN001
+        names = ["a-target.example", "b-target.example", "c-target.example"]
+        _Vt(netjail, {n: [record("2025-01-01", org=f"{i}{i}{i}{i}0000{i}{i}{i}{i}2222",
+                                 email=f"{i}{i}{i}{i}3333{i}{i}{i}{i}4444s@gmail.com")] for i, n in enumerate(names)})
+        started = svc_keyed.whois_history_bulk(names, wait_seconds=5)
+        out = TestBulk()._wait(svc_keyed, started["job"]["id"])
+        row = out["shared_email_domains"][0]
+        assert row["email_domain"] == "gmail.com" and row["freemail"] is True and "possible_privacy" not in row
+        assert not any("privacy / forwarding service" in w for w in out["warnings"])
+        single = svc_keyed.whois_history(names[0])
+        gmail = next(e for e in single["entities"] if e["value"] == "gmail.com")
+        assert gmail["noise"] == "freemail"
+        assert single["results"]["virustotal"]["data"]["summary"]["possible_privacy_email_domains"] == []

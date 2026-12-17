@@ -482,7 +482,9 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         found on more than one domain (leads, not proof; possible_privacy marks unconfirmed services);
         privacy_shared_values: shared values that are known privacy-service hashes (noise, checked
         against the learned table when bulk_status runs); shared_email_domains: registrant e-mail
-        domains on 3+ domains of the job (a privacy or forwarding service until shown otherwise)."""
+        domains on 3+ domains of the job (possible_privacy: a privacy or forwarding service until shown
+        otherwise; freemail: a free-mail provider, neither privacy nor a link). Raw VirusTotal pages
+        are cached across StealthOps upgrades (24 h), so re-runs after an update cost nothing."""
         return await call(service.whois_history_bulk, domains, on_budget=on_budget, max_pages=max_pages,
                           wait_seconds=wait_seconds, fresh=fresh)
 
