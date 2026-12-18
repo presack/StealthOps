@@ -19,7 +19,7 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 
-from stealthops import entities as ent, evidence, fingerprints
+from stealthops import entities as ent, evidence, fingerprints, onion
 from stealthops.core_ops import StealthQueryEngine
 from stealthops.enrichment.providers._shared import classify_target
 from stealthops.extract import find_contacts, find_trackers, page_flags
@@ -46,6 +46,12 @@ from stealthops.service._common import (
     _safe_filename,
     _utcnow,
 )
+
+
+# Onion services: building the rendezvous takes 5-30 s, and a first attempt often fails while the
+# descriptor is fetched, so they get longer timeouts and one retry on a new circuit.
+ONION_FETCH_TIMEOUT = (60, 90)
+ONION_RETRY_CLASSES = ("timeout", "unreachable", "error")
 
 
 class ActiveToolsMixin:
@@ -168,12 +174,72 @@ class ActiveToolsMixin:
                 "exit_checked_at": _iso(checked) if checked else None, "circuit": "process"}
 
     @staticmethod
-    def _active_route(circuit: dict[str, Any] | None) -> dict[str, Any]:
+    def _active_route(circuit: dict[str, Any] | None, is_onion: bool = False) -> dict[str, Any]:
         route = {"mode": "tor-only", "passive_only": False, "tor_verified": True, "fallback_used": False}
         if circuit:
             route.update(exit_ip=circuit.get("exit_ip"), exit_checked_at=circuit.get("exit_checked_at"),
                          circuit=circuit.get("circuit"))
+        if is_onion:
+            route.update(onion=True, exit_ip=None,
+                         note="onion service: reached inside Tor (no exit relay); name resolved by Tor")
         return route
+
+    def _fetch_with_retry(self, url: str, cap: int, circuit: dict[str, Any], is_onion: bool,
+                          **kw: Any) -> tuple[dict[str, Any] | None, dict[str, Any], list[dict[str, Any]],
+                                          BaseException | None]:
+        """_tor_fetch; an onion URL gets ONION_FETCH_TIMEOUT and, after a timeout / unreachable answer,
+        one retry on a fresh circuit.  Returns (got, circuit used, attempts, last exception)."""
+        attempts: list[dict[str, Any]] = []
+        while True:
+            started = time.monotonic()
+            try:
+                got = self._tor_fetch(url, cap, circuit_key=circuit["key"],
+                                      **({"timeout": ONION_FETCH_TIMEOUT} if is_onion else {}), **kw)
+                attempts.append({"circuit": circuit.get("circuit"), "ok": True,
+                                 "seconds": round(time.monotonic() - started, 2)})
+                return got, circuit, attempts, None
+            except Exception as exc:
+                cls = _fetch_error_class(exc)
+                attempts.append({"circuit": circuit.get("circuit"), "ok": False, "error_class": cls,
+                                 "seconds": round(time.monotonic() - started, 2)})
+                running = getattr(self.tor, "is_proxy_running", None)
+                if (not is_onion or len(attempts) > 1 or cls not in ONION_RETRY_CLASSES
+                        or not hasattr(self.tor, "new_key") or (callable(running) and not running())):
+                    return None, circuit, attempts, exc
+                circuit = {"key": self.tor.new_key(), "exit_ip": None, "exit_checked_at": None,
+                           "circuit": "one-off (onion retry)"}
+
+    @staticmethod
+    def _onion_advertised(host: str, advertised_on: str) -> dict[str, Any]:
+        """Is the onion host named on a clearnet page already in the evidence store (body text or
+        Onion-Location header)?  Reads the local store only: never fetches the clearnet page."""
+        page = refang(str(advertised_on or "").strip())
+        label = onion.service_label(host)
+        out: dict[str, Any] = {"advertised_on": page, "onion_host": host}
+        records = [r for r in evidence.list_records(page) if r.get("tool") == "active_fetch"]
+        if not page or not records:
+            out.update(matched=None, basis="no saved active_fetch of that page in the evidence store: "
+                                           "fetch it with active_fetch first, then repeat")
+            return out
+        newest = records[0]
+        for rec in records[:20]:
+            try:
+                doc = evidence.get_record(rec["record_id"])
+            except (ValueError, OSError):
+                continue
+            header = next((str(v) for k, v in (doc.get("headers") or {}).items() if k.lower() == "onion-location"), "")
+            body = evidence.read_blob(rec.get("sha256") or "") or b""
+            in_body = label.encode() in body.lower()
+            if in_body or label in header.lower():
+                out.update(matched=True, evidence_record=rec["record_id"], page_sha256=rec.get("sha256"),
+                           page_fetched_at=rec.get("fetched_at"),
+                           basis=("Onion-Location header" if label in header.lower() else "page text")
+                           + (" and page text" if in_body and label in header.lower() else ""))
+                return out
+        out.update(matched=False, evidence_record=newest["record_id"], page_sha256=newest.get("sha256"),
+                   page_fetched_at=newest.get("fetched_at"), records_checked=min(len(records), 20),
+                   basis="the saved page(s) do not name this onion address")
+        return out
 
     def ns_lookup(self, domain: str, types: list[str] | str | None = None) -> dict[str, Any]:
         """Current DNS via DoH *through Tor* (resolver class), never direct."""
@@ -231,7 +297,7 @@ class ActiveToolsMixin:
 
     def _tor_fetch(self, url: str, max_bytes: int, follow_redirects: bool = True,
                    verify_tls: bool = True, headers: dict[str, str] | None = None,
-                   circuit_key: str | None = None) -> dict[str, Any]:
+                   circuit_key: str | None = None, timeout: Any = FETCH_TIMEOUT) -> dict[str, Any]:
         """One GET through a verified Tor circuit.  Caller has already verified Tor.  Thread-safe:
         each call has its own session (no shared cookies or connections).  circuit_key: a one-off
         SOCKS isolation key (its own circuit) instead of the process's."""
@@ -247,7 +313,7 @@ class ActiveToolsMixin:
             if not verify_tls:
                 import urllib3
                 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-            resp = session.get(url, headers=headers or FETCH_HEADERS, timeout=FETCH_TIMEOUT, stream=True,
+            resp = session.get(url, headers=headers or FETCH_HEADERS, timeout=timeout, stream=True,
                                allow_redirects=bool(follow_redirects), verify=bool(verify_tls),
                                proxies={"http": proxy, "https": proxy})
             certificate = _peer_certificate(resp) if resp.url.lower().startswith("https:") else None
@@ -287,8 +353,13 @@ class ActiveToolsMixin:
             if not ip.is_global:
                 return None, "refused: non-public address"
         except ValueError:
-            if parsed.hostname.lower() in ("localhost",) or parsed.hostname.lower().endswith((".local", ".internal", ".onion")):
-                return None, "refused: local/onion host"
+            host = parsed.hostname.lower().rstrip(".")
+            if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+                return None, "refused: local host"
+            if onion.is_onion_host(host):
+                problem = onion.check_v3(host)
+                if problem:
+                    return None, f"refused: {problem}"
         if parsed.username or parsed.password:
             return None, "refused: credentials in URL"
         return clean, None
@@ -299,7 +370,8 @@ class ActiveToolsMixin:
                                      "(MCP: start the server with --allow-active) to enable it")
 
     def _fetch_failed(self, tool: str, url: str, exc: BaseException,
-                      circuit: dict[str, Any] | None = None) -> dict[str, Any]:
+                      circuit: dict[str, Any] | None = None, is_onion: bool = False,
+                      attempts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """A fetch that raised: classified, and Tor itself blamed only if its proxy is gone."""
         running = getattr(self.tor, "is_proxy_running", None)
         if callable(running) and not running():
@@ -315,16 +387,25 @@ class ActiveToolsMixin:
         if cls == "unreachable" and port not in (None, 80, 443):
             extra["detail"] = (f"many Tor exits refuse ports other than 80/443 (Tor reports that as a general "
                                f"failure): port {port} may be open; retry later on another circuit")
-        if circuit and cls in ("timeout", "unreachable", "connection_refused"):
+        if is_onion:
+            extra["onion"] = True
+            extra["attempts"] = attempts or []
+            if cls in ONION_RETRY_CLASSES:
+                extra["hint"] = ("onion service did not answer on two circuits: it may be offline or its descriptor "
+                                 "not published; try again later")
+            elif cls == "tls_error":
+                extra["hint"] = ("onion services often use self-signed certificates; the onion address already "
+                                 "authenticates the service, so verify_tls=false is reasonable here")
+        elif circuit and cls in ("timeout", "unreachable", "connection_refused"):
             extra.setdefault("hint", "some sites block particular Tor exits: retry with new_circuit=true "
                                      "(console: tor new) before calling it down")
         return self._envelope(tool, url, target_type="url", error=f"{cls}: {msg}", error_class=cls, sent=True, **extra,
-                              route=self._active_route(circuit))
+                              route=self._active_route(circuit, is_onion))
 
     def active_fetch(self, url: str, max_bytes: int = DEFAULT_FETCH_BYTES, include_body: bool = False,
                      save_evidence: bool = True, follow_redirects: bool = True, verify_tls: bool = True,
                      evidence_tag: str | None = None, user_agent: str | None = None,
-                     new_circuit: bool = False) -> dict[str, Any]:
+                     new_circuit: bool = False, advertised_on: str | None = None) -> dict[str, Any]:
         """One GET through a verified Tor circuit (new_circuit=True: a one-off circuit, normally another
         exit, for this call only; route.exit_ip says which exit the circuit check saw).  follow_redirects=False returns the first response
         (a 30x with its Location).  verify_tls=False accepts self-signed certificates (still Tor-only,
@@ -333,6 +414,10 @@ class ActiveToolsMixin:
         a 4xx/5xx answer is returned with error_class http_error.  evidence_tag labels the saved
         record (evidence_list(tag=...)).  user_agent replaces the default browser User-Agent.  Pages
         are decoded with the declared charset, else <meta charset>, else UTF-8/detected (`encoding`).
+        v3 .onion URLs are fetched inside Tor (data.onion, longer timeouts, one retry on a new circuit,
+        `attempts`); advertised_on=<clearnet URL> checks the saved copy of that page (evidence store,
+        never fetched here) for the onion address -> `onion_verification`.  Every page reports the v3
+        onion addresses it names and its Onion-Location header (`onion_addresses`).
         Needs StealthService(allow_active=True).  Safe to call from several threads."""
         def run() -> dict[str, Any]:
             if not self.allow_active:
@@ -345,17 +430,18 @@ class ActiveToolsMixin:
             except ValueError as exc:
                 return self._envelope("active_fetch", clean, error=str(exc), sent=False)
             cap = max(1024, min(int(max_bytes or DEFAULT_FETCH_BYTES), MAX_FETCH_BYTES))
+            is_onion = onion.is_onion_host(urlparse(clean).hostname)
             circuit = self._open_circuit(new_circuit)
             if circuit is None:
                 out = self._tor_unavailable("active_fetch", clean)
                 out["error_class"] = "tor_unavailable"
                 return out
             started = time.monotonic()
-            try:
-                got = self._tor_fetch(clean, cap, follow_redirects=follow_redirects, verify_tls=verify_tls,
-                                      headers=req_headers, circuit_key=circuit["key"])
-            except Exception as exc:
-                return self._fetch_failed("active_fetch", clean, exc, circuit)
+            got, circuit, attempts, exc = self._fetch_with_retry(
+                clean, cap, circuit, is_onion, follow_redirects=follow_redirects, verify_tls=verify_tls,
+                headers=req_headers)
+            if got is None:
+                return self._fetch_failed("active_fetch", clean, exc, circuit, is_onion=is_onion, attempts=attempts)
             got["exit_ip"] = circuit.get("exit_ip")
             resp: requests.Response = got["response"]
             ctype = resp.headers.get("content-type", "")
@@ -399,10 +485,27 @@ class ActiveToolsMixin:
                 "tor_challenge_suspected": StealthQueryEngine._looks_like_tor_challenge(resp),
                 "elapsed_seconds": round(time.monotonic() - started, 2),
             }
+            if is_onion:
+                data["onion"] = True
+                data["attempts"] = attempts
             textual = any(t in ctype.lower() for t in ("html", "javascript", "json", "text", "xml")) or title is not None
             if textual:
                 data["trackers"] = find_trackers(text)
                 data["contacts"] = find_contacts(text)
+            own_host = (urlparse(resp.url).hostname or "").lower()
+            onion_location = next((v for k, v in resp.headers.items() if k.lower() == "onion-location"), None)
+            named = [{"host": h, "where": "page text"} for h in (onion.find_onions(text) if textual else [])
+                     if h != own_host]
+            for h in onion.find_onions(onion_location or ""):
+                hit = next((n for n in named if n["host"] == h), None)
+                if hit:
+                    hit["where"] = "Onion-Location header and page text"
+                elif h != own_host:
+                    named.insert(0, {"host": h, "where": "Onion-Location header"})
+            if named:
+                data["onion_addresses"] = named[:20]
+            if onion_location:
+                data["onion_location"] = onion_location[:300]
             if title is not None or "html" in ctype.lower():
                 data.update(page_flags(text))
             if not got["truncated"] and (title is not None or "html" in ctype.lower()):
@@ -421,10 +524,20 @@ class ActiveToolsMixin:
                      if ent.classify(a) == "url"]
             found += ent.identifier_entities(data.get("trackers"), data.get("contacts"), "active_fetch",
                                              where="fetched page")
+            for n in named:
+                found.append(ent._entity("domain", n["host"], "active_fetch", f"onion address named by page ({n['where']})"))
             host = urlparse(resp.url).hostname or ""
             if host and host != urlparse(clean).hostname and ent.classify(host) in ("domain", "ip"):
                 found.append(ent._entity(ent.classify(host), host, "active_fetch", "redirect destination"))
             warnings = []
+            if is_onion and advertised_on:
+                data["onion_verification"] = self._onion_advertised(urlparse(clean).hostname or "", advertised_on)
+                if data["onion_verification"].get("matched") is False:
+                    warnings.append("the clearnet page given in advertised_on does not name this onion address")
+            elif advertised_on:
+                warnings.append("advertised_on applies to .onion URLs only: ignored")
+            if is_onion and len(attempts) > 1:
+                warnings.append("first attempt failed; answered on a new circuit")
             if data["tor_challenge_suspected"]:
                 warnings.append("response looks like a Tor-exit challenge/WAF page, not the real content")
             if data.get("obfuscated_inline_script"):
@@ -443,7 +556,7 @@ class ActiveToolsMixin:
                                   results={"fetch": {"ok": True, "class": "active-target", "cached_at": None,
                                                      "data": data, "error": None}},
                                   entities=ent.dedupe(found), warnings=warnings, sent=True, cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP,
-                                  route=self._active_route(circuit), **extra)
+                                  route=self._active_route(circuit, is_onion), **extra)
         return self._safe("active_fetch", url, run)
 
     def _save_evidence(self, tool: str, url: str, got: dict[str, Any], data: dict[str, Any],
@@ -452,9 +565,12 @@ class ActiveToolsMixin:
         meta_keys = ("requested_url", "final_url", "status_code", "location", "redirects", "redirects_followed",
                      "tls_verified", "certificate", "headers", "content_type", "title",
                      "tor_challenge_suspected", "obfuscated_inline_script", "obfuscation_signals",
-                     "noscript_decoy_suspected", "noscript_signals", "trackers", "contacts", "asset_url_count")
+                     "noscript_decoy_suspected", "noscript_signals", "trackers", "contacts", "asset_url_count",
+                     "onion", "onion_addresses", "onion_location", "onion_verification")
         metadata = {k: data[k] for k in meta_keys if k in data}
         metadata["route"] = {"via": "tor", "exit_ip": got.get("exit_ip", getattr(self.tor, "last_exit_ip", None))}
+        if data.get("onion"):
+            metadata["route"] = {"via": "tor", "onion": True, "exit_ip": None}
         if tag:
             metadata["tag"] = str(tag)[:200]
         try:
@@ -521,16 +637,18 @@ class ActiveToolsMixin:
                 out = self._tor_unavailable("asset_hash", clean)
                 out["error_class"] = "tor_unavailable"
                 return out
-            try:
-                got = self._tor_fetch(clean, cap, headers=headers, circuit_key=circuit["key"])
-            except Exception as exc:
-                return self._fetch_failed("asset_hash", clean, exc, circuit)
+            is_onion = onion.is_onion_host(urlparse(clean).hostname)
+            got, circuit, attempts, exc = self._fetch_with_retry(clean, cap, circuit, is_onion, headers=headers)
+            if got is None:
+                return self._fetch_failed("asset_hash", clean, exc, circuit, is_onion=is_onion, attempts=attempts)
             got["exit_ip"] = circuit.get("exit_ip")
             resp = got["response"]
             data = {"requested_url": clean, "final_url": resp.url, "status_code": resp.status_code,
                     "content_type": resp.headers.get("content-type", ""), "sha256": got["sha256"],
                     "size": got["size"], "truncated": got["truncated"],
                     "sha256_scope": "first size bytes (truncated)" if got["truncated"] else "full content"}
+            if is_onion:
+                data.update(onion=True, attempts=attempts)
             warnings: list[str] = []
             looks_icon = urlparse(clean).path.lower().endswith((".ico", ".png", ".svg", ".gif", ".jpg", ".jpeg", ".webp"))
             if not got["truncated"] and resp.status_code == 200 and fingerprints.is_image(got["body"]):
@@ -551,5 +669,5 @@ class ActiveToolsMixin:
                                                      "data": data, "error": None}},
                                   entities=[ent._entity("hash", got["sha256"], "asset_hash", f"sha256 of {clean}")]
                                   if not got["truncated"] else [],
-                                  warnings=warnings, sent=True, route=self._active_route(circuit))
+                                  warnings=warnings, sent=True, route=self._active_route(circuit, is_onion))
         return self._safe("asset_hash", url, run)

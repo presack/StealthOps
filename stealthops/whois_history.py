@@ -294,15 +294,21 @@ def from_vt(attrs: dict[str, Any], privacy_fn: PrivacyFn | None = None) -> dict[
             for item in fields.values():
                 if not item.get("vt_hashed") and privacy_fn(str(item.get("value") or "")):
                     item["privacy_value"] = True
-    possible = None
-    if not privacy and email_domain and not is_freemail(email_domain) and POSSIBLE_PRIVACY_RE.search(email_domain):
-        possible = {"email_domain": email_domain,
-                    "basis": "the e-mail domain's name looks like a privacy / proxy service (unconfirmed)"}
-        for item in registrant.values():
-            if item.get("vt_hashed") or item.get("email_domain"):
-                item["possible_privacy"] = True
     published = registrar_variants[0] if registrar_variants else None
     canonical = registrar_name(iana) or published
+    possible = None
+    if not privacy and email_domain and not is_freemail(email_domain):
+        if POSSIBLE_PRIVACY_RE.search(email_domain):
+            possible = {"email_domain": email_domain,
+                        "basis": "the e-mail domain's name looks like a privacy / proxy service (unconfirmed)"}
+        elif is_registrar_domain(email_domain, [canonical, *registrar_variants]):
+            possible = {"email_domain": email_domain, "registrar_proxy_address": True,
+                        "basis": "registrar proxy address: the registrant e-mail is at the registrar's own "
+                                 "domain (its privacy or reseller address, unconfirmed)"}
+        if possible:
+            for item in registrant.values():
+                if item.get("vt_hashed") or item.get("email_domain"):
+                    item["possible_privacy"] = True
     return {
         "seen": _iso(attrs.get("first_seen_date")),
         "record_updated": _iso(attrs.get("last_updated")),
@@ -324,6 +330,24 @@ def from_vt(attrs: dict[str, Any], privacy_fn: PrivacyFn | None = None) -> dict[
         "privacy": privacy,
         "possible_privacy": possible,
     }
+
+
+def is_registrar_domain(email_domain: Any, registrar_names: list[Any]) -> bool:
+    """The registrar's name starts with the e-mail domain's label (brandreg.com -> "BrandReg Inc").  Only
+    apex-looking domains (brandreg.com, brand.co.uk): a registrar's proxy address sits on its own domain,
+    and a subdomain's middle label (mail.example.com) says nothing."""
+    labels = str(email_domain or "").lower().rstrip(".").split(".")
+    if len(labels) == 3 and labels[1] in _SECOND_LEVELS:
+        labels = labels[:1] + [".".join(labels[1:])]
+    if len(labels) != 2:
+        return False
+    label = re.sub(r"[^a-z0-9]", "", labels[0])
+    if len(label) < 4:
+        return False
+    return any(re.sub(r"[^a-z0-9]", "", str(n or "").lower()).startswith(label) for n in registrar_names if n)
+
+
+_SECOND_LEVELS = frozenset({"co", "com", "net", "org", "ac", "gov", "ltd", "plc"})
 
 
 def _privacy(contacts: dict[str, dict[str, Any]], privacy_fn: PrivacyFn | None) -> dict[str, Any] | None:

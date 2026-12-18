@@ -18,6 +18,7 @@ _WFP_RE = re.compile(r"^([0-9a-f]{16,})\.protect@withheldforprivacy\.com$", re.I
 _PRIVACY_SERVICES: tuple[tuple[str, re.Pattern[str], re.Pattern[str] | None, str | None], ...] = (
     ("Withheld for Privacy (Namecheap)", re.compile(r"(?i)withheld\s*for\s*privacy"), _WFP_RE, "per-domain"),
     ("Private by Design (Porkbun)", re.compile(r"(?i)private\s*by\s*design|porkbun\.com/whois/contact"), None, None),
+    ("WhoisGuard (Namecheap, before 2021)", re.compile(r"(?i)whois\s*guard"), None, None),
     ("Domains By Proxy (GoDaddy)", re.compile(r"(?i)domains\s*by\s*proxy"), None, None),
     ("Contact Privacy Inc. (Tucows)", re.compile(r"(?i)contact\s*privacy\s*inc|contactprivacy\.com"),
      re.compile(r"(?i)contact\s*privacy\s*inc\.?\s*customer\s*(\d{6,})"), "unverified"),
@@ -25,9 +26,10 @@ _PRIVACY_SERVICES: tuple[tuple[str, re.Pattern[str], re.Pattern[str] | None, str
      re.compile(r"(?i)^pw-([0-9a-f]{16,})@privacyguardian\.org$"), "unverified"),
     ("Domain Protection Services (Name.com)", re.compile(r"(?i)domain\s*protection\s*services"), None, None),
     ("Super Privacy Service (Dynadot)", re.compile(r"(?i)super\s*privacy\s*service"), None, None),
-    ("Perfect Privacy (Network Solutions/Web.com)", re.compile(r"(?i)perfect\s*privacy,?\s*llc"), None, None),
+    ("Perfect Privacy (Network Solutions/Web.com)", re.compile(r"(?i)perfect\s*privacy,?\s*llc|perfectprivacy\.com"), None, None),
     ("PrivacyProtect.org", re.compile(r"(?i)privacy\s*protect(?:\.org|,\s*llc)"), None, None),
-    ("Identity Protection Service", re.compile(r"(?i)identity\s*protection\s*service"), None, None),
+    ("Identity Protection Service", re.compile(r"(?i)identity\s*protection\s*service|identity-protect\.org"),
+     None, None),
     ("Gandi contact relay", re.compile(r"(?i)contact\.gandi\.net"), None, None),
     ("Domain privacy service (generic)", re.compile(r"(?i)whois\s*privacy|privacy\s*service|domain\s*privacy"), None, None),
 )

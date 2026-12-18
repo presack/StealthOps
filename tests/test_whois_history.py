@@ -507,3 +507,26 @@ class TestFreemail:
         gmail = next(e for e in single["entities"] if e["value"] == "gmail.com")
         assert gmail["noise"] == "freemail"
         assert single["results"]["virustotal"]["data"]["summary"]["possible_privacy_email_domains"] == []
+
+
+# ---------------------------------------------------------------------------- v1.1.62 (E, F)
+
+class TestMorePrivacyServicesAndRegistrarProxy:
+    def test_whoisguard_is_known(self):
+        snap = wh.from_vt(record("2025-01-01", email=f"{EMAIL_HASH}s@whoisguard.com")["attributes"],
+                          privacy_service_name)
+        assert snap["privacy"]["service"].startswith("WhoisGuard") and snap["possible_privacy"] is None
+        assert ORG_HASH in wh.learn_privacy([snap])
+
+    def test_registrar_own_domain_is_possible_privacy(self):
+        snap = wh.from_vt(record("2025-01-01", email=f"{EMAIL_HASH}s@exampleregistrar.example")["attributes"],
+                          privacy_service_name)
+        assert snap["possible_privacy"]["registrar_proxy_address"] is True
+        assert all(p.get("possible_privacy") for p in wh.contact_pivots([snap]))
+
+    def test_subdomain_or_other_domain_is_not(self):
+        for dom in ("new-home.example.com", "unrelated.example", "mail.exampleregistrar.example"):
+            snap = wh.from_vt(record("2025-01-01", email=f"{EMAIL_HASH}s@{dom}")["attributes"], privacy_service_name)
+            assert snap["possible_privacy"] is None, dom
+        assert wh.is_registrar_domain("brandname.co.uk", ["Brandname Ltd"])
+        assert not wh.is_registrar_domain("domains.example", ["Tucows Domains Inc."])  # not the name's start

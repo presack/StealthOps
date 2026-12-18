@@ -216,6 +216,8 @@ class WhoisHistoryMixin:
             possible = snap.get("possible_privacy") or {}
             if possible.get("email_domain") == domain:
                 snap["possible_privacy"] = None
+                for item in ((snap.get("contacts") or {}).get("registrant") or {}).values():
+                    item.pop("possible_privacy", None)
         fetched["privacy_hashes_learned"] = remember_privacy_hashes(wh.learn_privacy(snaps))
         fetched["privacy_values_marked"] = wh.apply_known_privacy(snaps, known_privacy_hashes())
         built = wh.summarize(snaps)

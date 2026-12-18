@@ -623,7 +623,8 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         async def active_fetch(url: str, max_bytes: int = 524288, include_body: bool = False,
                                save_evidence: bool = True, follow_redirects: bool = True,
                                verify_tls: bool = True, evidence_tag: str | None = None,
-                               user_agent: str | None = None, new_circuit: bool = False) -> dict[str, Any]:
+                               user_agent: str | None = None, new_circuit: bool = False,
+                               advertised_on: str | None = None) -> dict[str, Any]:
             """CONTACTS THE TARGET. One HTTP GET to the URL through a verified Tor circuit (no
             fallback, no cookies, no forms). Ask the user first. Returns status, redirects,
             headers, page title, SHA-256 of the body, asset URLs, analytics/ad IDs and contact
@@ -639,11 +640,17 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
             default browser User-Agent (some kits serve decoys by browser). new_circuit=true sends this
             call on a one-off Tor circuit (normally another exit): retry that way before calling a
             target down, since some sites block particular exits. route.exit_ip / exit_checked_at say
-            which exit the circuit check saw. The operator can still see that the URL was visited."""
+            which exit the circuit check saw. The operator can still see that the URL was visited.
+            v3 .onion URLs (56 characters, checksum checked; v2 refused) are reached inside Tor (name
+            resolved by Tor, no exit): data.onion=true, 60/90 s timeouts, one retry on a new circuit
+            (`attempts`). advertised_on=<clearnet page URL> checks the SAVED copy of that page (fetch it
+            first with active_fetch; nothing is fetched for this) for the onion address or an
+            Onion-Location header -> onion_verification {matched, evidence_record, basis}. Every page
+            lists the v3 onion addresses it names and its Onion-Location header (onion_addresses)."""
             return await call(service.active_fetch, url, max_bytes=max_bytes, include_body=include_body,
                               save_evidence=save_evidence, follow_redirects=follow_redirects,
                               verify_tls=verify_tls, evidence_tag=evidence_tag, user_agent=user_agent,
-                              new_circuit=new_circuit)
+                              new_circuit=new_circuit, advertised_on=advertised_on)
 
         @server.tool(annotations=active)
         async def asset_hash(url: str, save_evidence: bool = False, new_circuit: bool = False) -> dict[str, Any]:
@@ -652,7 +659,7 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
             flag). Use the hash to pivot in urlscan_search (hash:<sha256>) or Shodan. Ask the user
             first. save_evidence=true also stores the file in the local evidence store (read-only,
             never executed); off by default because assets can be malware. new_circuit=true uses a
-            one-off Tor circuit for this call."""
+            one-off Tor circuit for this call. v3 .onion URLs work as in active_fetch."""
             return await call(service.asset_hash, url, save_evidence=save_evidence, new_circuit=new_circuit)
 
     if allow_downloads:
