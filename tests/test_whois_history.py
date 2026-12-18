@@ -584,6 +584,20 @@ class TestRegistrarsWhileOnNs:
         assert {(g["iana_id"], g["domain_count"]) for g in out["registrars_while_on_ns"]} == {("9999", 1), ("9998", 1)}
         assert out["ns_filter_unmatched"]["domains"] == [names[2]]
 
+    def test_bulk_no_history_and_failed(self, svc_keyed, netjail, vt_fast):  # noqa: ANN001
+        names = ["a-target.example", "d-target.example"]
+        _Vt(netjail, {names[0]: [record("2024-03-01", ns=NS_B)], names[1]: []})
+        started = svc_keyed.whois_history_bulk(names, wait_seconds=5, ns_filter="dns-host.example")
+        out = TestBulk()._wait(svc_keyed, started["job"]["id"])
+        assert out["ns_filter_no_history"]["domains"] == [names[1]] and out["ns_filter_unmatched"]["domain_count"] == 0
+        assert "ns_filter_failed" not in out
+        from stealthops.service.whois_history_tools import bulk_extras
+        rows = [{"target": "e-target.example", "snapshots": 0, "registrars_while_on_ns": [],
+                 "errors": {"virustotal": "http 500"}}]
+        extra = bulk_extras(rows, rows)
+        assert extra["ns_filter_failed"]["domains"] == ["e-target.example"]
+        assert extra["ns_filter_no_history"]["domain_count"] == 0
+
     def test_console_and_render(self):
         from stealthops.console_parse import parse_pivot_command
         from stealthops.formatter import _whois_history_lines

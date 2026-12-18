@@ -127,3 +127,16 @@ class TestAdvertised:
         out = tor_svc.active_fetch(f"http://{ONION}/", advertised_on=CLEARNET)
         assert out["results"]["fetch"]["data"]["onion_verification"]["matched"] is False
         assert any("does not name" in w for w in out["warnings"])
+
+    def test_verification_prefers_exact_page(self, netjail, tor_svc):  # noqa: ANN001
+        sub = CLEARNET.rstrip("/") + "/about/pgp"
+        netjail.responder = lambda m, url, kw: _html(url, "nothing here", **{"Onion-Location": f"http://{ONION}/"})
+        tor_svc.active_fetch(sub)  # only another page of the site is saved: site-wide header matches
+        out = tor_svc.active_fetch(f"http://{ONION}/", advertised_on=CLEARNET)
+        ver = out["results"]["fetch"]["data"]["onion_verification"]
+        assert ver["matched"] is True and ver["matched_url"] == sub and ver["exact_url"] is False and ver["note"]
+        tor_svc.active_fetch(CLEARNET)
+        tor_svc.active_fetch(sub)  # newer, but not the exact page
+        ver = tor_svc.active_fetch(f"http://{ONION}/", advertised_on=CLEARNET)["results"]["fetch"]["data"][
+            "onion_verification"]
+        assert ver["exact_url"] is True and ver["matched_url"].rstrip("/") == CLEARNET.rstrip("/") and "note" not in ver

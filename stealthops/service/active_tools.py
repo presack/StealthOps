@@ -221,6 +221,11 @@ class ActiveToolsMixin:
             out.update(matched=None, basis="no saved active_fetch of that page in the evidence store: "
                                            "fetch it with active_fetch first, then repeat")
             return out
+        def _norm(u: str) -> str:
+            u = str(u or "").strip().lower()
+            return u.rstrip("/") if u.count("/") > 2 else u
+        # list_records matches a substring: the exact page first, then other pages of the same site.
+        records.sort(key=lambda r: _norm(r.get("url")) != _norm(page))
         newest = records[0]
         for rec in records[:20]:
             try:
@@ -231,13 +236,18 @@ class ActiveToolsMixin:
             body = evidence.read_blob(rec.get("sha256") or "") or b""
             in_body = label.encode() in body.lower()
             if in_body or label in header.lower():
+                exact = _norm(rec.get("url")) == _norm(page)
                 out.update(matched=True, evidence_record=rec["record_id"], page_sha256=rec.get("sha256"),
-                           page_fetched_at=rec.get("fetched_at"),
+                           page_fetched_at=rec.get("fetched_at"), matched_url=rec.get("url"), exact_url=exact,
                            basis=("Onion-Location header" if label in header.lower() else "page text")
                            + (" and page text" if in_body and label in header.lower() else ""))
+                if not exact:
+                    out["note"] = ("matched on another saved page of the same site (matched_url); fetch "
+                                   "advertised_on itself for an exact-page record")
                 return out
         out.update(matched=False, evidence_record=newest["record_id"], page_sha256=newest.get("sha256"),
-                   page_fetched_at=newest.get("fetched_at"), records_checked=min(len(records), 20),
+                   page_fetched_at=newest.get("fetched_at"), matched_url=None, checked_url=newest.get("url"),
+                   records_checked=min(len(records), 20),
                    basis="the saved page(s) do not name this onion address")
         return out
 

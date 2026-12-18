@@ -541,7 +541,15 @@ def bulk_extras(rows: list[dict[str, Any]], page: list[dict[str, Any]]) -> dict[
         extra["registrars_while_on_ns"] = sorted(by_reg.values(), key=lambda x: (-x["domain_count"],
                                                                                   str(x["registrar"])))
         unmatched = [r["target"] for r in filtered if not r["registrars_while_on_ns"] and r.get("snapshots")]
-        extra["ns_filter_unmatched"] = {"domain_count": len(unmatched), "domains": unmatched[:50]}
+        extra["ns_filter_unmatched"] = {"domain_count": len(unmatched), "domains": unmatched[:50],
+                                        "reason": "WHOIS history exists, but no snapshot shows the given name servers"}
+        no_history = [r["target"] for r in filtered if not r.get("snapshots") and not r.get("errors")]
+        extra["ns_filter_no_history"] = {"domain_count": len(no_history), "domains": no_history[:50],
+                                         "reason": "VirusTotal has no WHOIS history for these domains"}
+        failed = [r["target"] for r in filtered if not r.get("snapshots") and r.get("errors")]
+        if failed:
+            extra["ns_filter_failed"] = {"domain_count": len(failed), "domains": failed[:50],
+                                         "reason": "the WHOIS history call failed (see the row's errors): retry them"}
         extra["registrars_while_on_ns_note"] = NS_WINDOW_NOTE
     return {
         **extra,

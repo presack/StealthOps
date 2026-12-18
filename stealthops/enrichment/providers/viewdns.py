@@ -230,18 +230,32 @@ def summary(payload: dict[str, Any]) -> str:
     return f"viewdns domain={domain} subdomains={sub_count}"
 
 
+# whois/v2 asks the registry/registrar live: often slower than the default timeout.
+WHOIS_TIMEOUT = (6, 20)
+SLOW_ENDPOINTS = {"whois/v2": (WHOIS_TIMEOUT, 1)}  # endpoint -> (timeout, retries after a timeout)
+
+
 def _get(endpoint: str, params: dict[str, Any], api_key: str) -> tuple[dict[str, Any], str]:
     query = {"apikey": api_key, "output": "json"}
     query.update(params)
-    try:
-        response = requests.get(
-            f"https://api.viewdns.info/{endpoint}/",
-            params=query,
-            headers={"accept": "application/json"},
-            timeout=ENRICHMENT_TIMEOUT_SECONDS,
-        )
-    except requests.RequestException as exc:
-        return {}, f"{endpoint}: {exc}"
+    timeout, retries = SLOW_ENDPOINTS.get(endpoint, (ENRICHMENT_TIMEOUT_SECONDS, 0))
+    for attempt in range(retries + 1):
+        try:
+            response = requests.get(
+                f"https://api.viewdns.info/{endpoint}/",
+                params=query,
+                headers={"accept": "application/json"},
+                timeout=timeout,
+            )
+            break
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            # A read timeout during the body arrives as ConnectionError("Read timed out").
+            timed_out = isinstance(exc, requests.Timeout) or "timed out" in str(exc).lower()
+            if timed_out and attempt < retries:
+                continue
+            return {}, f"{endpoint}: {exc}"
+        except requests.RequestException as exc:
+            return {}, f"{endpoint}: {exc}"
     if response.status_code >= 400:
         return {}, short_http_error(response)
     try:

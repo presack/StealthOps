@@ -42,6 +42,35 @@ class TestDomain:
         assert out["whois_name_servers"] == ["ns1.relay.example.com", "ns2.relay.example.com"]
         assert out["domain_status"] == ["clientTransferProhibited", "clientHold"]
 
+    def test_whois_slow_endpoint_retried_once(self, netjail):  # noqa: ANN001
+        import requests
+        seen = []
+
+        def responder(m, url, kw):  # noqa: ANN001
+            if "/whois/v2/" in url:
+                seen.append(kw.get("timeout"))
+                if len(seen) == 1:
+                    raise requests.ConnectionError("Read timed out. (read timeout=20)")
+                return make_response(url, 200, {"response": {"domainName": TARGET_DOMAIN, "registrarName": "Example Registrar"}})
+            return make_response(url, 200, {"response": {}})
+        netjail.responder = responder
+        out = viewdns.run(TARGET_DOMAIN, "k")
+        assert seen == [viewdns.WHOIS_TIMEOUT, viewdns.WHOIS_TIMEOUT]
+        assert out.get("registrar_name") == "Example Registrar" and not out.get("partial_whois_error")
+
+    def test_whois_gives_up_after_one_retry(self, netjail):  # noqa: ANN001
+        import requests
+        calls = []
+
+        def responder(m, url, kw):  # noqa: ANN001
+            if "/whois/v2/" in url:
+                calls.append(url)
+                raise requests.ReadTimeout("read timeout")
+            return make_response(url, 200, {"response": {}})
+        netjail.responder = responder
+        out = viewdns.run(TARGET_DOMAIN, "k")
+        assert len(calls) == 2 and "whois" in str(out.get("partial_whois_error") or out.get("error") or "")
+
     def test_history_reverse_ip_subdomains(self, netjail):  # noqa: ANN001
         netjail.responder = _responder({
             "iphistory": {"records": [

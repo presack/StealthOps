@@ -505,7 +505,8 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         are cached across StealthOps upgrades (24 h), so re-runs after an update cost nothing.
         ns_filter = name-server suffixes: each row gets registrars_while_on_ns (as in whois_history) and
         bulk_status adds registrars_while_on_ns grouped by registrar (IANA ID) with each domain's
-        window, plus ns_filter_unmatched (domains never seen on those name servers)."""
+        window, plus ns_filter_unmatched (history exists, never on those name servers), ns_filter_no_history (VirusTotal has
+        no WHOIS history for them) and ns_filter_failed (the call failed: retry)."""
         return await call(service.whois_history_bulk, domains, on_budget=on_budget, max_pages=max_pages,
                           wait_seconds=wait_seconds, fresh=fresh, ns_filter=ns_filter)
 
@@ -666,7 +667,8 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
             resolved by Tor, no exit): data.onion=true, 60/90 s timeouts, one retry on a new circuit
             (`attempts`). advertised_on=<clearnet page URL> checks the SAVED copy of that page (fetch it
             first with active_fetch; nothing is fetched for this) for the onion address or an
-            Onion-Location header -> onion_verification {matched, evidence_record, basis}. Every page
+            Onion-Location header -> onion_verification {matched, evidence_record, matched_url, exact_url, basis}
+            (the exact page's record is preferred; a match on another page of the site gets a note). Every page
             lists the v3 onion addresses it names and its Onion-Location header (onion_addresses)."""
             return await call(service.active_fetch, url, max_bytes=max_bytes, include_body=include_body,
                               save_evidence=save_evidence, follow_redirects=follow_redirects,
