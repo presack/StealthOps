@@ -530,3 +530,67 @@ class TestMorePrivacyServicesAndRegistrarProxy:
             assert snap["possible_privacy"] is None, dom
         assert wh.is_registrar_domain("brandname.co.uk", ["Brandname Ltd"])
         assert not wh.is_registrar_domain("domains.example", ["Tucows Domains Inc."])  # not the name's start
+
+
+# ---------------------------------------------------------------------------- registrar while on NS
+
+NS_A = ("ns1.relay.example.com", "ns2.relay.example.com")
+NS_B = ("ns1.dns-host.example", "ns2.dns-host.example")
+
+
+class TestRegistrarsWhileOnNs:
+    def _snaps(self):
+        recs = [record("2024-01-01", ns=NS_A), record("2024-02-01", ns=NS_B), record("2024-03-01", ns=NS_B),
+                record("2024-04-01", ns=NS_B, registrar=REG_B), record("2024-05-01", ns=NS_A),
+                record("2024-05-15", ns=NS_A),  # two records: a one-record change would be smoothed
+                record("2024-06-01", ns=NS_B, registrar=REG_B)]
+        return [wh.from_vt(r["attributes"], privacy_service_name) for r in recs]
+
+    def test_filter_normalised(self):
+        assert wh.norm_ns_filter("*.DNS-host.example., dns-host.example ns9.x.example") == \
+            ["dns-host.example", "ns9.x.example"]
+        assert wh.ns_matches("ns1.dns-host.example", ["dns-host.example"])
+        assert not wh.ns_matches("ns1.notdns-host.example", ["dns-host.example"])
+
+    def test_windows_per_registrar_run(self):
+        periods = wh.summarize(self._snaps())["periods"]
+        windows = wh.registrars_on_ns(periods, ["dns-host.example"])
+        assert [(w["registrar"], w["from"], w["to"]) for w in windows] == [
+            ("Example Registrar, LLC (IANA 9999)", "2024-02-01", "2024-03-01"),
+            ("Other Registrar Inc. (IANA 9998)", "2024-04-01", "2024-04-01"),
+            ("Other Registrar Inc. (IANA 9998)", "2024-06-01", "2024-06-01")]
+        assert windows[0]["after"] == "2024-01-01" and windows[0]["before"] == "2024-04-01"  # registrar changed, NS stayed
+        assert windows[1]["before"] == "2024-05-01"
+        assert windows[2].get("still_current") is True and not windows[0].get("still_current")
+
+    def test_single_tool(self, svc_keyed, netjail, vt_fast):  # noqa: ANN001
+        _Vt(netjail, [record("2024-03-01", ns=NS_B), record("2024-01-01", ns=NS_A)])
+        out = svc_keyed.whois_history(DOMAIN, ns_filter=["dns-host.example"])
+        data = out["results"]["virustotal"]["data"]
+        assert data["ns_filter"] == ["dns-host.example"]
+        assert data["registrars_while_on_ns"][0]["from"] == "2024-03-01"
+        none = svc_keyed.whois_history(DOMAIN, ns_filter="nowhere.example")
+        assert none["results"]["virustotal"]["data"]["registrars_while_on_ns"] == []
+        assert any("ns_filter" in w for w in none["warnings"])
+        assert len(netjail.calls) == 1  # the filter costs no call
+
+    def test_bulk_grouping(self, svc_keyed, netjail, vt_fast):  # noqa: ANN001
+        names = ["a-target.example", "b-target.example", "c-target.example"]
+        _Vt(netjail, {names[0]: [record("2024-03-01", ns=NS_B)],
+                      names[1]: [record("2024-03-01", ns=NS_B, registrar=REG_B)],
+                      names[2]: [record("2024-03-01", ns=NS_A)]})
+        started = svc_keyed.whois_history_bulk(names, wait_seconds=5, ns_filter="dns-host.example")
+        out = TestBulk()._wait(svc_keyed, started["job"]["id"])
+        assert {(g["iana_id"], g["domain_count"]) for g in out["registrars_while_on_ns"]} == {("9999", 1), ("9998", 1)}
+        assert out["ns_filter_unmatched"]["domains"] == [names[2]]
+
+    def test_console_and_render(self):
+        from stealthops.console_parse import parse_pivot_command
+        from stealthops.formatter import _whois_history_lines
+        assert parse_pivot_command(["whois", "history", DOMAIN, "ns=dns-host.example"])[1]["ns_filter"] == \
+            "dns-host.example"
+        lines = _whois_history_lines({"domain": DOMAIN, "ns_filter": ["dns-host.example"],
+                                      "registrars_while_on_ns": [{"registrar": "R (IANA 1)", "from": "2024-02-01",
+                                                                  "to": "2024-03-01", "after": "2024-01-01"}]}, False)
+        assert any("registrar while on dns-host.example" in x for x in lines)
+        assert any("window between 2024-01-01 and now" in x for x in lines)

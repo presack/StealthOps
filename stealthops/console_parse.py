@@ -29,7 +29,7 @@ PIVOT_USAGE = {
     "wayback": ("usage: wb versions <url> [from=YYYYMMDD] [to=YYYYMMDD] [all|day] [n=N]\n"
                 "       wb snap <url> <timestamp> [vs=<timestamp>] [body] [tag=<label>]   (archive.org only)"),
     "otx": "usage: otx pulse <id|link> [type=domain,ip] [n=N]",
-    "whois": "usage: whois history <domain> [pages=N] [n=N] [all]   (VirusTotal historical WHOIS)",
+    "whois": "usage: whois history <domain> [pages=N] [n=N] [ns=<suffix>,...] [all]   (VirusTotal historical WHOIS)",
     "baseline": "usage: baseline <name-pattern> [asn=N] [n=20] [observed=0.4] [since=YYYY-MM-DD] [max=N]",
 }
 
@@ -140,7 +140,7 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
     elif cmd in ("wb", "wayback", "ar") and sub in ("versions", "ver", "snap", "snapshot"):
         return _parse_wayback(sub, parts[2:])
     elif cmd in ("whois", "wh") and sub in ("history", "hist"):
-        words, opts = _split_options(parts[2:], {"pages", "n"})
+        words, opts = _split_options(parts[2:], {"pages", "n", "ns"})
         flags = {w.lower() for w in words if w.lower() == "all"}
         words = [w for w in words if w.lower() != "all"]
         if len(words) > 1:
@@ -155,6 +155,8 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
             kwargs["limit"] = int(opts["n"])
         if "all" in flags:
             kwargs["all_contacts"] = True
+        if opts.get("ns"):
+            kwargs["ns_filter"] = opts["ns"]
         return "whois_history", kwargs
     elif cmd not in ("reverse", "record", "ct"):
         return None

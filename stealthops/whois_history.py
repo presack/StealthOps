@@ -581,6 +581,65 @@ def summarize(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
     return {"periods": periods, "changes": changes, "summary": summary}
 
 
+def norm_ns_filter(value: Any) -> list[str]:
+    """Name-server suffixes from a list or comma/space separated text: lower-case, no dots or '*.'
+    at the ends (ns1.example.net, example.net, *.example.net -> the last two match the same)."""
+    items = value if isinstance(value, (list, tuple, set)) else re.split(r"[,\s]+", str(value or ""))
+    out: list[str] = []
+    for item in items:
+        suffix = str(item or "").strip().lower().strip(".")
+        suffix = suffix[2:] if suffix.startswith("*.") else suffix
+        if suffix and suffix not in out:
+            out.append(suffix)
+    return out
+
+
+def ns_matches(name_server: str, suffixes: list[str]) -> bool:
+    ns = str(name_server or "").lower().rstrip(".")
+    return any(ns == s or ns.endswith("." + s) for s in suffixes)
+
+
+def registrars_on_ns(periods: list[dict[str, Any]], suffixes: list[str]) -> list[dict[str, Any]]:
+    """Which registrar held the domain while it was delegated to name servers matching suffixes:
+    one window per unbroken run of matching periods with the same registrar (IANA ID).
+    from/to are the first/last snapshots seen; the true window can reach back to `after` (the last
+    snapshot before it) and forward to `before` (the first snapshot after it)."""
+    windows: list[dict[str, Any]] = []
+    open_window: dict[str, Any] | None = None
+    prev_to: str | None = None
+    for p in periods:
+        hits = sorted(n for n in p.get("name_servers") or [] if ns_matches(n, suffixes))
+        key = p.get("iana_id") or p.get("registrar")
+        if not hits:
+            if open_window is not None:
+                open_window["before"] = p.get("from")
+            open_window = None
+        elif open_window is not None and open_window["_key"] == key:
+            open_window["to"] = p.get("to")
+            open_window["snapshots"] += p.get("snapshots") or 0
+            open_window["name_servers"] = sorted(set(open_window["name_servers"]) | set(hits))
+            for svc in p.get("privacy_services") or []:
+                if svc not in open_window["privacy_services"]:
+                    open_window["privacy_services"].append(svc)
+            if p.get("created") and p["created"] not in open_window["created"]:
+                open_window["created"].append(p["created"])
+        else:
+            if open_window is not None:
+                open_window["before"] = p.get("from")
+            open_window = {"_key": key, "registrar": p.get("registrar"), "iana_id": p.get("iana_id"),
+                           "from": p.get("from"), "to": p.get("to"), "after": prev_to, "before": None,
+                           "snapshots": p.get("snapshots") or 0, "name_servers": hits,
+                           "created": [p["created"]] if p.get("created") else [],
+                           "privacy_services": list(p.get("privacy_services") or [])}
+            windows.append(open_window)
+        prev_to = p.get("to")
+    for w in windows:
+        w.pop("_key", None)
+    if windows and periods and windows[-1]["before"] is None and windows[-1]["to"] == periods[-1].get("to"):
+        windows[-1]["still_current"] = True  # the newest snapshot fetched still shows it
+    return windows
+
+
 def _days_between(a: str | None, b: str | None) -> int | None:
     try:
         return (datetime.strptime(str(b), "%Y-%m-%d") - datetime.strptime(str(a), "%Y-%m-%d")).days

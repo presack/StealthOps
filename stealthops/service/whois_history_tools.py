@@ -33,6 +33,9 @@ from stealthops.service._common import (
 )
 from stealthops.service.registration import privacy_service_name
 
+NS_WINDOW_NOTE = ("from/to = first/last snapshot that shows the name servers under that registrar; "
+                  "VirusTotal samples WHOIS irregularly, so the true window can start as early as `after` "
+                  "(previous snapshot) and end as late as `before` (next snapshot)")
 WHOIS_HISTORY_SCOPE = "vt:whois_history:raw"  # unversioned (cache._UNVERSIONED_PREFIXES): raw pages
 WHOIS_HISTORY_TTL = 86400
 MAX_PAGES = 10
@@ -230,10 +233,11 @@ class WhoisHistoryMixin:
 
     def whois_history(self, domain: str, limit: int = 40, cursor: str | None = None, max_pages: int = 1,
                       all_contacts: bool = False, include_snapshots: bool = True, fresh: bool = False,
-                      defang: bool = False) -> dict[str, Any]:
+                      defang: bool = False, ns_filter: list[str] | str | None = None) -> dict[str, Any]:
         """Dated WHOIS snapshots of a registered domain (VirusTotal historical WHOIS), collapsed into
         periods (registrar, creation date, name servers) with the changes between them: registrar
-        transfers, re-registrations, name-server and registrant-contact changes."""
+        transfers, re-registrations, name-server and registrant-contact changes.  ns_filter (name-server
+        suffixes) adds registrars_while_on_ns: which registrar held the domain while delegated there."""
         def run() -> dict[str, Any]:
             self._refresh_keys()
             host = _host(refang(str(domain or "").strip()))
@@ -291,6 +295,17 @@ class WhoisHistoryMixin:
                 "privacy_values_marked_from_known_hashes": view.get("privacy_values_marked") or 0,
                 "link": _GUI.format(reg),
             }
+            suffixes = wh.norm_ns_filter(ns_filter)
+            if suffixes:
+                data["ns_filter"] = suffixes
+                data["registrars_while_on_ns"] = wh.registrars_on_ns(view["periods"], suffixes)
+                data["registrars_while_on_ns_note"] = NS_WINDOW_NOTE
+                if not data["registrars_while_on_ns"] and view["snapshots"]:
+                    warnings.append("no snapshot shows name servers matching ns_filter "
+                                    + ", ".join(suffixes))
+                elif view.get("next_cursor"):
+                    warnings.append("older snapshots not fetched: earlier windows on these name servers may "
+                                    "be missing (max_pages=N)")
             if include_snapshots:
                 data["snapshots"] = [_compact(s, all_contacts) for s in
                                      sorted(view["snapshots"], key=lambda s: s.get("seen") or "", reverse=True)]
@@ -310,11 +325,14 @@ class WhoisHistoryMixin:
     # ------------------------------------------------------------------ bulk
 
     def whois_history_bulk(self, domains: list[str] | str, on_budget: str = "refuse", max_pages: int = 1,
-                           wait_seconds: float = 20.0, fresh: bool = False) -> dict[str, Any]:
+                           wait_seconds: float = 20.0, fresh: bool = False,
+                           ns_filter: list[str] | str | None = None) -> dict[str, Any]:
         """WHOIS history for many domains as a background job (poll with bulk_status): one row per
         domain with the registrar at creation, current registrar, transfers, re-registration, privacy
         service and registrant pivot values; values shared by several domains are listed in
-        shared_contact_values.  The VirusTotal budget is planned up front (1 call per page)."""
+        shared_contact_values.  The VirusTotal budget is planned up front (1 call per page).  ns_filter
+        adds per-row registrars_while_on_ns and a job-wide grouping by registrar."""
+        suffixes = wh.norm_ns_filter(ns_filter)
         def run() -> dict[str, Any]:
             self._refresh_keys()
             raw = domains.replace(",", "\n").splitlines() if isinstance(domains, str) else list(domains or [])
@@ -393,7 +411,7 @@ class WhoisHistoryMixin:
                         found: list[dict[str, Any]] = []
                     else:
                         try:
-                            row, found = self._whois_bulk_row(d, pages, fresh)
+                            row, found = self._whois_bulk_row(d, pages, fresh, suffixes)
                         except Exception as exc:  # one bad domain never sinks the job
                             row, found = {"target": d, "type": "domain", "errors": {"virustotal": type(exc).__name__}}, []
                     with job["lock"]:
@@ -414,7 +432,8 @@ class WhoisHistoryMixin:
             return self.bulk_status(job_id, _tool="whois_history_bulk")
         return self._safe("whois_history_bulk", None, run)
 
-    def _whois_bulk_row(self, domain: str, pages: int, fresh: bool) -> tuple[dict[str, Any], list[dict]]:
+    def _whois_bulk_row(self, domain: str, pages: int, fresh: bool,
+                        ns_filter: list[str] | None = None) -> tuple[dict[str, Any], list[dict]]:
         view: dict[str, Any] = {}
         for _attempt in range(4):  # a 4/min key: wait out the minute window instead of failing the row
             if self.enforce_budgets:
@@ -447,12 +466,15 @@ class WhoisHistoryMixin:
             "more_history": bool(view.get("next_cursor")),
             "from_cache": bool(view.get("pages")) and view.get("cached_pages") == view.get("pages"),
         }
+        if ns_filter:
+            row["registrars_while_on_ns"] = wh.registrars_on_ns(view.get("periods") or [], ns_filter)
         if view.get("error"):
             row["errors"] = {"virustotal": str(view["error"])[:120]}
         if not summary.get("snapshots") and not view.get("error"):
             row["note"] = "no WHOIS history at VirusTotal"
         entities = noise.tag_entities(ent.dedupe(view.get("entities") or [], exclude=[domain]), domain, {})
-        return {k: v for k, v in row.items() if v not in (None, [], {}) or k in ("snapshots",)}, entities
+        return {k: v for k, v in row.items()
+                if v not in (None, [], {}) or k in ("snapshots", "registrars_while_on_ns")}, entities
 
 
 def bulk_extras(rows: list[dict[str, Any]], page: list[dict[str, Any]]) -> dict[str, Any]:
@@ -503,7 +525,26 @@ def bulk_extras(rows: list[dict[str, Any]], page: list[dict[str, Any]]) -> dict[
     shared_emails = sorted((email_row(d, ts) for d, ts in emails.items()
                             if len(ts) >= SHARED_EMAIL_DOMAIN_MIN and not privacy_service_name(d)),
                            key=lambda x: (bool(x.get("freemail")), -x["domain_count"]))
+    extra: dict[str, Any] = {}
+    filtered = [r for r in rows if "registrars_while_on_ns" in r]
+    if filtered:
+        by_reg: dict[str, dict[str, Any]] = {}
+        for r in filtered:
+            for w in r["registrars_while_on_ns"]:
+                key = str(w.get("iana_id") or w.get("registrar"))
+                item = by_reg.setdefault(key, {"registrar": w.get("registrar"), "iana_id": w.get("iana_id"),
+                                               "domain_count": 0, "domains": []})
+                if not any(x["domain"] == r["target"] for x in item["domains"]):
+                    item["domain_count"] += 1
+                item["domains"].append({"domain": r["target"], "from": w.get("from"), "to": w.get("to"),
+                                        "after": w.get("after"), "before": w.get("before")})
+        extra["registrars_while_on_ns"] = sorted(by_reg.values(), key=lambda x: (-x["domain_count"],
+                                                                                  str(x["registrar"])))
+        unmatched = [r["target"] for r in filtered if not r["registrars_while_on_ns"] and r.get("snapshots")]
+        extra["ns_filter_unmatched"] = {"domain_count": len(unmatched), "domains": unmatched[:50]}
+        extra["registrars_while_on_ns_note"] = NS_WINDOW_NOTE
     return {
+        **extra,
         "shared_contact_values": listing(leads, lambda f, v: {"possible_privacy": True} if possible.get((f, v))
                                          else {}),
         "privacy_shared_values": listing(private, lambda f, v: {"privacy_service": services[v]}),

@@ -436,7 +436,7 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
     @server.tool(annotations=passive)
     async def whois_history(domain: str, limit: int = 40, cursor: str | None = None, max_pages: int = 1,
                             all_contacts: bool = False, include_snapshots: bool = True, fresh: bool = False,
-                            defang: bool = False) -> dict[str, Any]:
+                            defang: bool = False, ns_filter: list[str] | None = None) -> dict[str, Any]:
         """Dated WHOIS snapshots of a registered domain (passive, VirusTotal historical WHOIS; 1 call per
         page of up to 40 snapshots, shared VirusTotal budget, cached 24 h). A subdomain is answered for
         its registered domain (with a warning). results.virustotal.data has:
@@ -462,14 +462,19 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         creation) are on later pages: pass cursor, or max_pages up to 10. Records merge several WHOIS
         sources, so one-record name-server blips are smoothed (summary.smoothed_blips). Entities:
         registrar ("registered at (<from>..<to>)"), name servers ("delegated to ..."; shared DNS
-        providers tagged noise) and non-privacy registrant e-mail domains."""
+        providers tagged noise) and non-privacy registrant e-mail domains.
+        ns_filter = name-server suffixes (e.g. ["example-dns.net"]): registrars_while_on_ns lists which
+        registrar held the domain while it was delegated there: one window per registrar run with
+        from/to (first/last snapshot seen), after/before (neighbouring snapshots: the true bounds),
+        still_current, matching name_servers, privacy_services. No extra VirusTotal calls."""
         return await call(service.whois_history, domain, limit=limit, cursor=cursor, max_pages=max_pages,
                           all_contacts=all_contacts, include_snapshots=include_snapshots, fresh=fresh,
-                          defang=defang)
+                          defang=defang, ns_filter=ns_filter)
 
     @server.tool(annotations=passive)
     async def whois_history_bulk(domains: list[str], on_budget: str = "refuse", max_pages: int = 1,
-                                 wait_seconds: float = 20.0, fresh: bool = False) -> dict[str, Any]:
+                                 wait_seconds: float = 20.0, fresh: bool = False,
+                                 ns_filter: list[str] | None = None) -> dict[str, Any]:
         """WHOIS history for up to 500 domains as a background job (passive, VirusTotal; poll with
         bulk_status). The VirusTotal budget is planned first: plan.virustotal shows uncached calls
         needed, budget left and estimated minutes (a public key allows 4 calls a minute);
@@ -484,9 +489,12 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         against the learned table when bulk_status runs); shared_email_domains: registrant e-mail
         domains on 3+ domains of the job (possible_privacy: a privacy or forwarding service until shown
         otherwise; freemail: a free-mail provider, neither privacy nor a link). Raw VirusTotal pages
-        are cached across StealthOps upgrades (24 h), so re-runs after an update cost nothing."""
+        are cached across StealthOps upgrades (24 h), so re-runs after an update cost nothing.
+        ns_filter = name-server suffixes: each row gets registrars_while_on_ns (as in whois_history) and
+        bulk_status adds registrars_while_on_ns grouped by registrar (IANA ID) with each domain's
+        window, plus ns_filter_unmatched (domains never seen on those name servers)."""
         return await call(service.whois_history_bulk, domains, on_budget=on_budget, max_pages=max_pages,
-                          wait_seconds=wait_seconds, fresh=fresh)
+                          wait_seconds=wait_seconds, fresh=fresh, ns_filter=ns_filter)
 
     @server.tool(annotations=passive)
     async def baseline_check(name_pattern: str, asn: str | None = None, n: int = 20, observed: str | None = None,

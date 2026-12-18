@@ -650,6 +650,15 @@ def _whois_history_lines(data: dict[str, Any], full: bool) -> list[str]:
             bits.append("privacy=" + ", ".join(p["privacy_services"]))
         if bits:
             out.append(f"      registrant: {_short('  '.join(bits), 400 if full else 160)}")
+    if data.get("ns_filter"):
+        windows = data.get("registrars_while_on_ns") or []
+        out.append(f"  registrar while on {', '.join(data['ns_filter'])}:" + ("" if windows else " none seen"))
+        for w in windows:
+            span = f"{w.get('from')} .. {w.get('to')}" + (" (still current)" if w.get("still_current") else "")
+            bounds = f"  [window between {w.get('after') or '?'} and {w.get('before') or 'now'}]"
+            out.append(f"    {span}  {w.get('registrar') or '-'}{bounds}")
+            if w.get("privacy_services"):
+                out.append(f"      privacy: {', '.join(w['privacy_services'])}")
     changes = data.get("changes") or []
     if changes:
         out.append("  changes:")

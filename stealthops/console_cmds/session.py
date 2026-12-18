@@ -70,6 +70,7 @@ class SessionCommandsMixin:
         print("                                     (co-listed = a lead, not a link); n=N per page")
         print("    whois history <domain>         dated WHOIS snapshots (VirusTotal): registrar at creation,")
         print("                                     transfers, re-registration, privacy; pages=N for older, all")
+        print("                                     ns=<suffix> = registrar while on those name servers")
         print("    more                           next page of the last pivot or case result")
         print("    baseline <pattern> [asn=N]     how often a name shows up on random IPs (DNSDB; n=20 default)")
         print("")
