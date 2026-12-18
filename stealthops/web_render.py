@@ -425,7 +425,7 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                 ("securitytrails", "current_txt_records"): ["value"],
                 ("viewdns", "ip_history"): ["ip", "date", "lastseen"],
                 ("viewdns", "subdomains"): ["name", "subdomain", "ip"],
-                ("viewdns", "reverseip_domains"): ["domain", "last_resolved"],
+                ("viewdns", "reverseip_domains"): ["domain", "last_seen"],
                 ("dnsdb", "rrsets"): ["rrname", "rrtype", "rdata_text", "count", "first_seen", "last_seen"],
                 ("dnsdb", "subdomain_rrsets"): ["rrname", "rrtype", "rdata_text", "count", "first_seen", "last_seen"],
                 ("dnsdb", "rdata_records"): ["rrname", "rrtype", "rdata_text", "count", "first_seen", "last_seen"],

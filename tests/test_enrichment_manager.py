@@ -132,7 +132,7 @@ class TestPartialProviders:
         netjail.responder = responder
         out = viewdns.run(TARGET_DOMAIN, "k")
         assert "error" not in out and out["partial_whois_error"]
-        assert out["reverseip_domains"] == ["cohost.example"]
+        assert out["reverseip_domains"] == [{"domain": "cohost.example"}]
 
     def test_viewdns_error_when_nothing_worked(self, netjail) -> None:  # noqa: ANN001
         from stealthops.enrichment.providers import viewdns

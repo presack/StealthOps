@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any
 
@@ -47,18 +48,11 @@ def run(target: str, key: str) -> dict[str, Any]:
 
         rev_ip_payload, rev_ip_error = _get("reverseip", {"host": normalized}, key)
         if not rev_ip_error and isinstance(rev_ip_payload, dict):
-            domains = _extract_domains(rev_ip_payload)
-            if domains:
-                out["reverseip_domains"] = domains
-                out["reverseip_domain_count"] = len(domains)
+            out.update(_reverse_ip(rev_ip_payload))
 
         spam_payload, spam_error = _get("spamdblookup", {"ip": normalized}, key)  # IP-only endpoint
         if not spam_error and isinstance(spam_payload, dict):
-            spam_rows = _extract_rows(spam_payload, ("spams", "spamdb", "records", "entries"))
-            out["spam_db_listed"] = bool(spam_rows)
-            if spam_rows:
-                out["spam_db_hits"] = spam_rows
-                out["spam_db_hit_count"] = len(spam_rows)
+            out.update(_spam_db(spam_payload))
         elif spam_error:
             out["spam_db_error"] = spam_error
 
@@ -90,6 +84,25 @@ def run(target: str, key: str) -> dict[str, Any]:
     else:
         node = whois_payload.get("response", {}) if isinstance(whois_payload, dict) else {}
         reg = node.get("registryData", {}) if isinstance(node, dict) else {}
+        reg_dict = reg if isinstance(reg, dict) else {}
+        contacts = {role: _contact(reg_dict.get(field)) for role, field in
+                    (("registrant", "registrant"), ("admin", "administrativeContact"), ("tech", "technicalContact"))}
+        registrant = contacts["registrant"] or {}
+        ns_node = reg_dict.get("nameServers") if isinstance(reg_dict.get("nameServers"), dict) else {}
+        name_servers = []
+        for row in ns_node.get("hostNames") or []:
+            host = str((row.get("Address") or row.get("address") or "") if isinstance(row, dict) else row).strip().rstrip(".").lower()
+            if host and host not in name_servers:
+                name_servers.append(host)
+        status = [part.split()[0] for part in re.split(r"[\n,]+", str(reg_dict.get("status") or "")) if part.strip()]
+        out.update({
+            "registrar_iana_id": (node.get("registrarIANAID") or None) if isinstance(node, dict) else None,
+            "whois_name_servers": name_servers,
+            "domain_status": status,
+            "registrant_contact": registrant or None,
+            "admin_contact": contacts["admin"],
+            "tech_contact": contacts["tech"],
+        })
         out.update({
             "domain_name": node.get("domainName") if isinstance(node, dict) else None,
             "registrar_name": node.get("registrarName") if isinstance(node, dict) else None,
@@ -97,9 +110,12 @@ def run(target: str, key: str) -> dict[str, Any]:
             "updated_date": reg.get("standardUpdatedDate") or reg.get("updatedDate") if isinstance(reg, dict) else None,
             "expires_date": reg.get("standardExpiresDate") or reg.get("expiresDate") if isinstance(reg, dict) else None,
             "abuse_email": reg.get("abuseEmail") if isinstance(reg, dict) else None,
-            "registrant_name": _pick_value(node, reg, keys=("registrantName", "registrant_name", "name")),
-            "registrant_organization": _pick_value(node, reg, keys=("registrantOrganization", "registrant_organization", "organization")),
-            "registrant_email": _pick_value(node, reg, keys=("registrantEmail", "registrant_email", "email")),
+            "registrant_name": registrant.get("name")
+            or _pick_value(node, reg, keys=("registrantName", "registrant_name")),
+            "registrant_organization": registrant.get("organization")
+            or _pick_value(node, reg, keys=("registrantOrganization", "registrant_organization")),
+            "registrant_email": registrant.get("email")
+            or _pick_value(node, reg, keys=("registrantEmail", "registrant_email")),
         })
 
     if passive_only_active():
@@ -115,8 +131,13 @@ def run(target: str, key: str) -> dict[str, Any]:
     if not sub_error and isinstance(sub_payload, dict):
         subs = _extract_subdomains(sub_payload)
         if subs:
-            out["subdomain_count"] = len(subs)
+            node = sub_payload.get("response") if isinstance(sub_payload.get("response"), dict) else {}
+            total = _as_int(node.get("subdomain_count"))
+            out["subdomain_count"] = max(total or 0, len(subs))
             out["subdomains"] = subs
+            if (_as_int(node.get("total_pages")) or 1) > 1:
+                out["subdomains_more"] = (f"{out['subdomain_count']} subdomains, first page of 1000 kept "
+                                          "(ViewDNS pages by 1000)")
     elif sub_error:
         out["subdomains_error"] = sub_error
 
@@ -131,10 +152,7 @@ def run(target: str, key: str) -> dict[str, Any]:
 
     rev_payload, rev_error = _get("reverseip", {"host": domain}, key)
     if not rev_error and isinstance(rev_payload, dict):
-        related = _extract_domains(rev_payload)
-        if related:
-            out["reverseip_domain_count"] = len(related)
-            out["reverseip_domains"] = related
+        out.update(_reverse_ip(rev_payload))
     elif rev_error:
         out["reverseip_error"] = rev_error
 
@@ -249,8 +267,12 @@ def _extract_subdomains(payload: dict[str, Any]) -> list[str]:
             if not isinstance(row, dict):
                 continue
             value = str(row.get("subdomain") or row.get("name") or "").strip()
-            if value and value not in out:
-                out.append(value)
+            if not value or any(o.split(" ", 1)[0] == value for o in out):
+                continue
+            ips = [str(i).strip() for i in (row.get("ips") or []) if str(i).strip()]
+            seen = str(row.get("last_resolved") or "").strip()
+            note = "; ".join(x for x in (", ".join(ips[:5]), seen) if x)
+            out.append(f"{value} ({note})" if note else value)
     priority_roots = {
         "www", "api", "app", "mail", "mx", "ns", "vpn", "sso", "portal", "login",
         "auth", "owa", "webmail", "cdn", "edge", "gateway", "admin", "prod", "staging", "stage", "dev", "test",
@@ -278,6 +300,7 @@ def _extract_ip_history(payload: dict[str, Any]) -> list[str]:
     response_node = payload.get("response", {})
     rows = response_node.get("records", []) if isinstance(response_node, dict) else []
     grouped: dict[str, list[str]] = {}
+    owners: dict[str, list[str]] = {}
     if isinstance(rows, list):
         for row in rows:
             if not isinstance(row, dict):
@@ -287,6 +310,11 @@ def _extract_ip_history(payload: dict[str, Any]) -> list[str]:
             if not ip:
                 continue
             grouped.setdefault(ip, [])
+            owner = str(row.get("owner") or "").strip()
+            if owner and owner.lower() != "unknown":
+                owners.setdefault(ip, [])
+                if owner not in owners[ip]:
+                    owners[ip].append(owner)
             if date:
                 grouped[ip].append(date)
 
@@ -315,13 +343,14 @@ def _extract_ip_history(payload: dict[str, Any]) -> list[str]:
             first_seen = first_seen_dt.strftime("%Y-%m-%d")
             last_seen = last_seen_dt.strftime("%Y-%m-%d")
             count = len(clean_dates)
+            owner = f"; {' / '.join(owners[ip])}" if owners.get(ip) else ""  # after the dates: entities read them
             summary_str = (
-                f"{ip} ({last_seen}, hits={count})" if first_seen == last_seen
-                else f"{ip} ({first_seen}..{last_seen}, hits={count})"
+                f"{ip} ({last_seen}, hits={count}{owner})" if first_seen == last_seen
+                else f"{ip} ({first_seen}..{last_seen}, hits={count}{owner})"
             )
             summaries.append((last_seen_dt, summary_str))
         else:
-            summaries.append((datetime.min, ip))
+            summaries.append((datetime.min, f"{ip} ({' / '.join(owners[ip])})" if owners.get(ip) else ip))
 
     summaries.sort(key=lambda item: item[0], reverse=True)
     return [s for _, s in summaries]
@@ -339,6 +368,65 @@ def _extract_domains(payload: dict[str, Any]) -> list[str]:
                 value = str(row).strip()
             if value and value not in out:
                 out.append(value)
+    return out
+
+
+def _as_int(value: Any) -> int | None:
+    try:
+        return int(str(value).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+_CONTACT_FIELDS = ("name", "organization", "email", "street1", "city", "state", "postalCode", "country",
+                   "telephone", "fax")
+
+
+def _contact(node: Any) -> dict[str, str] | None:
+    """A whois/v2 contact object without its empty fields (rawText dropped)."""
+    if not isinstance(node, dict):
+        return None
+    out = {k: str(node[k]).strip() for k in _CONTACT_FIELDS if str(node.get(k) or "").strip()}
+    return out or None
+
+
+def _spam_db(payload: dict[str, Any]) -> dict[str, Any]:
+    """spamdblookup: response.dbs = [{name: <blacklist>, result: "ok" | listing text}]."""
+    node = payload.get("response") if isinstance(payload.get("response"), dict) else {}
+    dbs = node.get("dbs")
+    if not isinstance(dbs, list):  # older / unknown shape
+        rows = _extract_rows(payload, ("spams", "spamdb", "records", "entries"))
+        return {"spam_db_listed": bool(rows), **({"spam_db_hits": rows, "spam_db_hit_count": len(rows)} if rows else {})}
+    hits = [{"name": str(d.get("name") or ""), "result": str(d.get("result") or "")}
+            for d in dbs if isinstance(d, dict) and str(d.get("result") or "").strip().lower() not in ("ok", "")]
+    out: dict[str, Any] = {"spam_db_checked": len(dbs), "spam_db_listed": bool(hits)}
+    if hits:
+        out["spam_db_hits"] = hits
+        out["spam_db_hit_count"] = len(hits)
+    return out
+
+
+def _reverse_ip(payload: dict[str, Any]) -> dict[str, Any]:
+    """reverseip: response {domain_count, domains: [{name, last_resolved}]} (first 10,000)."""
+    node = payload.get("response") if isinstance(payload.get("response"), dict) else {}
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in node.get("domains") or []:
+        name = str((row.get("name") or row.get("domain")) if isinstance(row, dict) else row or "").strip().rstrip(".")
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        item: dict[str, Any] = {"domain": name}
+        if isinstance(row, dict) and row.get("last_resolved"):
+            item["last_seen"] = str(row["last_resolved"])  # ViewDNS keeps one date: the last resolution
+        rows.append(item)
+    if not rows:
+        return {}
+    rows.sort(key=lambda r: r.get("last_seen") or "", reverse=True)
+    total = max(_as_int(node.get("domain_count")) or 0, len(rows))
+    out: dict[str, Any] = {"reverseip_domains": rows, "reverseip_domain_count": total}
+    if total > len(rows):
+        out["reverseip_more"] = f"{total} domains, {len(rows)} returned (ViewDNS pages by 10,000)"
     return out
 
 
