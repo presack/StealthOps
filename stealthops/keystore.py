@@ -14,7 +14,7 @@ import re
 import sys
 from pathlib import Path
 
-from stealthops.enrichment import PROVIDER_SPECS
+from stealthops.enrichment import OPTIONAL_KEY_ENV, PROVIDER_SPECS
 
 # Broad target types first, then IP-only, then domain/URL-only.
 WIZARD_ORDER = [
@@ -151,6 +151,7 @@ FROM_WINDOWS: set[str] = set()
 def key_env_names() -> set[str]:
     """Every environment variable StealthOps reads a key or key-like setting from."""
     names = {v.upper() for spec in PROVIDER_SPECS.values() for v in spec.env_vars}
+    names.update(OPTIONAL_KEY_ENV.values())
     names.update(e["env_var"].upper() for e in CONFIG_ENTRIES)
     return names
 

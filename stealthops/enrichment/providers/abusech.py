@@ -1,0 +1,278 @@
+"""abuse.ch adapter: ThreatFox (IOCs), URLhaus (malware URLs per host / URL) and Feodo Tracker (botnet C2 IPs).
+
+Curated, analyst-reviewed threat data (different from crowd-sourced pulses).  The APIs need a free
+abuse.ch auth key (ABUSECH_API_KEY, sent as the Auth-Key header).  Calls per lookup: ThreatFox
+search_ioc + URLhaus host (or url) query; IPs also check the Feodo Tracker block list (a small file,
+kept in memory for FEED_TTL).  New IOCs can take a while to become searchable in ThreatFox.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+from urllib.parse import urlparse
+
+import requests
+
+from ._shared import classify_target, short_http_error
+
+THREATFOX = "https://threatfox-api.abuse.ch/api/v1/"
+URLHAUS = "https://urlhaus-api.abuse.ch/v1"
+FEODO = "https://feodotracker.abuse.ch/downloads/ipblocklist.json"
+BAZAAR = "https://mb-api.abuse.ch/api/v1/"
+TIMEOUT = (6, 25)
+LIST_CAP = 25
+FEED_TTL = 3 * 3600
+_feodo: dict[str, Any] = {}
+_lock = threading.Lock()
+
+
+def _post(url: str, key: str, **kw: Any) -> tuple[dict[str, Any], str]:
+    try:
+        response = requests.post(url, headers={"Auth-Key": key, "accept": "application/json"}, timeout=TIMEOUT, **kw)
+    except Exception as exc:
+        return {}, str(exc)[:200]
+    if response.status_code >= 400:
+        return {}, short_http_error(response)
+    try:
+        body = response.json()
+    except ValueError:
+        return {}, "unexpected_non_json_response"
+    return (body, "") if isinstance(body, dict) else ({}, "unexpected_response")
+
+
+def _status_error(body: dict[str, Any], label: str) -> str:
+    """'' for ok / no-result answers, else the API's own status (wrong key, illegal term ...)."""
+    status = str(body.get("query_status") or "")
+    if status in ("ok", "no_result", "no_results", "") or status.startswith("no_"):
+        return ""
+    return f"{label}: {status}"
+
+
+def _threatfox(term: str, key: str) -> tuple[dict[str, Any], str]:
+    body, error = _post(THREATFOX, key, json={"query": "search_ioc", "search_term": term})
+    if error:
+        return {}, f"threatfox: {error}"
+    error = _status_error(body, "threatfox")
+    if error:
+        return {}, error
+    rows = body.get("data") if isinstance(body.get("data"), list) else []
+    iocs = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        iocs.append({k: v for k, v in {
+            "ioc": r.get("ioc"), "ioc_type": r.get("ioc_type"), "threat_type": r.get("threat_type"),
+            "malware": r.get("malware_printable") or r.get("malware"), "malware_alias": r.get("malware_alias"),
+            "confidence": r.get("confidence_level"), "first_seen": r.get("first_seen"),
+            "last_seen": r.get("last_seen"), "reporter": r.get("reporter"), "tags": r.get("tags"),
+            "reference": r.get("reference"),
+            "link": f"https://threatfox.abuse.ch/ioc/{r['id']}/" if r.get("id") else None,
+        }.items() if v not in (None, "", [])})
+    iocs.sort(key=lambda i: str(i.get("first_seen") or ""), reverse=True)
+    return {"iocs": iocs}, ""
+
+
+def _urlhaus_host(host: str, key: str) -> tuple[dict[str, Any], str]:
+    body, error = _post(f"{URLHAUS}/host/", key, data={"host": host})
+    if error:
+        return {}, f"urlhaus: {error}"
+    error = _status_error(body, "urlhaus")
+    if error or body.get("query_status") != "ok":
+        return {}, error
+    urls = []
+    for u in body.get("urls") or []:
+        if isinstance(u, dict):
+            urls.append({k: v for k, v in {
+                "url": u.get("url"), "status": u.get("url_status"), "added": u.get("date_added"),
+                "threat": u.get("threat"), "tags": u.get("tags"), "link": u.get("urlhaus_reference"),
+            }.items() if v not in (None, "", [])})
+    return {"host": {k: v for k, v in {
+        "url_count": _int(body.get("url_count")), "first_seen": body.get("firstseen"),
+        "blacklists": body.get("blacklists"), "link": body.get("urlhaus_reference"),
+    }.items() if v not in (None, "", {})}, "urls": urls}, ""
+
+
+def _urlhaus_url(url: str, key: str) -> tuple[dict[str, Any], str]:
+    body, error = _post(f"{URLHAUS}/url/", key, data={"url": url})
+    if error:
+        return {}, f"urlhaus: {error}"
+    error = _status_error(body, "urlhaus")
+    if error or body.get("query_status") != "ok":
+        return {}, error
+    payloads = []
+    for p in body.get("payloads") or []:
+        if isinstance(p, dict):
+            payloads.append({k: v for k, v in {
+                "sha256": p.get("response_sha256"), "md5": p.get("response_md5"), "filename": p.get("filename"),
+                "file_type": p.get("file_type"), "signature": p.get("signature"), "first_seen": p.get("firstseen"),
+                "virustotal": (p.get("virustotal") or {}).get("percent") if isinstance(p.get("virustotal"), dict) else None,
+            }.items() if v not in (None, "")})
+    return {"url": {k: v for k, v in {
+        "status": body.get("url_status"), "threat": body.get("threat"), "added": body.get("date_added"),
+        "last_online": body.get("last_online"), "tags": body.get("tags"), "host": body.get("host"),
+        "blacklists": body.get("blacklists"), "link": body.get("urlhaus_reference"),
+        "reporter": body.get("reporter"),
+    }.items() if v not in (None, "", [], {})}, "payloads": payloads}, ""
+
+
+def _feodo_list() -> tuple[list[dict[str, Any]], str]:
+    with _lock:
+        if _feodo.get("rows") is not None and time.time() - _feodo.get("at", 0) < FEED_TTL:
+            return _feodo["rows"], ""
+    try:
+        response = requests.get(FEODO, timeout=TIMEOUT)
+        rows = response.json() if response.status_code < 400 else None
+    except Exception as exc:
+        return [], f"feodo: {str(exc)[:160]}"
+    if not isinstance(rows, list):
+        return [], f"feodo: {short_http_error(response)}"
+    rows = [r for r in rows if isinstance(r, dict)]
+    with _lock:
+        _feodo.update(rows=rows, at=time.time())
+    return rows, ""
+
+
+def _int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def run(target: str, key: str) -> dict[str, Any]:
+    target_type, normalized = classify_target(target)
+    out: dict[str, Any] = {"source": "abusech", "target_type": target_type}
+    if target_type not in ("ip", "domain", "url"):
+        out["error"] = f"unsupported_target_type:{target_type}"
+        return out
+    if not key:
+        out["error"] = "missing_api_key (ABUSECH_API_KEY)"
+        return out
+    host = urlparse(normalized).hostname if target_type == "url" else normalized
+    errors: list[str] = []
+    calls = 0
+
+    tf, error = _threatfox(normalized, key)
+    calls += 1
+    if error:
+        errors.append(error)
+        out["threatfox_error"] = error
+    else:
+        iocs = tf["iocs"]
+        out["threatfox_ioc_count"] = len(iocs)
+        if iocs:
+            out["threatfox_iocs"] = iocs[:LIST_CAP]
+            out["malware_families"] = sorted({i["malware"] for i in iocs if i.get("malware")})
+
+    if target_type == "url":
+        uh, error = _urlhaus_url(normalized, key)
+    else:
+        uh, error = _urlhaus_host(host or normalized, key)
+    calls += 1
+    if error:
+        errors.append(error)
+        out["urlhaus_error"] = error
+    elif uh.get("url"):
+        out["urlhaus_url"] = uh["url"]
+        if uh.get("payloads"):
+            out["urlhaus_payloads"] = uh["payloads"][:LIST_CAP]
+            out["urlhaus_payload_hashes"] = [p["sha256"] for p in uh["payloads"] if p.get("sha256")][:LIST_CAP]
+    elif uh.get("host"):
+        out["urlhaus_host"] = uh["host"]
+        urls = uh.get("urls") or []
+        if urls:
+            out["urlhaus_urls"] = urls[:LIST_CAP]
+            out["urlhaus_online_urls"] = sum(1 for u in urls if u.get("status") == "online")
+
+    if target_type == "ip":
+        rows, error = _feodo_list()
+        if error:
+            errors.append(error)
+            out["feodo_error"] = error
+        else:
+            hit = next((r for r in rows if r.get("ip_address") == normalized), None)
+            out["feodo_listed"] = bool(hit)
+            if hit:
+                out["feodo"] = {k: hit.get(k) for k in ("port", "status", "malware", "first_seen", "last_online",
+                                                        "as_number", "as_name", "country") if hit.get(k) is not None}
+
+    out["calls_made"] = calls
+    high = (any((i.get("confidence") or 0) >= 75 for i in out.get("threatfox_iocs") or [])
+            or (out.get("urlhaus_online_urls") or 0) > 0 or out.get("feodo_listed")
+            or (out.get("urlhaus_url") or {}).get("status") == "online")
+    seen = bool(out.get("threatfox_iocs") or out.get("urlhaus_urls") or out.get("urlhaus_url") or out.get("feodo"))
+    out["listed"] = seen
+    out["risk_level"] = "high" if high else ("medium" if seen else "low")
+    if errors and len(errors) >= calls and not seen:
+        out["error"] = "; ".join(errors)
+    return out
+
+
+def summary(payload: dict[str, Any]) -> str:
+    bits = [f"threatfox={payload.get('threatfox_ioc_count', '-')}"]
+    if payload.get("urlhaus_host"):
+        bits.append(f"urlhaus_urls={payload['urlhaus_host'].get('url_count', 0)}")
+    if payload.get("urlhaus_url"):
+        bits.append(f"urlhaus={payload['urlhaus_url'].get('status')}")
+    if "feodo_listed" in payload:
+        bits.append(f"feodo={'yes' if payload['feodo_listed'] else 'no'}")
+    families = payload.get("malware_families") or []
+    if families:
+        bits.append("malware=" + ",".join(families[:3]))
+    return "abuse.ch " + " ".join(bits)
+
+
+# ---------------------------------------------------------------------------
+# MalwareBazaar (file hashes; used by the service's bazaar_file tool, not by lookup)
+
+def bazaar_info(file_hash: str, key: str) -> dict[str, Any]:
+    """get_info for an MD5 / SHA-1 / SHA-256.  {found, file} or {found: False} or {error}."""
+    body, error = _post(BAZAAR, key, data={"query": "get_info", "hash": file_hash})
+    if error:
+        return {"source": "malwarebazaar", "error": f"malwarebazaar: {error}"}
+    status = str(body.get("query_status") or "")
+    if status in ("hash_not_found", "no_results"):
+        return {"source": "malwarebazaar", "found": False}
+    if status != "ok" or not isinstance(body.get("data"), list) or not body["data"]:
+        return {"source": "malwarebazaar", "error": f"malwarebazaar: {status or 'unexpected_response'}"}
+    row = body["data"][0] if isinstance(body["data"][0], dict) else {}
+    intel = row.get("intelligence") if isinstance(row.get("intelligence"), dict) else {}
+    vendors = {}
+    for name, v in (row.get("vendor_intel") or {}).items() if isinstance(row.get("vendor_intel"), dict) else []:
+        if isinstance(v, dict):
+            picked = {k: v.get(k) for k in ("verdict", "detection", "threat_name", "family_name", "malware_family",
+                                            "status", "score", "link", "analysis_url")
+                      if v.get(k) not in (None, "", [], "?utm_source=MalwareBazaar")}
+            if picked:
+                vendors[name] = picked
+        elif isinstance(v, list) and v:
+            vendors[name] = {"entries": len(v)}
+    signers = [{k: c.get(k) for k in ("subject_cn", "issuer_cn", "algorithm", "valid_from", "valid_to",
+                                      "serial_number", "thumbprint", "cscb_listed") if c.get(k) not in (None, "")}
+               for c in row.get("code_sign") or [] if isinstance(c, dict)]
+    file = {k: v for k, v in {
+        "sha256": row.get("sha256_hash"), "sha1": row.get("sha1_hash"), "md5": row.get("md5_hash"),
+        "file_name": row.get("file_name"), "file_size": row.get("file_size"), "file_type": row.get("file_type"),
+        "mime": row.get("file_type_mime"), "signature": row.get("signature"), "tags": row.get("tags"),
+        "first_seen": row.get("first_seen"), "last_seen": row.get("last_seen"), "reporter": row.get("reporter"),
+        "origin_country": row.get("origin_country"), "delivery_method": row.get("delivery_method"),
+        "imphash": row.get("imphash"), "gimphash": row.get("gimphash"), "tlsh": row.get("tlsh"),
+        "ssdeep": row.get("ssdeep"), "telfhash": row.get("telfhash"), "dhash_icon": row.get("dhash_icon"),
+        "downloads": _int(intel.get("downloads")), "uploads": _int(intel.get("uploads")),
+        "clamav": intel.get("clamav"), "yara_rules": [y.get("rule_name") for y in row.get("yara_rules") or []
+                                                      if isinstance(y, dict) and y.get("rule_name")][:25],
+        "code_sign": signers, "vendor_intel": vendors,
+        "file_information": [{"context": f.get("context"), "value": f.get("value")}
+                             for f in row.get("file_information") or [] if isinstance(f, dict)][:25],
+        "link": f"https://bazaar.abuse.ch/sample/{row['sha256_hash']}/" if row.get("sha256_hash") else None,
+    }.items() if v not in (None, "", [], {})}
+    comments = [str(c.get("comment") or "")[:500] for c in row.get("comments") or []
+                if isinstance(c, dict) and c.get("comment")][:10]
+    if row.get("comment"):
+        comments.insert(0, str(row["comment"])[:500])
+    out: dict[str, Any] = {"source": "malwarebazaar", "found": True, "file": file}
+    if comments:
+        out["comments"] = comments
+    return out

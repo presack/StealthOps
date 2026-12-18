@@ -54,6 +54,7 @@ from stealthops.core_ops import (
 )
 from stealthops.enrichment.manager import (
     EnrichmentManager,
+    OPTIONAL_KEY_ENV,
     PROVIDER_ALIASES,
     PROVIDER_SPECS,
     parse_enrichment_selection,
@@ -100,6 +101,7 @@ from stealthops.service.vt_tools import VirusTotalToolsMixin
 from stealthops.service.active_tools import ActiveToolsMixin
 from stealthops.service.archive_tools import ArchiveToolsMixin
 from stealthops.service.otx_tools import OtxToolsMixin
+from stealthops.service.abuse_tools import AbuseToolsMixin
 from stealthops.service.whois_history_tools import WhoisHistoryMixin
 
 # A bare MD5 / SHA-1 / SHA-256 (lookup refuses it: see vt_file).
@@ -157,6 +159,7 @@ class StealthService(
     ActiveToolsMixin,
     ArchiveToolsMixin,
     OtxToolsMixin,
+    AbuseToolsMixin,
     WhoisHistoryMixin,
     ShodanScanMixin,
 ):
@@ -201,8 +204,10 @@ class StealthService(
         self._key_env_names = {v.upper() for spec in PROVIDER_SPECS.values() for v in spec.env_vars}
         self._key_env_names.add("CENSYS_ORGANIZATION_ID")  # unlocks Censys search/history: picked up like a key
         self._key_env_names.add("DNSDB_API_ROOT")  # FSI-only DNSDB keys are useless without it
+        self._key_env_names.update(OPTIONAL_KEY_ENV.values())  # optional keys (PeeringDB, ipinfo)
         self._user_env_at_start = _read_user_env(self._key_env_names)
         self._env_from_user_store: set[str] = set()
+        self._user_store_missing: set[str] = set()  # taken because the process had no value at all
         self._last_key = threading.local()
         self._bulk_jobs: dict[str, dict[str, Any]] = {}
         self._active_case: str | None = None
@@ -229,8 +234,15 @@ class StealthService(
             except Exception:
                 pass
             for name, value in _read_user_env(self._key_env_names).items():
-                if name in file_vars or value == self._user_env_at_start.get(name):
+                # Unchanged since start = the process inherited it, unless the process has no value at all
+                # (launched from a session older than the key: the user variable is the only copy).
+                unchanged = value == self._user_env_at_start.get(name)
+                if name in file_vars or (unchanged and name in os.environ and name not in self._env_from_user_store):
                     continue
+                if unchanged and name not in self._env_from_user_store:
+                    self._user_store_missing.add(name)
+                elif not unchanged:
+                    self._user_store_missing.discard(name)
                 if os.environ.get(name) != value:
                     os.environ[name] = value
                 self._env_from_user_store.add(name)
@@ -251,6 +263,7 @@ class StealthService(
             if not os.environ.get(name):
                 continue
             source = ("keys.env" if name in file_vars
+                      else "user environment (not inherited by this process)" if name in self._user_store_missing
                       else "user environment (changed since start)" if name in self._env_from_user_store
                       else "Windows user environment (via WSL)" if name in from_windows
                       else "process environment")

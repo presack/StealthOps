@@ -58,6 +58,11 @@ _LIST_FIELDS: dict[str, str] = {
     "a_hosts": "DNS host",
     "ns_hosts": "nameserver",
     "mx_hosts": "mail server",
+    "upstream_neighbours": "upstream / transit neighbour (RIPEstat RIS)",
+    "downstream_neighbours": "downstream neighbour (RIPEstat RIS)",
+    "urlhaus_urls": "malware URL on this host (URLhaus)",
+    "urlhaus_payload_hashes": "payload served by this URL (URLhaus)",
+    "contact_emails": "network contact (PeeringDB)",
 }
 
 
@@ -186,7 +191,7 @@ def extract(source: str, payload: Any, exclude: Iterable[str] = ()) -> list[dict
                 if ent:
                     found.append(ent)
             elif isinstance(item, dict):
-                for field in ("ip", "ip_str", "domain", "hostname", "host", "value", "name"):
+                for field in ("ip", "ip_str", "domain", "hostname", "host", "value", "name", "url", "asn"):
                     value = str(item.get(field) or "").strip()
                     etype = classify(value)
                     if etype:

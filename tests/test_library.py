@@ -159,6 +159,17 @@ class TestShodanKeys:
         assert svc.manager._keys["shodan"] == [PAID]
 
 
+    def test_user_environment_used_when_process_has_none(self, keys_file, monkeypatch) -> None:  # noqa: ANN001
+        """A server launched from a session older than the key: the user variable is the only copy."""
+        from stealthops import service
+        monkeypatch.setattr(service, "_read_user_env", lambda names: {"SHODAN_API_KEY": DEV})
+        monkeypatch.delenv("SHODAN_API_KEY", raising=False)
+        svc = _svc()
+        svc._refresh_keys()
+        assert svc.manager._keys["shodan"] == [DEV]
+        assert svc._key_source("shodan")["key_source"] == "user environment (not inherited by this process)"
+
+
 class TestShodanBudget:
     def test_budget_follows_account(self, netjail, keys_file) -> None:  # noqa: ANN001
         keys_file(SHODAN_API_KEY=PAID)

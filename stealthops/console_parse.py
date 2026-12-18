@@ -127,6 +127,10 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         return _parse_case_command(cmd, parts)
     elif cmd in ("fp", "fingerprint"):
         return _parse_fingerprint(parts)
+    elif cmd in ("mb", "bazaar", "malwarebazaar"):
+        if len(parts) != 2:
+            return "usage: mb <md5|sha1|sha256>   (MalwareBazaar sample report, abuse.ch key)"
+        return "bazaar_file", {"file_hash": parts[1]}
     elif cmd == "otx" and sub == "pulse":
         words, opts = _split_options(parts[2:], {"type", "n"})
         if len(words) != 1:

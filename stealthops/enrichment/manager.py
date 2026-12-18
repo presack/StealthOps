@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .providers import (
+    abusech,
     abuseipdb,
     censys,
     crtsh,
@@ -20,6 +21,7 @@ from .providers import (
     ipinfo,
     mxtoolbox,
     otx,
+    peeringdb,
     ripestat,
     securitytrails,
     shodan,
@@ -74,6 +76,8 @@ _PROVIDER_ADAPTERS = {
     "spamhaus": spamhaus,
     "ripestat": ripestat,
     "wayback": wayback,
+    "peeringdb": peeringdb,
+    "abusech": abusech,
     "crtsh": crtsh,
     "validin": validin,
 }
@@ -144,16 +148,24 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
     "dnsdb": ProviderSpec("dnsdb", "DNSDB", ("DNSDB_API_KEY",), True, ("ip", "domain", "url")),
     "urlscan": ProviderSpec("urlscan", "urlscan.io", ("URLSCAN_API_KEY",), True, ("ip", "domain", "url")),
     "securitytrails": ProviderSpec("securitytrails", "SecurityTrails", ("SECURITYTRAILS_API_KEY",), True, ("domain", "url")),
-    "spamhaus": ProviderSpec("spamhaus", "Spamhaus ASN-DROP", (), True, ("asn",)),
+    "spamhaus": ProviderSpec("spamhaus", "Spamhaus DROP", (), True, ("ip", "asn")),
     "ripestat": ProviderSpec("ripestat", "RIPEstat", (), True, ("ip", "asn")),
     "wayback": ProviderSpec("wayback", "Wayback Machine", (), True, ("domain",)),
     # Certificate transparency (crt.sh): slow (5-30 s) but free and never touches the target.
     "crtsh": ProviderSpec("crtsh", "crt.sh (CT logs)", (), True, ("domain", "url")),
+    # PeeringDB: keyless (optional PEERINGDB_API_KEY read by the adapter); network type, IXPs, facilities.
+    "peeringdb": ProviderSpec("peeringdb", "PeeringDB", (), True, ("asn",)),
+    "abusech": ProviderSpec("abusech", "abuse.ch (ThreatFox, URLhaus, Feodo)", ("ABUSECH_API_KEY",), True,
+                            ("ip", "domain", "url")),
     "validin": ProviderSpec(
         "validin", "Validin", ("VALIDIN_API_KEY",), True, ("ip", "domain"),
         opt_in=True, personal_only=True,
     ),
 }
+
+# Keys a keyless provider uses when present (higher rate limits): never required, never block a run,
+# but picked up like keys (keys.env, Windows user environment) and redacted from output.
+OPTIONAL_KEY_ENV: dict[str, str] = {"peeringdb": "PEERINGDB_API_KEY", "ipinfo": "IPINFO_API_KEY"}
 
 PROVIDER_ALIASES: dict[str, str] = {
     "vt": "virustotal",
@@ -194,6 +206,10 @@ PROVIDER_ALIASES: dict[str, str] = {
     "vl": "validin",
     "crtsh": "crtsh",
     "crt": "crtsh",
+    "peeringdb": "peeringdb",
+    "pdb": "peeringdb",
+    "abusech": "abusech",
+    "ach": "abusech",
 }
 
 SELECTION_ALIAS_TOKENS = {"all-enabled"}
@@ -294,6 +310,10 @@ class EnrichmentManager:
     def secret_values(self) -> set[str]:
         """Every key this manager could send, plus secret-looking env values."""
         values = secret_values_from_env()
+        for name in OPTIONAL_KEY_ENV.values():
+            for key in str(os.environ.get(name) or "").split(","):
+                if key.strip():
+                    values |= expand_secret(key.strip())
         for keys in self._keys.values():
             for key in keys:
                 values |= expand_secret(key)

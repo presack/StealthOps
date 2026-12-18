@@ -260,6 +260,32 @@ reasons: leased, sub-delegated or customer-brought (BYOIP) space, where the user
 address is usually not in any registration record. Date the tenant's arrival from the current
 origin's `first_seen` and the newest route object's `created`. `country_disagreement` and
 `geofeed_url` explain GeoLite vs. registration mismatches; the geofeed itself is not fetched.
+`transfers` lists registry transfers of the space (all five RIRs publish them: who sold to whom,
+when); a recent transfer dates a change of holder better than any WHOIS field. `rpki` gives
+the announcement's RPKI status: `rpki_invalid` means the prefix's ROAs authorise a different
+origin or a shorter prefix (hijack, leak or stale ROA: date it with `origin_history`).
+`registration_history` (RIPE-managed space only) shows how many versions of the registry
+object exist, when it was first and last edited, and which holder fields (netname, org, descr)
+changed between the oldest kept version and today. For an ASN, `upstream_neighbours` are the
+networks seen in front of it in global routing (the top ones by `power` are usually its transit
+providers: the legal and takedown lever for a bulletproof host), `downstream_neighbours` its
+customers.
+
+**Network profile (PeeringDB, free) and blocklists (Spamhaus DROP, free).** For an ASN,
+`peeringdb` gives the operator's own description: network type (NSP, content, hosting...),
+exchanges and data centres it connects at, peering policy, organisation and address. Absence is
+common for small or abuse-run networks and is itself a weak signal. `spamhaus` checks an IP
+against the DROP netblock list and an ASN against ASN-DROP: a listing means Spamhaus considers
+the space hijacked or criminal-operated (strong).
+
+**Curated threat data (abuse.ch, free key).** The `abusech` provider searches ThreatFox (IOCs
+with malware family, threat type, confidence, first/last seen), URLhaus (malware URLs on a host,
+or a URL's status and payload hashes) and, for IPs, the Feodo Tracker botnet C2 list. These are
+analyst-reviewed submissions, so a hit is stronger than an OTX pulse count; a miss means little
+(new IOCs take a while to become searchable). For a file hash, `bazaar_file` gives the
+MalwareBazaar report next to `vt_file`: family, delivery method, similarity hashes (imphash,
+TLSH, ssdeep) to find siblings, and code-signing certificates (`cscb_listed` = on abuse.ch's
+blocklist of abused certificates); a signer thumbprint shared by two samples is a strong link.
 
 **Shodan.** `shodan_search` always gets the total (and facets such as `country:5,org:5`)
 from Shodan's free count endpoint first; a page of 100 results costs one query credit for

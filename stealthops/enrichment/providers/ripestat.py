@@ -102,6 +102,23 @@ def run(target: str, key: str | None = None) -> dict[str, Any]:
     else:
         out["announced_prefixes_error"] = prefixes_err
 
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        neigh_f = pool.submit(_get, "asn-neighbours", resource)
+        transfer_f = pool.submit(_get, "transfer-history", resource, SLOW_TIMEOUT)
+        (neigh, neigh_err), (transfers, transfer_err) = neigh_f.result(), transfer_f.result()
+    out["calls_made"] = 6
+    if neigh_err:
+        out["neighbours_error"] = neigh_err
+    else:
+        out.update(_neighbours(neigh))
+    if transfer_err:
+        out["transfers_error"] = transfer_err
+    else:
+        rows = _transfers(transfers)
+        if rows:
+            out["transfers"] = rows
+
     visible = out.get("is_visible")
     announced = out.get("is_announced")
     out["risk_level"] = "medium" if (visible is False or announced is False) else "low"
@@ -127,14 +144,17 @@ def summary(payload: dict[str, Any]) -> str:
 RIPESTAT_TIMEOUT = (6, 15)
 
 
-def _get(endpoint: str, resource: str) -> tuple[dict[str, Any], str]:
+SLOW_TIMEOUT = (6, 30)  # transfer-history / historical-whois build slowly for large blocks
+
+
+def _get(endpoint: str, resource: str, timeout: Any = None, **extra: Any) -> tuple[dict[str, Any], str]:
     url = f"https://stat.ripe.net/data/{endpoint}/data.json"
     try:
         response = requests.get(
             url,
-            params={"resource": resource, "sourceapp": "stealthops"},
+            params={"resource": resource, "sourceapp": "stealthops", **extra},
             headers={"accept": "application/json"},
-            timeout=RIPESTAT_TIMEOUT,
+            timeout=timeout or RIPESTAT_TIMEOUT,
         )
         if response.status_code >= 400:
             return {}, short_http_error(response)
@@ -376,6 +396,8 @@ def _ip(ip: str) -> dict[str, Any]:
     elif abuse.get("abuse_contacts"):
         out["abuse_contacts"] = [str(v) for v in abuse["abuse_contacts"]][:10]
 
+    _ip_phase_two(ip, out)
+
     reasons = leasing_signals(out)
     if len(reasons) >= 2 or (reasons and reasons[0].startswith("announced by an AS")):
         out["possible_leased_space"] = True
@@ -391,4 +413,155 @@ def _ip(ip: str) -> dict[str, Any]:
         out["country_disagreement"] = (f"GeoLite says {out['geolite_country']}, registration says "
                                        f"{', '.join(sorted(countries))}" + (" (a geofeed is published: geofeed_url)"
                                                                             if out.get("geofeed_url") else ""))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# v1.1.63: transfers, RPKI, registry object history (IP) and neighbours (ASN)
+
+NEIGHBOUR_CAP = 15
+TRANSFER_CAP = 20
+HISTORY_FIELDS = ("netname", "descr", "org", "country", "status", "mnt-by", "admin-c", "tech-c")
+
+
+def _transfers(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """transfer-history: resources moved between holders / registries (all five RIRs publish them).
+    Rows that are only the original delegation (no transfer time) are dropped; newest first."""
+    rows = []
+    for t in data.get("transfers") or []:
+        if not isinstance(t, dict) or not t.get("transferTime"):
+            continue
+        rows.append({k: v for k, v in {
+            "resource": t.get("recipientResource") or t.get("sourceResource"),
+            "from_holder": t.get("sourceHolderName"), "to_holder": t.get("recipientHolderName"),
+            "from_registry": t.get("sourceRegistry"), "to_registry": t.get("recipientRegistry"),
+            "from_country": t.get("sourceCountryCode"), "to_country": t.get("recipientCountryCode"),
+            "type": t.get("transferType"), "transferred": str(t["transferTime"])[:10],
+            "source_resource": t.get("sourceResource"),
+        }.items() if v not in (None, "")})
+    rows.sort(key=lambda r: r.get("transferred") or "", reverse=True)
+    for r in rows:
+        if not r.get("from_holder") and not r.get("to_holder"):
+            r["holders_published"] = False  # registry-side split/merge, or a transfer without published names
+    return rows[:TRANSFER_CAP]
+
+
+def _rpki(data: dict[str, Any], origin: Any, prefix: str) -> dict[str, Any]:
+    roas = [{k: r.get(k) for k in ("origin", "prefix", "max_length", "validity")}
+            for r in data.get("validating_roas") or [] if isinstance(r, dict)]
+    row: dict[str, Any] = {"origin": origin, "prefix": prefix, "status": data.get("status")}
+    if roas:
+        row["roas"] = roas[:10]
+    return row
+
+
+def _attrs(obj: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, list[str]] = {}
+    for a in obj.get("attributes") or []:
+        if isinstance(a, dict) and a.get("attribute") in HISTORY_FIELDS and str(a.get("value") or "").strip():
+            out.setdefault(a["attribute"], []).append(str(a["value"]).strip())
+    return {k: " | ".join(v) for k, v in out.items()}
+
+
+def _registration_history(ip: str, base: dict[str, Any]) -> tuple[dict[str, Any] | None, int, str]:
+    """historical-whois of the registry object holding the IP (RIPE database only): edit count and
+    dates, and the oldest kept version next to the current one.  Returns (history, calls, error)."""
+    if str(base.get("database") or "").upper() != "RIPE" or not base.get("num_versions"):
+        return None, 0, ""
+    current = next((o for o in base.get("objects") or [] if isinstance(o, dict)), {})
+    versions = sorted((v for v in base.get("versions") or [] if isinstance(v, dict) and v.get("version")),
+                      key=lambda v: int(v["version"]))
+    if not versions:
+        return None, 0, ""
+    hist: dict[str, Any] = {
+        "object": current.get("key"), "type": base.get("type") or current.get("type"),
+        "versions_kept": len(versions), "first_version_at": str(versions[0].get("from_time") or "")[:10],
+        "last_changed_at": str(versions[-1].get("from_time") or "")[:10],
+        "edits": [{"version": v["version"], "from": str(v.get("from_time") or "")[:10]}
+                  for v in reversed(versions[-10:])],
+        "current": _attrs(current),
+        "note": "RIPE database only; version dates are edits of this object, not ownership changes by themselves",
+    }
+    calls = 0
+    if len(versions) > 1:
+        old, err = _get("historical-whois", ip, timeout=SLOW_TIMEOUT, version=versions[0]["version"])
+        calls = 1
+        if err:
+            return hist, calls, err
+        oldest = next((o for o in old.get("objects") or [] if isinstance(o, dict)), {})
+        hist["earliest"] = _attrs(oldest)
+        hist["changed_fields"] = sorted(k for k in set(hist["earliest"]) | set(hist["current"])
+                                        if hist["earliest"].get(k) != hist["current"].get(k))
+    return hist, calls, ""
+
+
+def _ip_phase_two(ip: str, out: dict[str, Any]) -> None:
+    """Calls that need the first round's answers (origin + prefix) or are independent extras."""
+    from concurrent.futures import ThreadPoolExecutor
+    prefix = out.get("announced_prefix")
+    origins = [o for o in out.get("current_origins") or [] if o][:2] if prefix else []
+    jobs: dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs["transfer"] = pool.submit(_get, "transfer-history", ip, SLOW_TIMEOUT)
+        # Only the RIPE database keeps object history; other space gets a RIPE placeholder object.
+        if any(str(n.get("source") or "").upper().startswith("RIPE") for n in out.get("networks") or []):
+            jobs["history"] = pool.submit(_get, "historical-whois", ip, SLOW_TIMEOUT)
+        for origin in origins:
+            jobs[f"rpki:{origin}"] = pool.submit(_get, "rpki-validation", f"AS{origin}", prefix=prefix)
+        results = {k: f.result() for k, f in jobs.items()}
+    calls = len(jobs)
+    data, err = results["transfer"]
+    if err:
+        out["transfers_error"] = err
+    else:
+        rows = _transfers(data)
+        if rows:
+            out["transfers"] = rows
+    rpki = []
+    for origin in origins:
+        data, err = results[f"rpki:{origin}"]
+        if err:
+            out["rpki_error"] = err
+            continue
+        rpki.append(_rpki(data, origin, prefix))
+    if rpki:
+        out["rpki"] = rpki
+        bad = [r for r in rpki if str(r.get("status") or "").startswith("invalid")]
+        if bad:
+            out["rpki_invalid"] = True
+            out["rpki_note"] = ("the announcement is RPKI-invalid (" + ", ".join(f"AS{r['origin']}: {r['status']}" for r in bad)
+                                + "): the prefix's ROAs authorise another origin or a shorter prefix. A hijack, a "
+                                  "leak or a stale ROA; date it with origin_history")
+    base, err = results.get("history", ({}, ""))
+    if err:
+        out["registration_history_error"] = err
+    else:
+        hist, extra_calls, herr = _registration_history(ip, base)
+        calls += extra_calls
+        if hist:
+            out["registration_history"] = hist
+        if herr:
+            out["registration_history_error"] = herr
+    out["calls_made"] = int(out.get("calls_made") or 0) + calls
+
+
+def _neighbours(data: dict[str, Any]) -> dict[str, Any]:
+    """asn-neighbours (RIS): left = seen between the collectors and this AS (usually upstream /
+    transit or peers), right = seen behind it (usually customers).  power = how many RIS peers saw it."""
+    rows = [n for n in data.get("neighbours") or [] if isinstance(n, dict) and n.get("asn")]
+    out: dict[str, Any] = {}
+    counts = data.get("neighbour_counts")
+    if isinstance(counts, dict):
+        out["neighbour_counts"] = counts
+    for side, label in (("left", "upstream_neighbours"), ("right", "downstream_neighbours")):
+        picked = sorted((n for n in rows if n.get("type") == side), key=lambda n: -(n.get("power") or 0))
+        if picked:
+            out[label] = [{"asn": f"AS{n['asn']}", "power": n.get("power"), "v4_peers": n.get("v4_peers"),
+                           "v6_peers": n.get("v6_peers")} for n in picked[:NEIGHBOUR_CAP]]
+            if len(picked) > NEIGHBOUR_CAP:
+                out[f"{label}_total"] = len(picked)
+    if out.get("upstream_neighbours"):
+        out["neighbours_note"] = ("from RIS routing data: 'upstream' = seen between the route collectors and this AS "
+                                  "(transit or peers), sorted by how many collectors' peers saw it; the top entries "
+                                  "are usually the transit providers")
     return out

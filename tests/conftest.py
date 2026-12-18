@@ -273,3 +273,19 @@ def svc_keyed(isolated_env, monkeypatch):  # noqa: ANN001
         monkeypatch.setenv(k, v)
     budget._reset_for_tests()
     return StealthService(tor_engine=FakeTor(up=True), load_keystore=False, allow_active=True)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_feed_caches() -> None:
+    """Spamhaus DROP and Feodo lists are kept in memory per process: never across tests."""
+    from stealthops.enrichment.providers import abusech, spamhaus
+    spamhaus._feeds.clear()
+    abusech._feodo.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_user_env_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests never read the developer's real Windows user-environment keys (HKCU\\Environment);
+    tests of that path patch service._read_user_env themselves."""
+    from stealthops import service
+    monkeypatch.setattr(service, "_read_user_env", lambda names: {})

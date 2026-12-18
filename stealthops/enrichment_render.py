@@ -71,6 +71,16 @@ class EnrichmentRenderer:
             ("ripestat", "networks"): ["range", "name", "org", "status", "country", "created", "source"],
             ("ripestat", "route_objects"): ["route", "origin", "maintainer", "source", "created", "last_modified"],
             ("ripestat", "origin_history"): ["origin", "prefix", "first_seen", "last_seen", "periods", "current"],
+            ("ripestat", "transfers"): ["transferred", "resource", "from_holder", "to_holder", "from_registry", "to_registry"],
+            ("ripestat", "rpki"): ["origin", "prefix", "status"],
+            ("ripestat", "upstream_neighbours"): ["asn", "power", "v4_peers", "v6_peers"],
+            ("ripestat", "downstream_neighbours"): ["asn", "power", "v4_peers", "v6_peers"],
+            ("spamhaus", "drop_matches"): ["cidr", "sblid", "rir"],
+            ("peeringdb", "exchanges"): ["exchange", "speed_mbps", "ipaddr4", "route_server_peer", "operational"],
+            ("peeringdb", "facilities"): ["facility", "city", "country"],
+            ("abusech", "threatfox_iocs"): ["first_seen", "ioc", "threat_type", "malware", "confidence"],
+            ("abusech", "urlhaus_urls"): ["added", "status", "threat", "url"],
+            ("abusech", "urlhaus_payloads"): ["first_seen", "file_type", "signature", "sha256"],
             ("validin", "history"): ["type", "value", "first_seen", "last_seen"],
             ("validin", "resolved_domains"): ["type", "value", "first_seen", "last_seen"],
             ("validin", "pivots"): ["type", "value", "first_seen", "last_seen"],
@@ -152,7 +162,7 @@ class EnrichmentRenderer:
             "virustotal": "91", "abuseipdb": "31;103", "greynoise": "30;107", "censys": "96",
             "shodan": "94", "spur": "95", "mxtoolbox": "92", "viewdns": "93",
             "dnsdb": "96;44", "dnsdumpster": "36", "securitytrails": "34;103",
-            "spamhaus": "97;41", "ripestat": "36;44", "wayback": "33", "crtsh": "32", "validin": "35;107",
+            "spamhaus": "97;41", "ripestat": "36;44", "peeringdb": "94;47", "abusech": "91;47", "wayback": "33", "crtsh": "32", "validin": "35;107",
         }
         return _c(True, f"[{name}]", palette.get(name, "97"))
 
@@ -810,7 +820,11 @@ class EnrichmentRenderer:
         self.append_summary(payload, lines)
         listed = bool(payload.get("listed"))
         listed_text = self.color_severity("yes" if listed else "no", "high" if listed else "low", use_color)
-        for key in ("target_type", "asn", "listed", "as_name", "domain", "country_code", "rir"):
+        if payload.get("error"):
+            lines.append(f"- error: {payload.get('error')}")
+            return
+        for key in ("target_type", "list", "ip", "asn", "listed", "as_name", "domain", "country_code", "rir",
+                    "entries_checked"):
             value = payload.get(key)
             if value in (None, "", []):
                 continue
@@ -822,6 +836,9 @@ class EnrichmentRenderer:
                 lines.append(f"- {key}: {value}")
         if payload.get("match_count") not in (None, ""):
             lines.append(f"- match_count: {payload.get('match_count')}")
+        self.render_list_field(lines, "drop_matches", payload.get("drop_matches", []), cap=10, provider=provider)
+        if payload.get("drop_note"):
+            lines.append(f"- note: {payload['drop_note']}")
 
     def ripestat_render(self, provider: str, payload: dict, lines: list[str], use_color: bool) -> None:
         lines.append(self.provider_header(provider, use_color))
@@ -848,6 +865,18 @@ class EnrichmentRenderer:
             self.render_list_field(lines, "networks", payload.get("networks", []), cap=10, provider=provider)
             self.render_list_field(lines, "route_objects", payload.get("route_objects", []), cap=10, provider=provider)
             self.render_list_field(lines, "origin_history", payload.get("origin_history", []), cap=15, provider=provider)
+            if payload.get("rpki_invalid"):
+                lines.append(f"- {self.color_severity('rpki_invalid', 'medium', use_color)}: {payload.get('rpki_note')}")
+            self.render_list_field(lines, "rpki", payload.get("rpki", []), cap=5, provider=provider)
+            self.render_list_field(lines, "transfers", payload.get("transfers", []), cap=10, provider=provider)
+            hist = payload.get("registration_history") or {}
+            if hist:
+                lines.append(f"- registration_history: {hist.get('object')} — {hist.get('versions_kept')} versions, "
+                             f"{hist.get('first_version_at')} .. {hist.get('last_changed_at')}")
+                if hist.get("changed_fields"):
+                    for field in hist["changed_fields"]:
+                        lines.append(f"    {field}: {hist.get('earliest', {}).get(field, '-')} -> "
+                                     f"{hist.get('current', {}).get(field, '-')}")
             for key in sorted(k for k in payload if k.endswith("_error")):
                 lines.append(f"- {key}: {payload.get(key)}")
             return
@@ -864,7 +893,13 @@ class EnrichmentRenderer:
                 lines.append(f"- {key}: {value}")
         self.render_list_field(lines, "abuse_contacts", payload.get("abuse_contacts", []), cap=15, provider=provider)
         self.render_list_field(lines, "announced_prefixes", payload.get("announced_prefixes", []), cap=25, provider=provider)
-        for key in ("abuse_contacts_error", "routing_status_error", "announced_prefixes_error"):
+        if payload.get("neighbour_counts"):
+            lines.append(f"- neighbour_counts: {payload['neighbour_counts']}")
+        self.render_list_field(lines, "upstream_neighbours", payload.get("upstream_neighbours", []), cap=15, provider=provider)
+        self.render_list_field(lines, "downstream_neighbours", payload.get("downstream_neighbours", []), cap=10, provider=provider)
+        self.render_list_field(lines, "transfers", payload.get("transfers", []), cap=10, provider=provider)
+        for key in ("abuse_contacts_error", "routing_status_error", "announced_prefixes_error", "neighbours_error",
+                    "transfers_error"):
             if payload.get(key):
                 lines.append(f"- {key}: {payload.get(key)}")
 
