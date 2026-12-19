@@ -111,6 +111,9 @@ $LinuxHash = (Get-FileHash $LinuxUpload -Algorithm SHA256).Hash.ToLower()
 Write-Host "  $WinHash  stealthops-windows-x64.exe"
 Write-Host "  $LinuxHash  stealthops-linux-x64"
 
+$CaseTemplate = Join-Path $ProjectRoot "stealthops\resources\investigation\CLAUDE.md"
+if (-not (Test-Path $CaseTemplate)) { Write-Error "Investigation template missing: $CaseTemplate"; exit 1 }
+
 # ── Tag and release ──────────────────────────────────────────────────────────
 Write-Host ""
 Write-Host "=== Creating release $Version ===" -ForegroundColor Cyan
@@ -143,6 +146,7 @@ $LinuxInstallLine
 **Downloads**
 - ``stealthops-windows-x64.exe`` — Windows x64
 - ``stealthops-linux-x64`` — Linux x64 (glibc)
+- ``CLAUDE.md`` — investigation template for Claude Code (``stealthops new-case <folder>`` writes the same file)
 "@
 }
 
@@ -156,7 +160,8 @@ $InstallSh  = Join-Path $ProjectRoot "scripts\install.sh"
     $LinuxUpload `
     "$ChecksumFile#checksums.txt" `
     "$InstallPs1#install.ps1" `
-    "$InstallSh#install.sh"
+    "$InstallSh#install.sh" `
+    "$CaseTemplate#CLAUDE.md"
 
 Write-Host ""
 Write-Host "Release $Version published." -ForegroundColor Green

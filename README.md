@@ -1,6 +1,6 @@
 # StealthOps
 
-Privacy-hardened OSINT and infrastructure research. DNS, WHOIS/RDAP, MX, HTTP headers, Microsoft 365 / Google Workspace tenant discovery and 19 threat-intel providers, plus pivots (reverse NS/MX/WHOIS, TXT tokens, certificate transparency, Shodan, urlscan), a local case store, and an MCP server for AI assistants. Tor is used exactly where it hides you from the target.
+Privacy-hardened OSINT and infrastructure research. DNS, WHOIS/RDAP, MX, HTTP headers, Microsoft 365 / Google Workspace tenant discovery and 21 threat-intel providers, plus pivots (reverse NS/MX/WHOIS, TXT tokens, certificate transparency, Shodan, urlscan), a local case store, and an MCP server for AI assistants. Tor is used exactly where it hides you from the target.
 
 ![Web dashboard](assets/screenshot-web-result.png)
 
@@ -44,6 +44,35 @@ To configure API keys for enrichment providers:
 ```
 stealthops --configure-keys
 ```
+
+---
+
+## Investigate with Claude Code
+
+The quickest way to put StealthOps to work is one folder per investigation, with a `CLAUDE.md` that teaches [Claude Code](https://claude.com/claude-code) how to use it: the setup check, which API keys matter and how to get them, every tool and when it costs credits, pivot techniques, attribution language, and the rule that nothing touches the target except through Tor and only after you approve it.
+
+```
+stealthops new-case MyCase      # writes MyCase/CLAUDE.md + notes/ data/ scripts/ reports/
+cd MyCase
+claude
+> I want to investigate example.com
+```
+
+On the first run Claude checks that the StealthOps MCP server is connected (if not, it offers `claude mcp add -s user stealthops -- stealthops mcp --allow-active`, or use the console's `mcp setup`), reports the version, Tor status and which provider keys are set, and tells you once which missing keys would help most and where to get them. Start with the free ones: **VirusTotal** (detections, relations, historical WHOIS), **urlscan.io** (past page scans, page hashes, trackers) and **abuse.ch** (ThreatFox, URLhaus, MalwareBazaar). Much still works with no key at all: DNS, RDAP, certificate transparency, RIPEstat, Spamhaus DROP, PeeringDB, Wayback, tenant discovery.
+
+**Keys never go into the chat.** Set them yourself in a terminal with `stealthops --configure-keys` or `stealthops --set-key <provider> <key>`; the MCP server picks them up on the next call, no restart needed.
+
+`new-case` writes the template that ships with your installed version, so it matches the tools you have; it never replaces an existing `CLAUDE.md` unless you pass `--force` (`--name` sets the case name, `--print` just prints the template). The same file is attached to every [release](https://github.com/presack/StealthOps/releases/latest) and lives in the repo at [`stealthops/resources/investigation/CLAUDE.md`](stealthops/resources/investigation/CLAUDE.md):
+
+```powershell
+irm https://github.com/presack/StealthOps/releases/latest/download/CLAUDE.md -OutFile CLAUDE.md
+```
+
+```bash
+curl -fsSLO https://github.com/presack/StealthOps/releases/latest/download/CLAUDE.md
+```
+
+After `stealthops --update`, run `stealthops new-case <folder> --force` to refresh a case's template (keep your own notes in `notes/`, not in `CLAUDE.md`), and restart Claude so the MCP server reloads.
 
 ---
 

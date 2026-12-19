@@ -27,7 +27,9 @@ def parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=("MCP server (for AI assistants such as Claude Code):\n"
                 "  stealthops mcp [--allow-active] [--allow-downloads] [--mode public|stealth|strict]\n"
-                "  run 'stealthops mcp --help' for details"))
+                "  run 'stealthops mcp --help' for details\n\n"
+                "Investigation folder for Claude Code (writes a CLAUDE.md with setup, keys and methodology):\n"
+                "  stealthops new-case <folder> [--name NAME] [--force]"))
     parser.add_argument("--version", action="version", version=f"StealthOps {__version__}")
     parser.add_argument("target", nargs="?", help="Domain, URL, or IP to query")
     parser.add_argument("--query", metavar="TARGET",
@@ -310,6 +312,10 @@ def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "mcp":
         from stealthops.mcp_server import main as mcp_main
         return mcp_main(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] in ("new-case", "newcase"):
+        _utf8_when_redirected()
+        from stealthops.new_case import main as new_case_main
+        return new_case_main(sys.argv[2:])
     _utf8_when_redirected()
 
     parser, args = parse_args()

@@ -19,6 +19,7 @@ pip-wheel-metadata/
 build-linux-local.sh
 build-windows-local.ps1
 CLAUDE.md
+!/stealthops/resources/investigation/CLAUDE.md
 .venv-linux/
 .venv-build-linux/
 .env
