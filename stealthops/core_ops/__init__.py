@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 import requests.adapters
 
-from stealthops import cloud_tenant
+from stealthops import cloud_ranges, cloud_tenant
 from stealthops.tor_engine import TorEngine
 
 from stealthops.core_ops._common import (
@@ -284,7 +284,16 @@ class StealthQueryEngine(
                 dns_data = {"txt": []}
         if mx_data is None:
             mx_data = self.mx_lookup(domain)
-        tenant = cloud_tenant.build(raw, dns_data.get("txt", []), mx_data.get("mx", []))
+        cnames, ns = [], []
+        try:
+            cnames = [str(v) for v in self._route_dns(domain, "CNAME")]
+        except Exception:
+            pass
+        try:
+            ns = [str(v) for v in self._route_dns(domain, "NS")]
+        except Exception:
+            pass
+        tenant = cloud_tenant.build(raw, dns_data.get("txt", []), mx_data.get("mx", []), cnames=cnames, ns=ns)
         return self._tenant_parent_fallback(domain, tenant)
 
     def _tenant_parent_fallback(self, domain: str, tenant: dict[str, Any]) -> dict[str, Any]:
@@ -419,6 +428,7 @@ class StealthQueryEngine(
 
         emit({"address": address_data} if address_data else {})
 
+        cloud_ranges.ensure_loading()  # background; the lists are matched locally at the end
         with ThreadPoolExecutor(max_workers=6) as pool:
             live = not passive
             dns_future = pool.submit(self.dns_lookup, dns_target) if live and not self._is_ip(dns_target) else None
@@ -595,12 +605,20 @@ class StealthQueryEngine(
         }
         tenant_raw = out.pop("tenant_raw", None)
         if tenant_raw is not None:
-            tenant = cloud_tenant.build(tenant_raw, dns_data.get("txt", []), mx_data.get("mx", []))
+            chain = [str(v) for v in dns_data.get("cname", []) or []]
+            if isinstance(address_data, dict):
+                chain += [str(address_data.get("canonical_name") or "")] + [str(a) for a in address_data.get("aliases") or []]
+            tenant = cloud_tenant.build(tenant_raw, dns_data.get("txt", []), mx_data.get("mx", []),
+                                        cnames=[c for c in chain if c], ns=dns_data.get("ns", []))
             final["tenant"] = self._tenant_parent_fallback(lookup_target, tenant)
             if passive and isinstance(final["tenant"], dict):
                 final["tenant"]["dns_skipped"] = True
         if isinstance(out.get("popularity"), dict):
             final["popularity"] = out["popularity"]
+        cloud_ips = [lookup_target] if is_ip else list((address_data or {}).get("addresses") or [])
+        cloud = cloud_ranges.describe(cloud_ips)
+        if cloud.get("checked"):
+            final["cloud_hosting"] = cloud
         if passive:
             final["passive_only"] = True
         emit(final)

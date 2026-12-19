@@ -6,6 +6,7 @@ name, so `from stealthops.console import parse_pivot_command` keeps working.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from stealthops.utils import refang
@@ -131,6 +132,9 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         if len(parts) != 2:
             return "usage: mb <md5|sha1|sha256>   (MalwareBazaar sample report, abuse.ch key)"
         return "bazaar_file", {"file_hash": parts[1]}
+    elif cmd in ("ha", "hybrid", "hybridanalysis", "hafile") and len(parts) == 2 and \
+            re.fullmatch(r"(?i)[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}", parts[1]):
+        return "ha_file", {"file_hash": parts[1]}   # `ha <domain|ip>` stays a provider lookup
     elif cmd == "otx" and sub == "pulse":
         words, opts = _split_options(parts[2:], {"type", "n"})
         if len(words) != 1:

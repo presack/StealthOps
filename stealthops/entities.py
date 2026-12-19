@@ -198,6 +198,26 @@ def extract(source: str, payload: Any, exclude: Iterable[str] = ()) -> list[dict
                         found.append(_entity(etype, value, source, relation,
                                              first_seen=item.get("first_seen"), last_seen=item.get("last_seen")))
                         break
+    if source == "mnemonic":
+        for row in payload.get("records") or []:
+            if not isinstance(row, dict):
+                continue
+            rtype = str(row.get("rrtype") or "").upper()
+            if payload.get("target_type") == "ip":
+                value, relation = str(row.get("query") or ""), f"resolved to this IP ({rtype}, Mnemonic pDNS)"
+            else:
+                value, relation = str(row.get("answer") or ""), f"{rtype} record (Mnemonic pDNS)"
+            etype = classify(value)
+            if etype in ("ip", "domain"):
+                found.append(_entity(etype, value.lower() if etype == "domain" else value, source, relation,
+                                     first_seen=row.get("first_seen"), last_seen=row.get("last_seen")))
+    if source == "hybridanalysis":
+        for row in payload.get("samples") or []:
+            if isinstance(row, dict) and _HASH_RE.match(str(row.get("sha256") or "")):
+                verdict = f", {row['verdict']}" if row.get("verdict") else ""
+                found.append(_entity("hash", str(row["sha256"]).lower(), source,
+                                     f"sandbox sample that contacted this (Hybrid Analysis{verdict})",
+                                     first_seen=row.get("analysed"), link=row.get("link")))
     found.extend(identifier_entities(payload.get("trackers"), payload.get("contacts"), source))
     for pulse in payload.get("pulses") or []:
         if isinstance(pulse, dict) and pulse.get("id"):

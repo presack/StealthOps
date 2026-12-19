@@ -11,6 +11,12 @@ Microsoft endpoints (unauthenticated, keyless, no documented quota):
 DNS-derived signals reuse the core TXT/MX results plus three cheap CNAME lookups:
   selector1/selector2._domainkey (M365 DKIM -> initial <tenant>.onmicrosoft.com name)
   and autodiscover (-> autodiscover.outlook.com).
+AWS (DNS only: AWS has no public endpoint that names an account): `_amazonses.<domain>` TXT (SES
+verification token, the same token on several domains = one AWS account), SES/WorkMail MX and SPF,
+Route 53 name servers, and CNAMEs into AWS services (ELB, CloudFront, S3, API Gateway, Amplify,
+Elastic Beanstalk, App Runner, Cognito, Lambda URLs, EC2 hostnames) with region where the name has it.
+Verification tokens: every known `<service>-verification=` style TXT value (Meta, Apple, Atlassian,
+DocuSign, ...), each a pivot for record_search.
 """
 
 from __future__ import annotations
@@ -144,18 +150,26 @@ def probe(
         except Exception:
             return []
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    def txt(name: str) -> list[str]:
+        try:
+            return [str(v) for v in dns_query(name, "TXT")]
+        except Exception:
+            return []
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
         f_openid = pool.submit(_openid, domain, proxies)
         f_realm = pool.submit(_realm, domain, proxies)
         f_dkim1 = pool.submit(cname, f"selector1._domainkey.{domain}")
         f_dkim2 = pool.submit(cname, f"selector2._domainkey.{domain}")
         f_auto = pool.submit(cname, f"autodiscover.{domain}")
+        f_ses = pool.submit(txt, f"_amazonses.{domain}")
         return {
             "domain": domain,
             "openid": f_openid.result(),
             "realm": f_realm.result(),
             "dkim_cnames": f_dkim1.result() + f_dkim2.result(),
             "autodiscover_cnames": f_auto.result(),
+            "amazonses_txt": f_ses.result(),
             "tor_routed": bool(proxies),
         }
 
@@ -171,8 +185,156 @@ def _txt_values(txt: list[Any]) -> list[str]:
     return out
 
 
-def build(raw: dict[str, Any], txt: list[Any], mx: list[dict[str, Any]]) -> dict[str, Any]:
-    """Combine probe() output with core TXT/MX records into the report section."""
+
+# ---------------------------------------------------------------------------
+# AWS (DNS signals) and verification tokens
+# ---------------------------------------------------------------------------
+
+_REGION = r"(?P<region>(?:[a-z]{2}-gov|[a-z]{2})-[a-z]+-\d)"
+_AWS_HOST_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("Elastic Load Balancing", re.compile(rf"^(?:dualstack\.)?(?P<resource>.+?)\.{_REGION}\.elb\.amazonaws\.com$")),
+    ("Elastic Load Balancing", re.compile(r"^(?:dualstack\.)?(?P<resource>.+?)\.elb\.amazonaws\.com$")),
+    ("CloudFront", re.compile(r"^(?P<resource>[a-z0-9]+)\.cloudfront\.net$")),
+    ("S3 website", re.compile(rf"^(?P<resource>.+?)\.s3-website[.-]{_REGION}\.amazonaws\.com$")),
+    ("S3", re.compile(rf"^(?P<resource>.+?)\.s3[.-]{_REGION}\.amazonaws\.com$")),
+    ("S3", re.compile(r"^(?P<resource>.+?)\.s3\.amazonaws\.com$")),
+    ("S3", re.compile(rf"^(?P<resource>.+?)\.s3\.dualstack\.{_REGION}\.amazonaws\.com$")),
+    ("API Gateway", re.compile(rf"^(?P<resource>[a-z0-9]+)\.execute-api\.{_REGION}\.amazonaws\.com$")),
+    ("API Gateway custom domain", re.compile(rf"^(?P<resource>d-[a-z0-9]+)\.execute-api\.{_REGION}\.amazonaws\.com$")),
+    ("Amplify", re.compile(r"^(?P<resource>.+?)\.amplifyapp\.com$")),
+    ("Elastic Beanstalk", re.compile(rf"^(?P<resource>.+?)\.{_REGION}\.elasticbeanstalk\.com$")),
+    ("Elastic Beanstalk", re.compile(r"^(?P<resource>.+?)\.elasticbeanstalk\.com$")),
+    ("App Runner", re.compile(rf"^(?P<resource>[a-z0-9]+)\.{_REGION}\.awsapprunner\.com$")),
+    ("Cognito hosted UI", re.compile(rf"^(?P<resource>.+?)\.auth\.{_REGION}\.amazoncognito\.com$")),
+    ("Lambda function URL", re.compile(rf"^(?P<resource>[a-z0-9]+)\.lambda-url\.{_REGION}\.on\.aws$")),
+    ("Global Accelerator", re.compile(r"^(?P<resource>[a-z0-9]+)\.awsglobalaccelerator\.com$")),
+    ("EC2 public hostname", re.compile(rf"^(?P<resource>ec2-[\d-]+)\.{_REGION}\.compute\.amazonaws\.com$")),
+    ("EC2 public hostname", re.compile(r"^(?P<resource>ec2-[\d-]+)\.compute-1\.amazonaws\.com$")),
+]
+_SES_MX_RE = re.compile(rf"^inbound-smtp\.{_REGION}\.amazonaws\.com$")
+_AWSDNS_RE = re.compile(r"^ns-\d+\.awsdns-(\d+)\.(?:com|net|org|co\.uk)$")
+
+
+def aws_service_for_host(host: str) -> dict[str, str] | None:
+    """{service, host, region?, resource?} when a host name belongs to an AWS service."""
+    name = str(host or "").strip().rstrip(".").lower()
+    for service, pattern in _AWS_HOST_PATTERNS:
+        m = pattern.match(name)
+        if m:
+            out = {"service": service, "host": name}
+            groups = m.groupdict()
+            if groups.get("region"):
+                out["region"] = groups["region"]
+            elif name.endswith(".compute-1.amazonaws.com"):
+                out["region"] = "us-east-1"
+            if groups.get("resource"):
+                out["resource"] = groups["resource"]
+            return out
+    return None
+
+
+def aws_signals(cnames: list[str], mx_hosts: list[str], spf: str, ns: list[str],
+                ses_txt: list[str]) -> dict[str, Any]:
+    aws: dict[str, Any] = {}
+    signals: list[str] = []
+    services: list[dict[str, str]] = []
+    for host in cnames or []:
+        hit = aws_service_for_host(host)
+        if hit and hit not in services:
+            services.append(hit)
+            where = f" ({hit['region']})" if hit.get("region") else ""
+            signals.append(f"CNAME -> {hit['host']}: {hit['service']}{where}")
+    if services:
+        aws["services"] = services
+    tokens = []
+    for value in _txt_values(ses_txt):
+        if value and " " not in value and value not in tokens:
+            tokens.append(value)
+    if tokens:
+        aws["ses_verification"] = tokens
+        signals.append("TXT _amazonses: SES domain verification token")
+    if "include:amazonses.com" in spf:
+        aws["ses_sending"] = True
+        signals.append("SPF include:amazonses.com (sends mail through SES)")
+    for host in mx_hosts or []:
+        m = _SES_MX_RE.match(host)
+        if m:
+            aws["mail_receiving"] = {"host": host, "region": m.group("region")}
+            signals.append(f"MX -> {host} (SES / WorkMail inbound, {m.group('region')})")
+            break
+    awsdns = sorted({str(n).rstrip(".").lower() for n in ns or [] if _AWSDNS_RE.match(str(n).rstrip(".").lower())})
+    if awsdns:
+        aws["route53"] = awsdns
+        signals.append("NS on Route 53 (awsdns): the name-server set is shared by many hosted zones")
+    regions = sorted({s["region"] for s in services if s.get("region")}
+                     | ({aws["mail_receiving"]["region"]} if aws.get("mail_receiving") else set()))
+    if regions:
+        aws["regions"] = regions
+    aws["found"] = bool(services or tokens or aws.get("ses_sending") or aws.get("mail_receiving") or awsdns)
+    if signals:
+        aws["dns_signals"] = signals
+    return aws
+
+
+# prefix (lower case, before = or :) -> service.  Values are case-sensitive pivots: keep as published.
+KNOWN_TOKEN_PREFIXES = {
+    "google-site-verification": "Google", "facebook-domain-verification": "Meta",
+    "apple-domain-verification": "Apple", "atlassian-domain-verification": "Atlassian",
+    "docusign": "DocuSign", "adobe-idp-site-verification": "Adobe", "adobe-sign-verification": "Adobe Sign",
+    "stripe-verification": "Stripe", "globalsign-domain-verification": "GlobalSign",
+    "globalsign-smime-dv": "GlobalSign S/MIME", "dropbox-domain-verification": "Dropbox",
+    "slack-domain-verification": "Slack", "onetrust-domain-verification": "OneTrust",
+    "miro-verification": "Miro", "yandex-verification": "Yandex", "pinterest-site-verification": "Pinterest",
+    "have-i-been-pwned-verification": "Have I Been Pwned", "brave-ledger-verification": "Brave",
+    "cisco-ci-domain-verification": "Cisco Webex", "citrix-verification-code": "Citrix",
+    "knowbe4-site-verification": "KnowBe4", "mailru-verification": "Mail.ru",
+    "openai-domain-verification": "OpenAI", "canva-site-verification": "Canva",
+    "postman-domain-verification": "Postman", "twilio-domain-verification": "Twilio",
+    "teamviewer-sso-verification": "TeamViewer", "zapier-domain-verification-challenge": "Zapier",
+    "hubspot-developer-verification": "HubSpot", "logmein-verification-code": "LogMeIn",
+    "segment-site-verification": "Segment", "smartsheet-site-validation": "Smartsheet",
+    "webexdomainverification": "Cisco Webex", "wrike-verification": "Wrike",
+    "airtable-verification": "Airtable", "asuid": "Azure App Service", "ms": "Microsoft 365",
+    "amazonses": "Amazon SES",
+}
+_TOKEN_RE = re.compile(r"^(?P<prefix>[A-Za-z0-9][A-Za-z0-9._-]{1,60}?)\s*[=:]\s*(?P<value>\S{6,200})$")
+_GENERIC_TOKEN_PREFIX_RE = re.compile(r"(?i)(verif|validation|challenge|site-verification)")
+_ZOOM_RE = re.compile(r"^ZOOM_verify_(?P<value>[A-Za-z0-9_-]{6,})$")
+
+
+def verification_tokens(txt: list[Any]) -> list[dict[str, str]]:
+    """[{service, prefix, token, record}] for service verification TXT values (not SPF/DMARC/DKIM)."""
+    out: list[dict[str, str]] = []
+    for value in _txt_values(txt):
+        low = value.lower()
+        if low.startswith(("v=spf1", "v=dmarc1", "v=dkim1", "v=stsv1", "v=tlsrptv1", "v=bimi1")):
+            continue
+        z = _ZOOM_RE.match(value)
+        if z:
+            item = {"service": "Zoom", "prefix": "ZOOM_verify", "token": z.group("value"), "record": value}
+        else:
+            m = _TOKEN_RE.match(value)
+            if not m:
+                continue
+            prefix = m.group("prefix")
+            key = prefix.lower().rstrip(".")
+            key = "webexdomainverification" if key.startswith("webexdomainverification") else key
+            service = KNOWN_TOKEN_PREFIXES.get(key)
+            if service is None:
+                if not _GENERIC_TOKEN_PREFIX_RE.search(key):
+                    continue
+                service = prefix  # unknown service: name it by its own prefix
+            if key == "ms" and not _MS_TXT_RE.match(value):
+                continue
+            item = {"service": service, "prefix": prefix, "token": m.group("value"), "record": value}
+        if all(i["record"] != item["record"] for i in out):
+            out.append(item)
+    return out
+
+
+def build(raw: dict[str, Any], txt: list[Any], mx: list[dict[str, Any]],
+          cnames: list[str] | None = None, ns: list[str] | None = None) -> dict[str, Any]:
+    """Combine probe() output with core TXT/MX (and CNAME chain / NS) records into the report section."""
     domain = str(raw.get("domain") or "")
     openid = raw.get("openid") or {}
     realm = raw.get("realm") or {}
@@ -258,6 +420,8 @@ def build(raw: dict[str, Any], txt: list[Any], mx: list[dict[str, Any]]) -> dict
         "domain": domain,
         "microsoft": ms,
         "google": google,
+        "aws": aws_signals(cnames or [], mx_hosts, spf, ns or [], raw.get("amazonses_txt") or []),
+        "verification_tokens": verification_tokens(txt),
         "tor_routed": bool(raw.get("tor_routed")),
     }
     if raw.get("route_warning"):
@@ -308,6 +472,32 @@ def format_lines(section: dict[str, Any]) -> list[str]:
         )
     if google.get("site_verification"):
         lines.append(f"  Site Verification: {', '.join(google['site_verification'])}")
+    aws = section.get("aws") or {}
+    if aws.get("found"):
+        kinds = list(dict.fromkeys([i["service"] for i in aws.get("services") or []]
+                                   + (["SES"] if aws.get("ses_sending") or aws.get("ses_verification")
+                                      or aws.get("mail_receiving") else [])
+                                   + (["Route 53"] if aws.get("route53") else [])))
+        where = f" ({', '.join(aws['regions'])})" if aws.get("regions") else ""
+        lines.append(f"AWS: {', '.join(kinds)}{where}")
+        for item in aws.get("services") or []:
+            where = f" {item['region']}" if item.get("region") else ""
+            res = f" [{item['resource']}]" if item.get("resource") else ""
+            lines.append(f"  {item['service']}{where}: {item['host']}{res}")
+        if aws.get("ses_verification"):
+            lines.append(f"  SES Verification: {', '.join(aws['ses_verification'])}")
+        other = [s for s in aws.get("dns_signals") or [] if not s.startswith(("CNAME", "TXT _amazonses"))]
+        if other:
+            lines.append(f"  DNS Signals: {'; '.join(other)}")
+    elif "aws" in section:
+        lines.append("AWS: no DNS signals" + (" (passive-only: needs live DNS)" if section.get("dns_skipped") else ""))
+    tokens = [t for t in section.get("verification_tokens") or [] if t.get("service") not in ("Google", "Microsoft 365")]
+    if tokens:
+        lines.append("Verification Tokens (pivot: record_search):")
+        for t in tokens[:15]:
+            lines.append(f"  {t['service']}: {t['record']}")
+        if len(tokens) > 15:
+            lines.append(f"  ... {len(tokens) - 15} more")
     if section.get("tor_routed"):
         lines.append("Route: via Tor")
     if section.get("route_warning"):

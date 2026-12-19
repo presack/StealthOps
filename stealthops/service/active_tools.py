@@ -287,6 +287,22 @@ class ActiveToolsMixin:
             ms = re.findall(r"\bMS=(ms\d+)", txt)
             if ms:
                 pivots["ms_verification"] = sorted(set(ms))
+            from stealthops import cloud_ranges, cloud_tenant
+            tokens_all = cloud_tenant.verification_tokens(records.get("TXT", []))
+            other_tokens = [t for t in tokens_all if t["service"] not in ("Google", "Microsoft 365")]
+            if other_tokens:
+                pivots["verification_tokens"] = other_tokens
+                pivots["verification_note"] = ("the same verification value on several domains means one "
+                                               "account at that service: search it with record_search")
+            mx_hosts = [str(m).split()[-1].rstrip(".").lower() for m in records.get("MX", []) if str(m).strip()]
+            spf = " ".join(str(t).lower() for t in records.get("TXT", []) if "v=spf1" in str(t).lower())
+            aws = cloud_tenant.aws_signals([str(c) for c in records.get("CNAME", [])], mx_hosts, spf, ns, [])
+            if aws.get("found"):
+                pivots["aws"] = aws
+            cloud = [h for h in (cloud_ranges.lookup(str(ip), wait=5.0)
+                                 for t in ("A", "AAAA") for ip in records.get(t, [])) if h]
+            if cloud:
+                pivots["cloud_hosting"] = cloud
             found = [ent._entity("domain", n, "doh", "nameserver") for n in ns]
             for mx in records.get("MX", []):
                 host = str(mx).split()[-1].rstrip(".") if str(mx).strip() else ""
@@ -557,6 +573,14 @@ class ActiveToolsMixin:
             if not verify_tls and data.get("certificate"):
                 warnings.append("TLS not verified (verify_tls=false): the certificate is reported as evidence, "
                                 "not trusted")
+            cert_sha1 = (data.get("certificate") or {}).get("sha1") if isinstance(data.get("certificate"), dict) else None
+            if cert_sha1:
+                from stealthops.enrichment.providers import abusech
+                hits, _err = abusech.sslbl_check([cert_sha1])
+                if hits:
+                    data["certificate"] = dict(data["certificate"], sslbl=hits[cert_sha1])
+                    warnings.append(f"the server certificate is on the abuse.ch SSL Blacklist: "
+                                    f"{hits[cert_sha1]['reason']} (listed {hits[cert_sha1]['listed']})")
             extra: dict[str, Any] = {}
             if resp.status_code >= 400:
                 extra["error_class"] = "http_error"

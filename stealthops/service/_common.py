@@ -57,7 +57,7 @@ _VT_BUDGET_HINT = ("StealthOps' VirusTotal budget defaults to the free public AP
 BODY_RETURN_LIMIT = 64 * 1024
 FETCH_TIMEOUT = (15, 45)
 MAX_REDIRECTS = 5
-HISTORY_PROVIDERS = ("dnsdb", "validin")
+HISTORY_PROVIDERS = ("dnsdb", "validin", "mnemonic")
 # A browser-like UA: the requests default is itself a fingerprint.
 FETCH_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0",
@@ -246,6 +246,7 @@ STABLE_METHODS = (
     "case_open", "case_close", "case_list", "case_show", "case_tag", "case_add", "export",
     "evidence_list", "evidence_get", "active_fetch", "asset_hash", "vt_download", "vt_file",
     "wayback_versions", "wayback_snapshot", "otx_pulse", "whois_history", "whois_history_bulk", "bazaar_file",
+    "ha_file",
 )
 def _read_user_env(names: set[str]) -> dict[str, str]:
     """User-level environment variables as stored now (Windows: HKCU\\Environment), so a long-running

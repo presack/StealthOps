@@ -20,11 +20,14 @@ from ._shared import classify_target, short_http_error
 THREATFOX = "https://threatfox-api.abuse.ch/api/v1/"
 URLHAUS = "https://urlhaus-api.abuse.ch/v1"
 FEODO = "https://feodotracker.abuse.ch/downloads/ipblocklist.json"
+SSLBL = "https://sslbl.abuse.ch/blacklist/sslblacklist.csv"   # keyless; the JA3 and IP lists are retired
+YARAIFY = "https://yaraify-api.abuse.ch/api/v1/"
 BAZAAR = "https://mb-api.abuse.ch/api/v1/"
 TIMEOUT = (6, 25)
 LIST_CAP = 25
 FEED_TTL = 3 * 3600
 _feodo: dict[str, Any] = {}
+_sslbl: dict[str, Any] = {}
 _lock = threading.Lock()
 
 
@@ -276,3 +279,77 @@ def bazaar_info(file_hash: str, key: str) -> dict[str, Any]:
     if comments:
         out["comments"] = comments
     return out
+
+
+def _sslbl_table() -> tuple[dict[str, dict[str, str]], str]:
+    """SSLBL SHA-1 certificate blacklist {sha1: {listed, reason}} (memory, FEED_TTL)."""
+    with _lock:
+        if _sslbl.get("rows") is not None and time.time() - _sslbl.get("at", 0) < FEED_TTL:
+            return _sslbl["rows"], ""
+    try:
+        response = requests.get(SSLBL, timeout=TIMEOUT)
+    except Exception as exc:
+        return {}, f"sslbl: {str(exc)[:160]}"
+    if response.status_code >= 400:
+        return {}, f"sslbl: {short_http_error(response)}"
+    rows: dict[str, dict[str, str]] = {}
+    for line in response.text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(",", 2)
+        if len(parts) == 3 and len(parts[1].strip()) == 40:
+            rows[parts[1].strip().lower()] = {"listed": parts[0].strip(), "reason": parts[2].strip()}
+    if not rows:
+        return {}, "sslbl: empty or unexpected list"
+    with _lock:
+        _sslbl.update(rows=rows, at=time.time())
+    return rows, ""
+
+
+def sslbl_check(sha1s: list[str]) -> tuple[dict[str, dict[str, str]], str]:
+    """Which certificate SHA-1 fingerprints are on the abuse.ch SSL Blacklist (botnet C2 certs).
+    Keyless; downloads the list once per FEED_TTL.  Returns ({sha1: {listed, reason, link}}, error)."""
+    wanted = {str(h).strip().lower().replace(":", "") for h in sha1s or [] if h}
+    wanted = {h for h in wanted if len(h) == 40}
+    if not wanted:
+        return {}, ""
+    table, error = _sslbl_table()
+    hits = {h: dict(table[h], link=f"https://sslbl.abuse.ch/ssl-certificates/sha1/{h}/") for h in wanted if h in table}
+    return hits, error
+
+
+def yaraify_info(file_hash: str, key: str) -> dict[str, Any]:
+    """YARAify lookup_hash: YARA rules (public rule sets) and ClamAV signatures that matched the file
+    across its scan tasks.  {found, first_seen, rules, clamav, tasks} or {found: False} or {error}."""
+    body, error = _post(YARAIFY, key, json={"query": "lookup_hash", "search_term": file_hash})
+    if error:
+        return {"source": "yaraify", "error": f"yaraify: {error}"}
+    status = str(body.get("query_status") or "")
+    if status in ("no_results", "hash_not_found", "not_found"):
+        return {"source": "yaraify", "found": False}
+    data = body.get("data")
+    if status != "ok" or not isinstance(data, dict):
+        return {"source": "yaraify", "error": f"yaraify: {status or 'unexpected_response'}"}
+    meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    rules: dict[str, dict[str, Any]] = {}
+    clamav: list[str] = []
+    tasks = [t for t in data.get("tasks") or [] if isinstance(t, dict)]
+    for task in tasks:
+        for r in task.get("static_results") or []:
+            if not isinstance(r, dict) or not r.get("rule_name"):
+                continue
+            name = str(r["rule_name"])[:120]
+            item = rules.setdefault(name, {"rule": name})
+            for k in ("author", "description", "reference"):
+                if r.get(k) and k not in item:
+                    item[k] = str(r[k])[:300]
+            if r.get("yarahub_uuid"):
+                item["yarahub_link"] = f"https://yaraify.abuse.ch/yarahub/rule/{r['yarahub_uuid']}/"
+        for c in task.get("clamav_results") or []:
+            if c and str(c) not in clamav:
+                clamav.append(str(c)[:120])
+    out = {"source": "yaraify", "found": True, "first_seen": meta.get("first_seen"),
+           "last_seen": meta.get("last_seen"), "sightings": meta.get("sightings"),
+           "rules": list(rules.values())[:40], "rule_count": len(rules), "clamav": clamav[:20],
+           "tasks": len(tasks), "link": f"https://yaraify.abuse.ch/sample/{meta.get('sha256_hash') or file_hash}/"}
+    return {k: v for k, v in out.items() if v not in (None, "", [])}

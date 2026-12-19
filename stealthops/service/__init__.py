@@ -638,6 +638,14 @@ class StealthService(
                           skipped=skipped, cap=limit, offset=offset, defang=defang, noise=noise_block)
             if popularity is not None:
                 common["popularity"] = popularity
+            if target_type == "ip" and not offset:
+                from stealthops import cloud_ranges
+                hit = cloud_ranges.lookup(clean, wait=5.0)
+                if hit:
+                    common["cloud"] = hit
+                    if not hit.get("cdn"):
+                        warnings.append(f"cloud-hosted ({cloud_ranges.match_label(hit)}): cloud IPs are re-used "
+                                        "by successive tenants; weigh names and history by date")
             if offset:
                 # Later pages: entities only.  Provider data came with offset=0
                 # (and the providers were served from cache, so this cost nothing).
@@ -668,7 +676,8 @@ class StealthService(
         query only those types (one query each) and filters entities.  subdomain_limit = rows per
         subdomain query (default DNSDB_SUBDOMAIN_LIMIT or 60, up to 10000).  A query that timed
         out twice leaves a top-level "partial" warning.  limit/offset page entities."""
-        selection = providers or ["dnsdb"]
+        default = not providers
+        selection = providers or (["dnsdb"] if self.manager._keys.get("dnsdb") else ["mnemonic"])
         types = [t.strip().upper() for t in str(rrtype or "").replace(";", ",").split(",") if t.strip()]
         if scope not in ("both", "name", "subdomains"):
             return self._envelope("dns_history", name, error="invalid_scope: use both, name or subdomains")
@@ -684,6 +693,19 @@ class StealthService(
         result = self.lookup(name, selection, defang=defang, offset=offset, limit=limit, fresh=fresh,
                              _tool="dns_history", _allowed=HISTORY_PROVIDERS,
                              _options={"dnsdb": options} if options else None)
+        dnsdb_entry = (result.get("results") or {}).get("dnsdb") or {}
+        if default and selection == ["dnsdb"] and dnsdb_entry.get("error") and not offset:
+            # DNSDB failed (timeout, outage, budget): answer from Mnemonic instead of nothing.
+            backup = self.lookup(name, ["mnemonic"], defang=defang, offset=offset, limit=limit, fresh=fresh,
+                                 _tool="dns_history", _allowed=HISTORY_PROVIDERS)
+            if not backup.get("error"):
+                backup.setdefault("results", {})["dnsdb"] = dnsdb_entry
+                backup.setdefault("warnings", []).insert(
+                    0, f"dnsdb failed ({dnsdb_entry.get('error')}): Mnemonic passive DNS used instead")
+                result = backup
+        elif selection == ["mnemonic"] and default:
+            result.setdefault("warnings", []).append(
+                "no DNSDB key: Mnemonic passive DNS used (free, smaller coverage, anonymous quota)")
         dnsdb_data = ((result.get("results") or {}).get("dnsdb") or {}).get("data") or {}
         if isinstance(dnsdb_data, dict) and dnsdb_data.get("target_type") != "ip":
             dropped = dict(dnsdb_data.get("dropped_rrtypes") or {})

@@ -81,6 +81,9 @@ class EnrichmentRenderer:
             ("abusech", "threatfox_iocs"): ["first_seen", "ioc", "threat_type", "malware", "confidence"],
             ("abusech", "urlhaus_urls"): ["added", "status", "threat", "url"],
             ("abusech", "urlhaus_payloads"): ["first_seen", "file_type", "signature", "sha256"],
+            ("mnemonic", "records"): ["last_seen", "first_seen", "rrtype", "query", "answer", "count"],
+            ("torproject", "relays"): ["nickname", "flags", "first_seen", "last_seen", "as_name", "contact"],
+            ("hybridanalysis", "samples"): ["analysed", "verdict", "threat_score", "family", "name", "sha256"],
             ("validin", "history"): ["type", "value", "first_seen", "last_seen"],
             ("validin", "resolved_domains"): ["type", "value", "first_seen", "last_seen"],
             ("validin", "pivots"): ["type", "value", "first_seen", "last_seen"],
@@ -162,7 +165,7 @@ class EnrichmentRenderer:
             "virustotal": "91", "abuseipdb": "31;103", "greynoise": "30;107", "censys": "96",
             "shodan": "94", "spur": "95", "mxtoolbox": "92", "viewdns": "93",
             "dnsdb": "96;44", "dnsdumpster": "36", "securitytrails": "34;103",
-            "spamhaus": "97;41", "ripestat": "36;44", "peeringdb": "94;47", "abusech": "91;47", "wayback": "33", "crtsh": "32", "validin": "35;107",
+            "spamhaus": "97;41", "ripestat": "36;44", "peeringdb": "94;47", "abusech": "91;47", "hybridanalysis": "91;100", "mnemonic": "36;100", "torproject": "35;100", "wayback": "33", "crtsh": "32", "validin": "35;107",
         }
         return _c(True, f"[{name}]", palette.get(name, "97"))
 

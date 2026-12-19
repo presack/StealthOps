@@ -1,13 +1,13 @@
 # StealthOps
 
-Privacy-hardened OSINT and infrastructure research. DNS, WHOIS/RDAP, MX, HTTP headers, Microsoft 365 / Google Workspace tenant discovery and 21 threat-intel providers, plus pivots (reverse NS/MX/WHOIS, TXT tokens, certificate transparency, Shodan, urlscan), a local case store, and an MCP server for AI assistants. Tor is used exactly where it hides you from the target.
+Privacy-hardened OSINT and infrastructure research. DNS, WHOIS/RDAP, MX, HTTP headers, Microsoft 365 / Google Workspace tenant discovery, cloud hosting attribution and 24 threat-intel providers, plus pivots (reverse NS/MX/WHOIS, TXT tokens, certificate transparency, Shodan, urlscan), a local case store, and an MCP server for AI assistants. Tor is used exactly where it hides you from the target.
 
 ![Web dashboard](assets/screenshot-web-result.png)
 
 **What you get**
 
 - **One lookup, everything free first:** DNS (always DNS-over-HTTPS), RDAP/WHOIS, network WHOIS, cloud tenant, Tranco popularity, and a **Context** section that warns when a result means less than it seems (popular site, CDN or shared hosting, known noise, wildcard DNS, benign scanners).
-- **Enrichment on demand** from 21 providers, with shared per-provider budgets so a loop or a bulk run can't burn a free tier.
+- **Enrichment on demand** from 24 providers, with shared per-provider budgets so a loop or a bulk run can't burn a free tier.
 - **Pivots** from what you found to what else the actor runs: domains on the same nameservers or MX, the same verification token, certificate names, Shodan history and searches, stored urlscan scans.
 - **Cases:** open a case and every result's indicators are collected with tiers (pivot, detect, review, context); export to JSON/CSV, defanged.
 - **Privacy by default:** only the step that contacts the target goes through Tor (stealth mode); **passive-only** keeps every request off infrastructure the target controls; keys never appear in output.
@@ -58,7 +58,7 @@ claude
 > I want to investigate example.com
 ```
 
-On the first run Claude checks that the StealthOps MCP server is connected (if not, it offers `claude mcp add -s user stealthops -- stealthops mcp --allow-active`, or use the console's `mcp setup`), reports the version, Tor status and which provider keys are set, and tells you once which missing keys would help most and where to get them. Start with the free ones: **VirusTotal** (detections, relations, historical WHOIS), **urlscan.io** (past page scans, page hashes, trackers) and **abuse.ch** (ThreatFox, URLhaus, MalwareBazaar). Much still works with no key at all: DNS, RDAP, certificate transparency, RIPEstat, Spamhaus DROP, PeeringDB, Wayback, tenant discovery.
+On the first run Claude checks that the StealthOps MCP server is connected (if not, it offers `claude mcp add -s user stealthops -- stealthops mcp --allow-active`, or use the console's `mcp setup`), reports the version, Tor status and which provider keys are set, and tells you once which missing keys would help most and where to get them. Start with the free ones: **VirusTotal** (detections, relations, historical WHOIS), **urlscan.io** (past page scans, page hashes, trackers) and **abuse.ch** (ThreatFox, URLhaus, MalwareBazaar). Much still works with no key at all: DNS, RDAP, certificate transparency, RIPEstat, Spamhaus DROP, PeeringDB, Wayback, Mnemonic passive DNS, Tor relay checks, tenant discovery and cloud hosting attribution.
 
 **Keys never go into the chat.** Set them yourself in a terminal with `stealthops --configure-keys` or `stealthops --set-key <provider> <key>`; the MCP server picks them up on the next call, no restart needed.
 
@@ -181,12 +181,16 @@ mcp [setup|test|remove]       MCP server for Claude: registration and flags, gui
 
 ---
 
-### Cloud tenant discovery (Microsoft 365 / Google Workspace)
+### Cloud tenant discovery and cloud hosting (Microsoft 365, Google Workspace, AWS)
 
 Every domain or URL query includes a **Cloud tenant** section — free, no API key, routed through Tor in strict mode:
 
 - **Microsoft 365 / Entra ID** — tenant ID, organization name, initial `*.onmicrosoft.com` domain (from DKIM), Managed vs Federated sign-in and the federated identity provider host (ADFS, Okta, Ping…), and cloud (Commercial, GCC, GCC High, DoD, China).
 - **Google Workspace** — detected from MX and SPF; `google-site-verification` tokens are listed as pivot values.
+- **AWS** — from DNS only (AWS has no public endpoint that names an account): the `_amazonses` SES verification token (the same token on several domains means one AWS account), SES sending (SPF) and receiving (MX, with region), Route 53 name servers, and AWS services behind CNAMEs (load balancers, CloudFront, S3, API Gateway, Amplify, Elastic Beanstalk, App Runner, Cognito, Lambda URLs, EC2 names), with the region where the name carries it.
+- **Verification tokens** — every service verification TXT value (Meta, Apple, Atlassian, DocuSign, Adobe, Zoom, Stripe, ...): the same value on another domain means the same account at that service (`record search` finds them).
+
+Every query with an IP (an IP target, or a domain's addresses) also gets a **Cloud hosting** line: which cloud or CDN range holds the IP, with service and region (for example `AWS EC2 eu-west-1`, `AWS CloudFront [CDN]`, `Google Cloud`, `Oracle Cloud OCI us-phoenix-1`, `Cloudflare`, `Fastly`). The ranges come from the providers' own published lists, downloaded once a day into the key folder and matched locally (Azure publishes its list only through a weekly download page and is not included). Cloud IPs are re-used by successive customers, so weigh names seen on them by date.
 
 It is not gated on M365-looking DNS, so tenants behind third-party mail gateways (Proofpoint, Mimecast) are still found. Consumer domains (gmail.com, outlook.com) are labeled as consumer accounts, not organization tenants. Subdomains fall back to the parent domain's tenant.
 
@@ -228,7 +232,7 @@ stealthops --update
 stealthops --web
 ```
 
-Opens at `http://127.0.0.1:5000`. Enrichment defaults to **All applicable providers** (every provider with a key that supports the indicator: IP, domain, URL or ASN); untick it to choose providers. The free providers (crt.sh, ipinfo, PeeringDB, RIPEstat, Spamhaus, Wayback) run on every query either way. ASN queries show the RDAP autnum record; a failed header fetch has a **Retry** link; provider report pages (urlscan results, VirusTotal, crt.sh certificates, ...) are links, while URLs that are themselves indicators are never made clickable. Switch between Public / Stealth / Strict routing, tick **Passive only** to keep every request off target-controlled infrastructure, and download PDF reports — all from the browser. Results show the same Context panel as the console. Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
+Opens at `http://127.0.0.1:5000`. Enrichment defaults to **All applicable providers** (every provider with a key that supports the indicator: IP, domain, URL or ASN); untick it to choose providers. The free providers (crt.sh, ipinfo, PeeringDB, RIPEstat, Spamhaus, Tor relays, Wayback) run on every query either way. ASN queries show the RDAP autnum record; a failed header fetch has a **Retry** link; provider report pages (urlscan results, VirusTotal, crt.sh certificates, ...) are links, while URLs that are themselves indicators are never made clickable. Switch between Public / Stealth / Strict routing, tick **Passive only** to keep every request off target-controlled infrastructure, and download PDF reports — all from the browser. Results show the same Context panel as the console. Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
 
 ![Web dashboard home](assets/screenshot-web.png)
 
@@ -265,7 +269,7 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 
 ## Enrichment providers
 
-21 providers. Run `stealthops --configure-keys` to enter keys interactively, or use `set-key` in console mode.
+24 providers. Run `stealthops --configure-keys` to enter keys interactively, or use `set-key` in console mode.
 
 | Provider | Alias | Targets | Key required |
 |---|---|---|---|
@@ -287,6 +291,9 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 | RIPEstat | `rs` | IP · ASN | No (free; for IPs: registration, route objects, origin-AS history, RIR transfers, RPKI status, RIPE object history, GeoLite country, possible-leased-space flag; for ASNs: upstream/downstream neighbours and transfers) |
 | PeeringDB | `pdb` | ASN | No (free; network type, exchanges, data centres, organisation; optional `PEERINGDB_API_KEY` lifts the anonymous rate limit) |
 | abuse.ch (ThreatFox, URLhaus, Feodo) | `ach` | IP · Domain · URL | Yes (free key: `ABUSECH_API_KEY`) |
+| Hybrid Analysis | `ha` | IP · Domain · URL | Yes (free key: `HYBRIDANALYSIS_API_KEY`; sandbox samples that contacted the domain or IP. `ha <hash>` / `ha_file`: the sample's report) |
+| Mnemonic passive DNS | `mn` | IP · Domain · URL | No (free, small anonymous quota; runs in "all" only when DNSDB has no key, and is the `dns_history` fallback; optional `MNEMONIC_API_KEY`) |
+| Tor relays | `tr` | IP | No (free; Tor exit list + relays of the last week from Onionoo, matched locally; relay details on a match) |
 | Wayback Machine | `wb` / `ar` | Domain | No (free) |
 | crt.sh (certificate transparency) | `crt` | Domain · URL | No (free; slow, sometimes overloaded: errors are never cached) |
 | Validin | `vl` | IP · Domain | Yes — on-demand only, personal mode only |
@@ -416,7 +423,8 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 | `evidence_list` / `evidence_get` | List and read records in the local evidence store (URL, time, Tor exit, headers, flags, hashes); text bodies only, capped; binary returns its hash | none (local files) |
 | `vt_relations` | VirusTotal relationships: for a domain/IP, files that contact it, were downloaded from it or contain it; for a file hash, contacted domains/IPs/URLs, download URLs, parent and dropped files (premium key); passive DNS `resolutions` / `subdomains` on request. Paged with a cursor | VirusTotal only |
 | `vt_file` | VirusTotal file report for an MD5/SHA-1/SHA-256: detections, names, submission dates, imphash, signer, exiftool/installer metadata, hosts named in that metadata. `behaviour=true`: sandbox summary (command lines, services, DNS, traffic, HTTP, registry keys, mutexes) and remote-access agent config (ScreenConnect, MeshCentral, TacticalRMM; enrollment secrets hashed); per-sandbox reports when the summary falls short or with `behaviour="full"` | VirusTotal only |
-| `bazaar_file` | MalwareBazaar (abuse.ch) report for an MD5/SHA-1/SHA-256: family, tags, first/last seen, delivery method, imphash/TLSH/ssdeep, code-signing certificates (with abuse.ch blocklist flag), YARA rules, vendor verdicts. Never downloads the sample | abuse.ch only (`ABUSECH_API_KEY`) |
+| `bazaar_file` | MalwareBazaar (abuse.ch) report for an MD5/SHA-1/SHA-256: family, tags, first/last seen, delivery method, imphash/TLSH/ssdeep, code-signing certificates (with abuse.ch blocklist flag), YARA rules, vendor verdicts, plus the YARAify rules and ClamAV signatures that matched (also for files MalwareBazaar doesn't hold). Never downloads the sample | abuse.ch only (`ABUSECH_API_KEY`) |
+| `ha_file` | Hybrid Analysis (Falcon Sandbox) report for a hash: verdict, family, threat score, AV share, related hashes, and the newest sandbox run's contacted domains and hosts, dropped files, MITRE ATT&CK techniques, signatures and command lines. Never submits | Hybrid Analysis only (`HYBRIDANALYSIS_API_KEY`) |
 | `vt_download` | *With `--allow-downloads` only.* Saves one sample from VirusTotal to the evidence folder (read-only, hash-verified, never returned or run); needs a key with download privileges | VirusTotal only |
 | `shodan_scan` / `shodan_scan_status` | *With `--allow-scans` only.* Asks Shodan to scan one public IP (or a domain's A records, at most 4 by default, CDN edges skipped) now. `dry_run` (the default over MCP) returns the IPs, credits needed and credits left without sending anything; the assistant is told to show that and ask first. One scan credit per IP; refused in passive-only mode; Shodan won't rescan an IP crawled in the last 24 hours. `shodan_scan_status` (free) reports SUBMITTING / QUEUE / PROCESSING / DONE and then the services Shodan reports (ports, products, titles, certificates, CVEs; banners from this scan marked `new_in_scan`) | **Shodan's scanners contact the target**; results become public in Shodan |
 | `active_fetch` | *With `--allow-active` only.* One GET through Tor: status, redirects, headers, title, body SHA-256, TLS certificate, asset URLs, analytics/ad IDs and contact handles found in the page, and flags for obfuscated inline scripts and `<noscript>` decoys. `follow_redirects: false` returns the first answer (a 30x and its `location`); `verify_tls: false` accepts a self-signed certificate (bare IPs) and reports it as evidence. Failures carry `error_class`: `tor_unavailable` (nothing sent), `connection_refused`, `timeout`, `tls_error`, `unreachable`; a 4xx/5xx answer comes back whole with `http_error`. Saves the body as evidence (below); `evidence_tag` groups a run's records for `evidence_list(tag=...)`; `new_circuit: true` sends the call on a one-off circuit (another exit); `route.exit_ip` says which exit | **the target, via Tor** |

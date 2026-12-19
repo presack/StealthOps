@@ -95,6 +95,13 @@ def cdn_for_ip(ip: str, asn: int | None = None, as_owner: str | None = None) -> 
         return None
     if any(addr in net for net in _CLOUDFLARE_NETS):
         return "Cloudflare (published ranges)"
+    try:  # CloudFront / Fastly / Cloudflare from the downloaded range lists (never waits)
+        from stealthops import cloud_ranges
+        hit = cloud_ranges.lookup(ip)
+    except Exception:
+        hit = None
+    if hit and hit.get("cdn"):
+        return f"{hit['provider']}{' ' + hit['service'] if hit.get('service') else ''} (published ranges)"
     return None
 
 

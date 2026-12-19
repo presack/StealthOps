@@ -278,9 +278,17 @@ def svc_keyed(isolated_env, monkeypatch):  # noqa: ANN001
 @pytest.fixture(autouse=True)
 def _fresh_feed_caches() -> None:
     """Spamhaus DROP and Feodo lists are kept in memory per process: never across tests."""
+    from stealthops import cloud_ranges
     from stealthops.enrichment.providers import abusech, spamhaus
     spamhaus._feeds.clear()
     abusech._feodo.clear()
+    abusech._sslbl.clear()
+    from stealthops.enrichment.providers import torproject
+    torproject._feeds.clear()
+    # Cloud range lists: an empty in-memory set, so nothing downloads; tests that need ranges
+    # call cloud_ranges.load_entries() with synthetic prefixes.
+    cloud_ranges.reset()
+    cloud_ranges.load_entries({})
 
 
 @pytest.fixture(autouse=True)

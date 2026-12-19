@@ -286,6 +286,37 @@ analyst-reviewed submissions, so a hit is stronger than an OTX pulse count; a mi
 MalwareBazaar report next to `vt_file`: family, delivery method, similarity hashes (imphash,
 TLSH, ssdeep) to find siblings, and code-signing certificates (`cscb_listed` = on abuse.ch's
 blocklist of abused certificates); a signer thumbprint shared by two samples is a strong link.
+`bazaar_file` also returns `yaraify`: public YARA rules and ClamAV signatures that matched the
+file, even when MalwareBazaar doesn't hold it. A rule names a family or technique, never an
+operator. Server certificates are checked against the abuse.ch SSL Blacklist (botnet C2
+certificates by SHA-1): Shodan IP results list `certificates` and `sslbl_matches`, and
+`active_fetch` adds `certificate.sslbl` with a warning. A listed certificate is strong evidence
+that the service is (or was) C2.
+
+**Sandbox reports (Hybrid Analysis, free key).** `ha_file(hash)` reads the Falcon Sandbox report
+others already submitted (nothing is submitted): verdict, family, threat score, related parent and
+child hashes, and the newest run's contacted domains and hosts, dropped files, MITRE ATT&CK
+techniques and signatures. Contacted Windows/CA hosts are tagged `sandbox_background` and listed
+last. The reverse question goes through `lookup`: provider `hybridanalysis` lists samples whose
+sandbox run contacted a domain or IP (at most 50; popular names and shared IPs are contacted by
+many unrelated samples, so weigh the hits against the target's popularity and noise flags).
+
+**Cloud hosting and AWS.** IP results carry `cloud` (from the published AWS, Google Cloud, Oracle,
+Cloudflare and Fastly ranges): provider, service, region and prefix. `cdn: true` (CloudFront,
+Cloudflare, Fastly) means shared edge space: co-hosted names are not related. A cloud IP (EC2,
+Google Cloud, OCI) is re-used by successive customers: only names whose dates overlap the
+suspect activity belong to the same tenant, and the cloud provider is the recipient for a
+records request. For domains, `ns_lookup` with types CNAME/MX/TXT/NS reports AWS signals (the
+service behind a CNAME with its region, SES, Route 53) and `verification_tokens`: the
+`_amazonses` token and the TXT verification values of Meta, Apple, Atlassian, DocuSign and others
+each identify one account at that service, so the same value on two domains is a strong link
+(`record_search`). Route 53 name servers are shared by many zones: weak alone.
+
+**Tor and free passive DNS.** Provider `torproject` (IPs) says whether an address is a Tor exit or
+relay (last week), with the relay's public metadata. A victim sign-in or operator access from a
+Tor exit says nothing about the person; the relay operator is not the user. Provider `mnemonic`
+(keyless passive DNS, smaller coverage than DNSDB) runs in `lookup` only when DNSDB has no key,
+and `dns_history` uses it when DNSDB is missing or fails; name it to add it as a second source.
 
 **Shodan.** `shodan_search` always gets the total (and facets such as `country:5,org:5`)
 from Shodan's free count endpoint first; a page of 100 results costs one query credit for

@@ -114,7 +114,34 @@ def run(target: str, key: str) -> dict[str, Any]:
             product = str(row.get("product") or row.get("devicetype") or "unknown")
             service_preview.append(f"{port}/{transport} {product}")
     open_port_count = len(ports) if isinstance(ports, list) else 0
+    certificates: list[dict[str, Any]] = []
+    for row in data_rows if isinstance(data_rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        b = banner(row)
+        if b.get("cert_sha1") and all(c["sha1"] != b["cert_sha1"] for c in certificates):
+            certificates.append({k: v for k, v in {"port": b.get("port"), "sha1": b["cert_sha1"],
+                                                   "sha256": b.get("cert_sha256"), "cn": b.get("cert_cn"),
+                                                   "issuer": b.get("cert_issuer")}.items() if v not in (None, "")})
+    sslbl_matches: list[dict[str, Any]] = []
+    sslbl_error = ""
+    if certificates:
+        from stealthops.enrichment.providers import abusech  # keyless SSL Blacklist (C2 certificates)
+        hits, sslbl_error = abusech.sslbl_check([c["sha1"] for c in certificates])
+        for c in certificates:
+            if c["sha1"] in hits:
+                c["sslbl"] = hits[c["sha1"]]
+                sslbl_matches.append({"port": c.get("port"), "sha1": c["sha1"], **hits[c["sha1"]]})
+    extra: dict[str, Any] = {}
+    if certificates:
+        extra["certificates"] = certificates[:10]
+    if sslbl_matches:
+        extra["sslbl_matches"] = sslbl_matches
+        extra["risk"] = "high"
+    if sslbl_error:
+        extra["sslbl_error"] = f"partial: {sslbl_error}"
     return {
+        **extra,
         "source": "shodan",
         "target_type": target_type,
         "ip_str": payload.get("ip_str"),
@@ -393,6 +420,7 @@ def banner(b: dict[str, Any]) -> dict[str, Any]:
         "headers_hash": http.get("headers_hash"), "dom_hash": http.get("dom_hash"),
         "favicon_hash": favicon.get("hash"), "jarm": ssl.get("jarm"),
         "cert_sha256": ((cert.get("fingerprint") or {}).get("sha256") if isinstance(cert.get("fingerprint"), dict) else None),
+        "cert_sha1": ((cert.get("fingerprint") or {}).get("sha1") if isinstance(cert.get("fingerprint"), dict) else None),
         "cert_cn": ((cert.get("subject") or {}).get("CN") if isinstance(cert.get("subject"), dict) else None),
         "cert_issuer": ((cert.get("issuer") or {}).get("O") or (cert.get("issuer") or {}).get("CN")
                         if isinstance(cert.get("issuer"), dict) else None),

@@ -326,6 +326,22 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
             t_rows.append(("Google Workspace", "No signals", "text-slate-400"))
         if t_g.get("site_verification"):
             t_rows.append(("Google site verification", ", ".join(str(v) for v in t_g["site_verification"]), "font-mono text-xs"))
+        t_aws = tenant_data.get("aws") or {}
+        if t_aws.get("found"):
+            t_rows.append(("AWS", ", ".join(t_aws.get("regions") or []) or "Signals found", "text-emerald-300"))
+            for item in t_aws.get("services") or []:
+                where = f" ({item['region']})" if item.get("region") else ""
+                t_rows.append((f"AWS {item.get('service')}", f"{item.get('host')}{where}", "font-mono text-xs"))
+            if t_aws.get("ses_verification"):
+                t_rows.append(("SES verification", ", ".join(str(v) for v in t_aws["ses_verification"]), "font-mono text-xs"))
+            other = [x for x in t_aws.get("dns_signals") or [] if not str(x).startswith(("CNAME", "TXT _amazonses"))]
+            if other:
+                t_rows.append(("AWS DNS signals", "; ".join(str(v) for v in other), "text-slate-300"))
+        elif "aws" in tenant_data:
+            t_rows.append(("AWS", "No DNS signals", "text-slate-400"))
+        for tok in [t for t in tenant_data.get("verification_tokens") or []
+                    if t.get("service") not in ("Google", "Microsoft 365")][:15]:
+            t_rows.append((f"{tok.get('service')} token", str(tok.get("record")), "font-mono text-xs"))
         t_body = "".join(
             "<tr>"
             f"<td class='py-1 pr-3 text-slate-400 align-top whitespace-nowrap'>{html.escape(label)}</td>"
@@ -337,6 +353,30 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
             "<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>"
             "<h3 class='font-semibold mb-2' title='login.microsoftonline.com + DNS'>Cloud tenant</h3>"
             f"<table class='text-sm w-full'><tbody>{t_body}</tbody></table>"
+            "</section>"
+        )
+
+    cloud_section_html = ""
+    cloud_data = results.get("cloud_hosting")
+    if isinstance(cloud_data, dict) and cloud_data.get("checked"):
+        from stealthops.cloud_ranges import match_label as _cloud_label
+        c_rows = [(str(m.get("ip")), _cloud_label(m), "text-emerald-300" if not m.get("cdn") else "text-amber-300")
+                  for m in cloud_data.get("matches") or []]
+        if cloud_data.get("unmatched"):
+            c_rows.append(("Not in cloud ranges", ", ".join(str(v) for v in cloud_data["unmatched"][:10]), "text-slate-400"))
+        if cloud_data.get("status") == "loading" and not cloud_data.get("matches"):
+            c_rows.append(("Status", "Range lists still downloading: refresh in a moment", "text-slate-400"))
+        c_body = "".join(
+            "<tr>"
+            f"<td class='py-1 pr-3 text-slate-400 align-top whitespace-nowrap font-mono'>{html.escape(label)}</td>"
+            f"<td class='py-1 break-all {css}'>{html.escape(value)}</td>"
+            "</tr>"
+            for label, value, css in c_rows
+        )
+        cloud_section_html = (
+            "<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>"
+            "<h3 class='font-semibold mb-2' title='Published AWS / Google Cloud / Oracle / Cloudflare / Fastly IP ranges'>Cloud hosting</h3>"
+            f"<table class='text-sm w-full'><tbody>{c_body}</tbody></table>"
             "</section>"
         )
 
@@ -446,6 +486,9 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                 ("abusech", "threatfox_iocs"): ["first_seen", "ioc", "threat_type", "malware", "confidence", "link"],
                 ("abusech", "urlhaus_urls"): ["added", "status", "threat", "url", "link"],
                 ("abusech", "urlhaus_payloads"): ["first_seen", "file_type", "signature", "sha256"],
+                ("mnemonic", "records"): ["last_seen", "first_seen", "rrtype", "query", "answer", "count"],
+                ("torproject", "relays"): ["nickname", "flags", "first_seen", "last_seen", "as_name", "contact", "link"],
+                ("hybridanalysis", "samples"): ["analysed", "verdict", "threat_score", "family", "name", "sha256", "link"],
                 ("wayback", "urls"): ["first_seen", "status", "mimetype", "url"],
                 ("crtsh", "ct_names"): ["name", "first_seen", "last_seen", "certificates", "issuers", "cert"],
                 ("crtsh", "ct_co_certificate_names"): ["name", "shared_cert_names", "first_seen", "last_seen", "issuers"],
@@ -851,6 +894,7 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
   </table>
 </section>
 {tenant_section_html}
+{cloud_section_html}
 <section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>
   <h3 class='font-semibold mb-2' title='{http_cmd}'>HTTP Headers</h3>
   <table class='text-sm w-full'>
@@ -911,7 +955,8 @@ def _render_login(error: str = "") -> str:
 
 def free_providers() -> list[str]:
     """Keyless providers that run on every web query (they cost nothing and need no account)."""
-    return [n for n, spec in sorted(PROVIDER_SPECS.items()) if not spec.env_vars and not spec.opt_in]
+    return [n for n, spec in sorted(PROVIDER_SPECS.items())
+            if not spec.env_vars and not spec.opt_in and not spec.fallback_for]
 
 
 @dataclass

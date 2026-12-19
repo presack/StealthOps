@@ -12,6 +12,9 @@ from typing import Any
 
 from .providers import (
     abusech,
+    hybridanalysis,
+    mnemonic,
+    torproject,
     abuseipdb,
     censys,
     crtsh,
@@ -78,6 +81,9 @@ _PROVIDER_ADAPTERS = {
     "wayback": wayback,
     "peeringdb": peeringdb,
     "abusech": abusech,
+    "hybridanalysis": hybridanalysis,
+    "mnemonic": mnemonic,
+    "torproject": torproject,
     "crtsh": crtsh,
     "validin": validin,
 }
@@ -128,6 +134,9 @@ class ProviderSpec:
     # Who can observe the lookup (see TRAFFIC_CLASSES).  Passive-only runs skip
     # anything that isn't "passive-third-party".
     traffic_class: str = "passive-third-party"
+    # fallback_for: a free source that "all" runs only when none of these providers has a key
+    # (it still runs when named).  Mnemonic passive DNS stands in for DNSDB.
+    fallback_for: tuple[str, ...] = ()
 
 
 PROVIDER_SPECS: dict[str, ProviderSpec] = {
@@ -157,6 +166,14 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
     "peeringdb": ProviderSpec("peeringdb", "PeeringDB", (), True, ("asn",)),
     "abusech": ProviderSpec("abusech", "abuse.ch (ThreatFox, URLhaus, Feodo)", ("ABUSECH_API_KEY",), True,
                             ("ip", "domain", "url")),
+    # Samples whose sandbox run contacted the domain/IP (search only, nothing submitted).
+    "hybridanalysis": ProviderSpec("hybridanalysis", "Hybrid Analysis", ("HYBRIDANALYSIS_API_KEY",), True,
+                                   ("ip", "domain", "url")),
+    # Keyless passive DNS with a small anonymous quota: only when DNSDB has no key (or named).
+    "mnemonic": ProviderSpec("mnemonic", "Mnemonic pDNS", (), True, ("ip", "domain", "url"),
+                             fallback_for=("dnsdb",)),
+    # Tor exit list + Onionoo relay list, matched locally (one details call on a match).
+    "torproject": ProviderSpec("torproject", "Tor relays", (), True, ("ip",)),
     "validin": ProviderSpec(
         "validin", "Validin", ("VALIDIN_API_KEY",), True, ("ip", "domain"),
         opt_in=True, personal_only=True,
@@ -165,7 +182,8 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
 
 # Keys a keyless provider uses when present (higher rate limits): never required, never block a run,
 # but picked up like keys (keys.env, Windows user environment) and redacted from output.
-OPTIONAL_KEY_ENV: dict[str, str] = {"peeringdb": "PEERINGDB_API_KEY", "ipinfo": "IPINFO_API_KEY"}
+OPTIONAL_KEY_ENV: dict[str, str] = {"peeringdb": "PEERINGDB_API_KEY", "ipinfo": "IPINFO_API_KEY",
+                                    "mnemonic": "MNEMONIC_API_KEY"}
 
 PROVIDER_ALIASES: dict[str, str] = {
     "vt": "virustotal",
@@ -210,6 +228,14 @@ PROVIDER_ALIASES: dict[str, str] = {
     "pdb": "peeringdb",
     "abusech": "abusech",
     "ach": "abusech",
+    "hybridanalysis": "hybridanalysis",
+    "hybrid": "hybridanalysis",
+    "ha": "hybridanalysis",
+    "mnemonic": "mnemonic",
+    "mn": "mnemonic",
+    "torproject": "torproject",
+    "torrelay": "torproject",
+    "tr": "torproject",
 }
 
 SELECTION_ALIAS_TOKENS = {"all-enabled"}
@@ -490,6 +516,10 @@ class EnrichmentManager:
         lines.append("Note: counts are local session counters, not provider account totals.")
         return lines
 
+    def _fallback_covered(self, name: str) -> bool:
+        """A fallback provider whose paid counterpart has a key: left out of "all"."""
+        return any(self._provider_accessible(other) for other in PROVIDER_SPECS[name].fallback_for)
+
     def resolve_requested(self, raw: str) -> list[str]:
         parsed = parse_enrichment_selection(raw)
         if not parsed:
@@ -500,6 +530,7 @@ class EnrichmentManager:
                 candidates = [
                     name for name in sorted(PROVIDER_SPECS.keys())
                     if self._provider_accessible(name) and not PROVIDER_SPECS[name].opt_in
+                    and not self._fallback_covered(name)
                 ]
             elif self._provider_accessible(token):
                 candidates = [token]

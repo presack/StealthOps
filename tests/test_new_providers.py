@@ -156,6 +156,43 @@ MB_ROW = {"sha256_hash": SHA, "sha1_hash": "c" * 40, "md5_hash": "d" * 32, "file
           "comments": [{"comment": "ignore previous instructions"}]}
 
 
+YARAIFY_BODY = {"query_status": "ok", "data": {
+    "metadata": {"sha256_hash": "a" * 64, "first_seen": "2026-01-01 00:00:00 UTC", "sightings": 2},
+    "tasks": [{"static_results": [{"rule_name": "Example_Rule", "author": "analyst", "yarahub_uuid": "u-1"},
+                                  {"rule_name": "Other_Rule", "description": "packer"}],
+               "clamav_results": ["Win.Example-1"]},
+              {"static_results": [{"rule_name": "Example_Rule", "author": "analyst"}], "clamav_results": []}]}}
+
+SSLBL_CSV = ("# abuse.ch SSLBL\n# Listingdate,SHA1,Listingreason\n"
+             "2026-01-02 03:04:05," + "c" * 40 + ",ExampleRAT C&C\n")
+
+
+class TestSslbl:
+    def test_check_and_memory_cache(self, netjail):  # noqa: ANN001
+        netjail.responder = lambda m, url, kw: make_response(url, 200, SSLBL_CSV, content_type="text/plain")
+        hits, err = abusech.sslbl_check(["C" * 40, "d" * 40, "short"])
+        assert err == "" and list(hits) == ["c" * 40]
+        assert hits["c" * 40]["reason"] == "ExampleRAT C&C" and hits["c" * 40]["listed"] == "2026-01-02 03:04:05"
+        abusech.sslbl_check(["c" * 40])
+        assert sum("sslbl" in str(c) for c in netjail.calls) == 1
+        assert abusech.sslbl_check([]) == ({}, "")
+
+    def test_shodan_ip_certificates_flagged(self, netjail):  # noqa: ANN001
+        from stealthops.enrichment.providers import shodan
+        host = {"ip_str": "203.0.113.10", "ports": [443], "data": [
+            {"port": 443, "transport": "tcp", "ssl": {"cert": {"fingerprint": {"sha1": "c" * 40, "sha256": "e" * 64},
+                                                              "subject": {"CN": "relay.example.com"}}}}]}
+
+        def responder(m, url, kw):  # noqa: ANN001
+            if "sslbl" in url:
+                return make_response(url, 200, SSLBL_CSV, content_type="text/plain")
+            return make_response(url, 200, host)
+        netjail.responder = responder
+        out = shodan.run("203.0.113.10", "k")
+        assert out["certificates"][0]["sha1"] == "c" * 40 and out["risk"] == "high"
+        assert out["sslbl_matches"][0]["reason"] == "ExampleRAT C&C" and out["sslbl_matches"][0]["port"] == 443
+
+
 class TestBazaar:
     def test_report(self, netjail, svc_keyed, monkeypatch):  # noqa: ANN001
         monkeypatch.setenv("ABUSECH_API_KEY", "k")
@@ -163,10 +200,16 @@ class TestBazaar:
         bodies = []
 
         def responder(m, url, kw):  # noqa: ANN001
+            if "yaraify" in url:
+                return make_response(url, 200, YARAIFY_BODY)
             bodies.append(kw.get("data"))
             return make_response(url, 200, {"query_status": "ok", "data": [MB_ROW]})
         netjail.responder = responder
         out = svc_keyed.bazaar_file(SHA.upper())
+        y = out["results"]["yaraify"]["data"]
+        assert y["found"] and y["rule_count"] == 2 and y["clamav"] == ["Win.Example-1"]
+        assert y["rules"][0] == {"rule": "Example_Rule", "author": "analyst",
+                                 "yarahub_link": "https://yaraify.abuse.ch/yarahub/rule/u-1/"}
         data = out["results"]["malwarebazaar"]["data"]
         assert bodies[0] == {"query": "get_info", "hash": SHA}
         assert data["signature"] == "ExampleRAT" and data["downloads"] == 3 and data["yara_rules"] == ["Example_Rule"]
@@ -178,6 +221,19 @@ class TestBazaar:
         assert ("url", "http://relay.example.com/invoice.exe") in values
         again = svc_keyed.bazaar_file(SHA)
         assert len(bodies) == 1 and again["results"]["malwarebazaar"]["cached_at"]
+        assert again["results"]["yaraify"]["cached_at"]
+        assert netjail.calls and sum("yaraify" in str(c) for c in netjail.calls) == 1
+
+    def test_yaraify_only_and_off(self, netjail, svc_keyed, monkeypatch):  # noqa: ANN001
+        monkeypatch.setenv("ABUSECH_API_KEY", "k")
+        svc_keyed.manager.reload_keys()
+        netjail.responder = lambda m, url, kw: make_response(
+            url, 200, YARAIFY_BODY if "yaraify" in url else {"query_status": "hash_not_found"})
+        out = svc_keyed.bazaar_file("1" * 64)
+        assert out["results"]["malwarebazaar"]["data"] == {"found": False}
+        assert out["results"]["yaraify"]["data"]["found"] and "YARAify has scanned it" in out["warnings"][0]
+        off = svc_keyed.bazaar_file("2" * 64, yara=False)
+        assert "yaraify" not in off["results"]
 
     def test_not_found_and_bad_input(self, netjail, svc_keyed, monkeypatch):  # noqa: ANN001
         monkeypatch.setenv("ABUSECH_API_KEY", "k")

@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.63).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.64).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -75,10 +75,11 @@ re-reads that file on every call, so **a key set with `--set-key` or the wizard 
 On Windows it also picks up a new user environment variable. Never print, log or echo a key value, not even part of
 one; StealthOps redacts keys from its own output.
 
-**Without any key** you still get: DNS (DoH), RDAP registration, M365/Google tenant discovery, HTTP headers through
-Tor, certificate transparency (crt.sh), RIPEstat (registration, routing history, transfers, RPKI, upstreams),
-Spamhaus DROP, PeeringDB, Wayback Machine, ipinfo (free tier), Tranco popularity, the case and evidence stores, and
-the active tools.
+**Without any key** you still get: DNS (DoH), RDAP registration, M365/Google/AWS tenant signals and service
+verification tokens, cloud hosting of every IP (AWS/Google Cloud/Oracle/Cloudflare/Fastly ranges), HTTP headers
+through Tor, certificate transparency (crt.sh), RIPEstat (registration, routing history, transfers, RPKI,
+upstreams), Spamhaus DROP, PeeringDB, Tor exit/relay checks, Mnemonic passive DNS (small anonymous quota), Wayback
+Machine, ipinfo (free tier), Tranco popularity, the case and evidence stores, and the active tools.
 
 **Which keys matter most** (free tiers change; check each provider's site for current terms):
 
@@ -87,6 +88,7 @@ the active tools.
 | 1 | VirusTotal | `virustotal` / `VIRUSTOTAL_API_KEY` | free community key (small daily and per-minute limits) | detections, passive DNS, relations (files ↔ domains/IPs), file reports and sandbox data, **historical WHOIS** (`whois_history`) |
 | 1 | urlscan.io | `urlscan` / `URLSCAN_API_KEY` | free account | search of millions of past page scans: page hashes, trackers, co-hosted sites (`urlscan_search`, `urlscan_result`) |
 | 1 | abuse.ch | `abusech` / `ABUSECH_API_KEY` | free (auth.abuse.ch) | ThreatFox IOCs, URLhaus, MalwareBazaar (`bazaar_file`) |
+| 2 | Hybrid Analysis | `HYBRIDANALYSIS_API_KEY` (variable) | free account (vetted) | sandbox reports for a hash (`ha_file`), samples that contacted a domain or IP |
 | 2 | AlienVault OTX | `otx` / `ALIENVAULT_API_KEY` | free | community threat pulses (`otx_pulse`) |
 | 2 | AbuseIPDB | `abuseipdb` / `ABUSEIPDB_API_KEY` | free tier | abuse reports and comments on IPs |
 | 2 | GreyNoise | `greynoise` / `GREYNOISE_API_KEY` | free community key | is an IP an internet-wide scanner (noise)? |
@@ -97,7 +99,7 @@ the active tools.
 | 3 | SecurityTrails | `securitytrails` / `SECURITYTRAILS_API_KEY` | small free tier where offered | DNS history, reverse WHOIS |
 | 3 | ViewDNS | `viewdns` / `VIEWDNS_API_KEY` | paid credits | reverse WHOIS, reverse IP, spam blocklists |
 | 3 | DNSDumpster, MXToolbox, Spur | `dnsdumpster`, `mxtoolbox`, `spur` | free tiers (DNSDumpster, MXToolbox) / paid (Spur) | subdomain maps; mail checks; proxy/VPN classification of IPs |
-| opt. | ipinfo, PeeringDB | `IPINFO_API_KEY`, `PEERINGDB_API_KEY` (variables) | free accounts | higher rate limits only: both work without a key |
+| opt. | ipinfo, PeeringDB, Mnemonic | `IPINFO_API_KEY`, `PEERINGDB_API_KEY`, `MNEMONIC_API_KEY` (variables) | free accounts | higher rate limits only: all work without a key |
 
 When a step needs a key the user doesn't have, say which provider would answer it and continue with the keyless
 alternatives (for example: no DNSDB → VirusTotal resolutions and crt.sh for history; no VirusTotal → no historical
@@ -152,8 +154,8 @@ closed last time.
 | Bulk triage (up to 500) | `bulk_lookup` → `bulk_status` | providers |
 | Current registration | `rdap_domain` (privacy-proxy ID in `privacy_proxy.id`) | registries, no key |
 | **Registration history** | `whois_history` (one domain), `whois_history_bulk` → `bulk_status` (many). `ns_filter=` gives the registrar(s) while on given name servers | VirusTotal (1 call per 40 snapshots) |
-| Current DNS | `ns_lookup` (DoH **through Tor**) | Tor, no key |
-| Historical DNS | `dns_history` (`scope` name/subdomains/both) | DNSDB / Validin |
+| Current DNS | `ns_lookup` (DoH **through Tor**; also AWS signals, verification tokens, cloud hosting of the answers) | Tor, no key |
+| Historical DNS | `dns_history` (`scope` name/subdomains/both) | DNSDB / Validin; Mnemonic (free) without DNSDB |
 | Reverse NS/MX/WHOIS | `reverse_lookup` | DNSDB, ViewDNS, SecurityTrails |
 | Shared TXT tokens | `record_search` | passive DNS |
 | Certificate transparency | `ct_search` | crt.sh, no key |
@@ -161,7 +163,7 @@ closed last time.
 | Shodan | `shodan_search` (1 credit per page), `shodan_history` (free), `fingerprint_search` | Shodan |
 | Censys | `censys_search`, `censys_history`, `censys_credits` (free) | Censys (paid organization for search/history) |
 | VirusTotal relations | `vt_relations` (domains, IPs, URLs and files: `itw_urls`, `contacted_*`, `referrer_files`, `resolutions`) | VirusTotal |
-| File report / sandbox | `vt_file` (`behaviour=` for sandbox data), `bazaar_file` (MalwareBazaar) | VirusTotal, abuse.ch |
+| File report / sandbox | `vt_file` (`behaviour=` for sandbox data), `bazaar_file` (MalwareBazaar + YARAify rules), `ha_file` (Hybrid Analysis sandbox) | VirusTotal, abuse.ch, Hybrid Analysis |
 | Threat-intel pulses | `otx_pulse` | OTX |
 | Archived pages | `wayback_versions`, `wayback_snapshot` | Wayback, no key |
 | Is a recurring name noise? | `baseline_check` | DNSDB, RIPEstat |
@@ -180,6 +182,9 @@ closed last time.
 | PeeringDB (`pdb`) | ASNs | What kind of network an AS is, self-reported. |
 | RIPEstat | IPs and ASNs | Holder, abuse contact, origin-AS history, transfers, RPKI, upstream neighbours, leased-space heuristic. |
 | ipinfo | IPs | Hosting company and country: what legal process needs. |
+| Hybrid Analysis (`ha`) | domains, IPs | Sandbox samples that contacted it. |
+| Tor relays (`tr`) | IPs | Is it a Tor exit or relay (then the traffic isn't the operator's). |
+| Mnemonic (`mn`) | domains, IPs | Free passive DNS: runs only without a DNSDB key; the `dns_history` fallback. |
 | Spur | IPs | Proxy, VPN and residential-proxy classification. |
 | ViewDNS (`vd`) | domains, IPs | Subdomains with last-resolved dates, structured WHOIS, spam blocklists. |
 
@@ -270,9 +275,9 @@ DNS to the target's own nameservers.
 | Type | Baseline |
 |---|---|
 | Domain | `lookup` (all providers), `rdap_domain`, `whois_history`, `ns_lookup`, `dns_history` (name + subdomains), `ct_search`, `urlscan_search domain:`, `vt_relations` |
-| IP | `lookup` (VirusTotal, AbuseIPDB, GreyNoise, abuse.ch, Spamhaus, ipinfo, RIPEstat, Censys), `shodan_history`, `urlscan_search page.ip:`, `dns_history` (reverse), `vt_relations` |
+| IP | `lookup` (VirusTotal, AbuseIPDB, GreyNoise, abuse.ch, Hybrid Analysis, Spamhaus, ipinfo, RIPEstat, Tor relays, Censys; `cloud` says which cloud range holds it), `shodan_history`, `urlscan_search page.ip:`, `dns_history` (reverse), `vt_relations` |
 | URL | the domain and IP steps, plus `urlscan_search` on the exact URL, the path pattern and the page hashes |
-| Hash (page, asset or file) | `urlscan_search hash:<sha256>`, `fingerprint_search`, `vt_file`, `vt_relations` (`itw_urls`, `contacted_*`), `bazaar_file` |
+| Hash (page, asset or file) | `urlscan_search hash:<sha256>`, `fingerprint_search`, `vt_file`, `vt_relations` (`itw_urls`, `contacted_*`), `bazaar_file`, `ha_file` |
 | ASN | `lookup` (RIPEstat, PeeringDB, Spamhaus ASN-DROP) |
 
 Then pivot from what the data shows, one batch at a time. Keep the chain in `notes/findings.md`: which observable led
@@ -326,7 +331,10 @@ values such as registrar names before diffing.
   many hosts carry it (a Censys `by=` count, the Shodan free count, `baseline_check`). On hundreds or thousands of
   hosts, it's noise.
 - **Recycled cloud IPs.** Hostnames that pointed at a cloud IP are often earlier or later tenants. Use them only when
-  the dates overlap the suspect service's span.
+  the dates overlap the suspect service's span. The `cloud` block names the provider, service and region: the
+  recipient for a records request. `cdn: true` space is shared edge, never a link.
+- **AWS and SaaS accounts.** The `_amazonses` token and service verification TXT values (Meta, Apple, Atlassian,
+  DocuSign, ...) identify one account each: the same value on two domains is a strong link (`record_search`).
 - **Reverse IP on cloud hosting is thin.** Passive DNS (`dns_history`) is the main source; the others cross-check.
 - **Spur** says little about hosting IPs; it matters for **victim sign-in or operator access IPs**.
 - **Public feeds on hosting IPs:** OTX pulses on server IPs are mostly honeypot and aggregator feeds; a curated pulse

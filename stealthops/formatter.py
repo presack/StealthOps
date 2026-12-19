@@ -260,6 +260,13 @@ def format_cli_report(result: dict, full: bool = False) -> str:
         lines.append("=== CLOUD TENANT ===  [source: login.microsoftonline.com + DNS]")
         lines.extend(_tenant_lines(tenant_data))
 
+    cloud_data = result.get("cloud_hosting")
+    if isinstance(cloud_data, dict) and cloud_data.get("checked"):
+        from stealthops.cloud_ranges import format_lines as _cloud_lines
+        lines.append("")
+        lines.append("=== CLOUD HOSTING ===  [source: published AWS / Google Cloud / Oracle / Cloudflare / Fastly ranges]")
+        lines.extend(_cloud_lines(cloud_data))
+
     lines.append("")
     lines.append("=== NETWORK WHOIS ===  [source: RDAP]")
     asn_present = "asn" in network_whois_data
