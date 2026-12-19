@@ -133,6 +133,38 @@ class TestTor:
     def test_registered(self):
         assert PROVIDER_SPECS["torproject"].target_types == ("ip",) and PROVIDER_ALIASES["tr"] == "torproject"
 
+    def test_core_check_never_downloads(self, netjail):  # noqa: ANN001
+        netjail.responder = _tor_responder
+        out = torproject.check(["203.0.113.20"], wait=0)
+        assert out == {"checked": 0, "matches": [], "status": "unavailable"} and not netjail.calls
+        assert torproject.format_lines(out, single_ip=True) == ["  Tor lists not downloaded yet"]
+
+    def test_core_check_uses_lists_on_hand(self, netjail):  # noqa: ANN001
+        netjail.responder = _tor_responder
+        torproject.run("192.0.2.1", "")              # the provider (or the launch warm-up) downloads them
+        before = len(netjail.calls)
+        out = torproject.check(["203.0.113.20", "198.51.100.30", "192.0.2.1", "203.0.113.20"])
+        assert len(netjail.calls) == before and out["checked"] == 3
+        assert out["matches"] == [{"ip": "203.0.113.20", "role": "exit", "nickname": "ExampleRelay"},
+                                  {"ip": "198.51.100.30", "role": "relay", "nickname": "OtherRelay"}]
+        lines = torproject.format_lines(out, single_ip=False)
+        assert lines[0].startswith("  203.0.113.20  Tor EXIT relay ExampleRelay: traffic") and "not an exit" in lines[1]
+        assert torproject.format_lines(torproject.check(["192.0.2.1"]), single_ip=True) == [
+            "  not a Tor exit or relay (last week's lists)"]
+        assert torproject.format_lines(torproject.check(["192.0.2.1"]), single_ip=False) == []
+
+    def test_compact_render(self, netjail):  # noqa: ANN001
+        from stealthops.enrichment_render import EnrichmentRenderer
+        netjail.responder = _tor_responder
+        text = EnrichmentRenderer(False).render({"selection": ["torproject"], "resolved": ["torproject"],
+                                                 "providers": {"torproject": torproject.run("203.0.113.20", "")}})
+        assert "Selection:" not in text and "checked" not in text and "tor_exit" not in text
+        assert "- Tor EXIT relay: ExampleRelay  (Exit, Running, Valid)" in text
+        assert "AS64500 Example Hosting  seen 2024-05-01 .. 2026-01-01" in text and "contact: operator" in text
+        none = EnrichmentRenderer(False).render({"selection": ["torproject"], "resolved": ["torproject"],
+                                                 "providers": {"torproject": torproject.run("192.0.2.1", "")}})
+        assert none.count("\n- ") == 1 and "not a Tor exit or relay" in none
+
 
 class TestMnemonicZero:
     def test_absence_explained(self, netjail):  # noqa: ANN001

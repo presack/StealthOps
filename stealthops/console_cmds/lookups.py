@@ -34,6 +34,11 @@ class LookupCommandsMixin:
         return _HANDLED
 
     def _cmd_full(self, raw: str, parts: list[str], cmd: str) -> Any:
+        if self.last_pivot.get("shown_last") and self.last_pivot.get("result"):
+            from stealthops.formatter import format_envelope
+            print(format_envelope(self.last_pivot["result"], self.use_color, full=True))
+            print("")
+            return _HANDLED
         if not self.last_target or self.last_target not in self.session_history:
             print("no query results in this session — run a query first")
             print("")

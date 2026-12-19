@@ -975,12 +975,46 @@ class EnrichmentRenderer:
         if payload.get("pivots_error"):
             lines.append(f"- pivots_error: {payload['pivots_error']}")
 
+    def torproject_render(self, provider: str, payload: dict, lines: list[str], use_color: bool) -> None:
+        lines.append(self.provider_header(provider, use_color))
+        if payload.get("error"):
+            lines.append(f"- error: {payload['error']}")
+            return
+        if not (payload.get("tor_exit") or payload.get("tor_relay")):
+            lines.append("- not a Tor exit or relay in the last week (ExoneraTor answers for older dates)")
+        for relay in payload.get("relays") or []:
+            role = "EXIT relay" if payload.get("tor_exit") else "relay (not an exit)"
+            label = self.color_severity(f"Tor {role}", "medium", use_color)
+            flags = ", ".join(relay.get("flags") or [])
+            lines.append(f"- {label}: {relay.get('nickname') or '?'}" + (f"  ({flags})" if flags else ""))
+            where = "  ".join(v for v in (
+                f"{relay['as']} {relay.get('as_name') or ''}".strip() if relay.get("as") else relay.get("as_name"),
+                str(relay.get("country") or "").upper() or None,
+                (f"seen {str(relay.get('first_seen') or '?')[:10]} .. {str(relay.get('last_seen') or '?')[:10]}"
+                 if relay.get("first_seen") or relay.get("last_seen") else None)) if v)
+            if where:
+                lines.append(f"    {where}")
+            if relay.get("contact"):
+                lines.append(f"    contact: {relay['contact']}")
+            if relay.get("link"):
+                lines.append(f"    {relay['link']}")
+        if not payload.get("relays") and payload.get("tor_exit"):
+            lines.append(f"- {self.color_severity('Tor EXIT', 'medium', use_color)} (on the exit list; no relay details)")
+        if payload.get("tor_exit") or payload.get("tor_relay"):
+            lines.append("- traffic from this IP comes from Tor users, not the relay operator")
+        for key in ("exit_list_error", "relay_list_error"):
+            if payload.get(key):
+                lines.append(f"- {key}: {payload[key]}")
+
     def render(self, enrichment_data: dict) -> str:
         use_color = bool(enrichment_data.get("_use_color"))
         lines: list[str] = []
         lines.append("=== ENRICHMENT ONLY ===  [source: optional provider APIs]")
-        lines.append(f"Selection: {', '.join(enrichment_data.get('selection', [])) or '-'}")
-        lines.append(f"Resolved: {', '.join(enrichment_data.get('resolved', [])) or '-'}")
+        selection = list(enrichment_data.get("selection", []))
+        resolved = list(enrichment_data.get("resolved", []))
+        if selection != resolved or not resolved:  # a single named provider needs neither line
+            lines.append(f"Selection: {', '.join(selection) or '-'}")
+            lines.append(f"Resolved: {', '.join(resolved) or '-'}")
         for skipped in enrichment_data.get("skipped", []):
             provider = skipped.get("provider", "-")
             reason = skipped.get("reason", "-")
@@ -1013,6 +1047,7 @@ class EnrichmentRenderer:
                 "ripestat": self.ripestat_render,
                 "wayback": self.wayback_render,
                 "validin": self.validin_render,
+                "torproject": self.torproject_render,
             }
             renderer = renderers.get(provider)
             if renderer:

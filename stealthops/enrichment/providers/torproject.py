@@ -63,8 +63,9 @@ def _parse_relays(text: str) -> dict[str, list[dict[str, Any]]]:
     return table
 
 
-def _cached(name: str, parse: Callable[[str], Any], label: str) -> tuple[Any, str]:
-    text, fetched, error = feeds.get(name)
+def _cached(name: str, parse: Callable[[str], Any], label: str, wait: float = 30.0,
+            download: bool = True) -> tuple[Any, str]:
+    text, fetched, error = feeds.get(name, wait=wait, download=download)
     if text is None:
         return parse(""), f"{label}: {error}"
     with _lock:
@@ -79,13 +80,49 @@ def _cached(name: str, parse: Callable[[str], Any], label: str) -> tuple[Any, st
     return value, ""
 
 
-def _exits() -> tuple[set[str], str]:
-    return _cached("tor_exits", _parse_exits, "exit list")
+def _exits(wait: float = 30.0, download: bool = True) -> tuple[set[str], str]:
+    return _cached("tor_exits", _parse_exits, "exit list", wait, download)
 
 
-def _relays() -> tuple[dict[str, list[dict[str, Any]]], str]:
+def _relays(wait: float = 30.0, download: bool = True) -> tuple[dict[str, list[dict[str, Any]]], str]:
     """{address: [{nickname, fingerprint, running}]} from the Onionoo summary."""
-    return _cached("tor_relays", _parse_relays, "onionoo")
+    return _cached("tor_relays", _parse_relays, "onionoo", wait, download)
+
+
+def check(ips: list[str], wait: float = 3.0) -> dict[str, Any]:
+    """Core-result check against lists already on hand (no per-IP call, never a download: the launch
+    warm-up fetches them; a download it has running is waited for up to `wait`): {checked, matches,
+    status}.  matches = [{ip, role: exit|relay, nickname}]; status 'unavailable' when neither list is on hand."""
+    wanted = [ip for ip in (_norm(v) for v in ips or []) if ip]
+    if not wanted:
+        return {"checked": 0, "matches": [], "status": "ready"}
+    exits, exit_err = _exits(wait, download=False)
+    relays, relay_err = _relays(wait, download=False)
+    if exit_err and relay_err:
+        return {"checked": 0, "matches": [], "status": "unavailable"}
+    matches = []
+    for ip in dict.fromkeys(wanted):
+        if ip in exits or ip in relays:
+            names = [r.get("nickname") for r in relays.get(ip) or [] if r.get("nickname")]
+            matches.append({"ip": ip, "role": "exit" if ip in exits else "relay",
+                            **({"nickname": ", ".join(names[:3])} if names else {})})
+    return {"checked": len(set(wanted)), "matches": matches, "status": "partial" if exit_err or relay_err else "ready"}
+
+
+EXIT_NOTE = "traffic from this IP comes from Tor users, not the relay operator"
+
+
+def format_lines(section: dict[str, Any], single_ip: bool) -> list[str]:
+    """Lines for the core report: matches, or one line for an IP target that isn't a relay."""
+    out = []
+    for m in section.get("matches") or []:
+        name = f" {m['nickname']}" if m.get("nickname") else ""
+        role = "EXIT relay" if m["role"] == "exit" else "relay (not an exit)"
+        out.append(f"  {m['ip']}  Tor {role}{name}" + (f": {EXIT_NOTE}" if m["role"] == "exit" else ""))
+    if not out and single_ip:
+        out.append("  not a Tor exit or relay (last week's lists)" if section.get("status") != "unavailable"
+                   else "  Tor lists not downloaded yet")
+    return out
 
 
 feeds.register("tor_exits", EXIT_LIST, FEED_TTL, validate=lambda text: bool(_parse_exits(text)))
@@ -143,8 +180,7 @@ def run(target: str, key: str = "") -> dict[str, Any]:
         out["relays"] = matches[:3]
     if out["tor_exit"] or out["tor_relay"]:
         role = "exit" if out["tor_exit"] else "relay"
-        out["note"] = (f"Tor {role}: traffic from this IP comes from Tor users, not the relay operator; "
-                       "the operator contact and family are public relay metadata")
+        out["note"] = (f"Tor {role}: {EXIT_NOTE}; the operator contact and family are public relay metadata")
     else:
         out["note"] = "not a Tor exit or relay in the last week (ExoneraTor answers for older dates)"
     return out

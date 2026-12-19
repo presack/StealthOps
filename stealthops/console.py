@@ -265,7 +265,8 @@ class ConsoleSession(
             from stealthops.service import StealthService
             self._svc_holder.append(StealthService(tor_engine=self.tor_engine, route_mode=self.query_engine.config.route_mode,
                                               manager=self.enrichment_manager, load_keystore=False,
-                                              allow_scans=True))  # the console asks before each scan
+                                              allow_scans=True,  # the console asks before each scan
+                                              max_result_bytes=None))  # no LLM-sized shrinking
         self._svc_holder[0].route_mode = self.query_engine.config.route_mode
         self._svc_holder[0].passive_only = bool(self.query_engine.config.passive_only)
         return self._svc_holder[0]
@@ -349,6 +350,7 @@ class ConsoleSession(
         """execute_query, deferring Tor-routed headers to the background.  Enrichment comes
         from the per-provider cache (fresh=True refreshes it); the core result is stored
         under the console's own scope by _store_result."""
+        self.last_pivot.pop("shown_last", None)   # `full` now means this query
         background = self._headers_in_background()
         rc, result_data = execute_query(
             self.query_engine, target_value, self.emit_json,

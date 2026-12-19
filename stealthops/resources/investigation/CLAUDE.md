@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.66).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.67).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -76,7 +76,8 @@ On Windows it also picks up a new user environment variable. Never print, log or
 one; StealthOps redacts keys from its own output.
 
 **Without any key** you still get: DNS (DoH), RDAP registration, M365/Google/AWS tenant signals and service
-verification tokens, cloud hosting of every IP (AWS/Azure/Google Cloud/Oracle/Cloudflare/Fastly ranges), HTTP headers
+verification tokens, cloud hosting and Tor exit/relay status of every IP (AWS/Azure/Google Cloud/Oracle/Cloudflare/
+Fastly ranges, Tor Project lists), HTTP headers
 through Tor, certificate transparency (crt.sh), RIPEstat (registration, routing history, transfers, RPKI,
 upstreams), Spamhaus DROP, PeeringDB, Tor exit/relay checks, Mnemonic passive DNS (small anonymous quota), Wayback
 Machine, ipinfo (free tier), Tranco popularity, the case and evidence stores, and the active tools.

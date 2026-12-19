@@ -681,6 +681,12 @@ class StealthService(
                     if not hit.get("cdn"):
                         warnings.append(f"cloud-hosted ({cloud_ranges.match_label(hit)}): cloud IPs are re-used "
                                         "by successive tenants; weigh names and history by date")
+                from stealthops.enrichment.providers import torproject
+                tor = torproject.check([clean])
+                if tor.get("status") != "unavailable":
+                    common["tor"] = (tor["matches"] or [{"ip": clean, "role": None}])[0]
+                    if tor["matches"] and tor["matches"][0]["role"] == "exit":
+                        warnings.insert(0, f"Tor exit relay: {torproject.EXIT_NOTE}")
             if offset:
                 # Later pages: entities only.  Provider data came with offset=0
                 # (and the providers were served from cache, so this cost nothing).

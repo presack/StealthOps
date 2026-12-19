@@ -447,7 +447,7 @@ def format_lines(section: dict[str, Any]) -> list[str]:
         lines.append(f"- {shown}: {label}")
     if section.get("unmatched"):
         shown = ", ".join(section["unmatched"][:5]) + (" ..." if len(section["unmatched"]) > 5 else "")
-        lines.append(f"- not in AWS / Google Cloud / Oracle / Cloudflare / Fastly ranges: {shown}")
+        lines.append(f"- not in AWS / Azure / Google Cloud / Oracle / Cloudflare / Fastly ranges: {shown}")
     if section.get("status") == "loading" and not section.get("matches"):
         lines.append("  (cloud range lists still downloading: try again in a moment)")
     if section.get("sources_unavailable"):

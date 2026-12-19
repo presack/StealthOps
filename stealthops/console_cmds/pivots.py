@@ -17,6 +17,13 @@ from stealthops.console_parse import (
 )
 
 
+_ACTIVITY = {
+    "file_lookup": "Asking the malware sources (VirusTotal, MalwareBazaar, Hybrid Analysis, Triage)",
+    "malware_contacts": "Collecting samples (VirusTotal, Hybrid Analysis, Triage, abuse.ch)",
+    "similar_samples": "Searching for similar samples",
+}
+
+
 class PivotCommandsMixin:
     def _cmd_pivot(self, raw: str, parts: list[str], cmd: str) -> Any:
         pivot = parse_pivot_command(parts, self.last_target)
@@ -38,13 +45,15 @@ class PivotCommandsMixin:
             from stealthops.formatter import format_envelope
             svc = self._service()
             method, kwargs = pivot
+            from stealthops.runner import run_with_activity
+            label = _ACTIVITY.get(method, method.replace("_", " "))
             try:
-                pivot_result = getattr(svc, method)(**kwargs)
+                pivot_result = run_with_activity(label, lambda: getattr(svc, method)(**kwargs))
             except KeyboardInterrupt:
                 self._print_interrupted()
                 return _HANDLED
             self.last_pivot.clear()
-            self.last_pivot.update(method=method, kwargs=kwargs, result=pivot_result)
+            self.last_pivot.update(method=method, kwargs=kwargs, result=pivot_result, shown_last=True)
             if self.emit_json:
                 import json as _json
                 print(_json.dumps(pivot_result, indent=2, default=str))

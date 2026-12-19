@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import sys
 from typing import Any
 
@@ -264,8 +265,17 @@ def format_cli_report(result: dict, full: bool = False) -> str:
     if isinstance(cloud_data, dict) and cloud_data.get("checked"):
         from stealthops.cloud_ranges import format_lines as _cloud_lines
         lines.append("")
-        lines.append("=== CLOUD HOSTING ===  [source: published AWS / Google Cloud / Oracle / Cloudflare / Fastly ranges]")
+        lines.append("=== CLOUD HOSTING ===  [source: published AWS / Azure / Google Cloud / Oracle / Cloudflare / Fastly ranges]")
         lines.extend(_cloud_lines(cloud_data))
+
+    tor_data = result.get("tor")
+    if isinstance(tor_data, dict):
+        from stealthops.enrichment.providers.torproject import format_lines as _tor_lines
+        tor_lines = _tor_lines(tor_data, single_ip=bool(tor_data.get("target_is_ip")))
+        if tor_lines:
+            lines.append("")
+            lines.append("=== TOR ===  [source: Tor Project exit list + relay list]")
+            lines.extend(tor_lines)
 
     lines.append("")
     lines.append("=== NETWORK WHOIS ===  [source: RDAP]")
@@ -542,12 +552,34 @@ def _short(value: Any, width: int = 90) -> str:
     return text if len(text) <= width else text[: width - 3] + "..."
 
 
+_FULL_HASH_RE = re.compile(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{128}")
+_PIVOT_HASH_KEYS = {"tlsh", "ssdeep", "imphash", "telfhash", "gimphash", "dhash_icon", "authentihash",
+                    "rich_pe_header_hash", "vhash"}
+_LONG_TEXT_KEYS = {"call", "why", "note", "description", "rule", "title", "summary"}
+
+
+def _cell(key: Any, value: Any, width: int) -> str:
+    """One key=value cell.  Pivot values (file hashes) are never cut: a cut hash can't be copied into
+    the next command; URLs and explanatory text get more room than ordinary fields."""
+    text = " ".join(str(value).split())
+    k = str(key)
+    if _FULL_HASH_RE.fullmatch(text) or k in _PIVOT_HASH_KEYS:
+        return f"{key}={text}"
+    if text.startswith(("http://", "https://")):
+        width = max(width, 160)
+    elif k in _LONG_TEXT_KEYS or k.endswith("_note"):
+        width = max(width, 200)
+    elif k == "name":
+        width = max(width, 90)
+    return f"{key}={_short(text, width)}"
+
+
 def _data_lines(data: Any, full: bool, indent: str = "  ") -> list[str]:
     """Generic, compact rendering of one source's `data` block."""
     if not isinstance(data, dict):
         return [f"{indent}{_short(data)}"] if data not in (None, "", [], {}) else []
     out: list[str] = []
-    scalars = [f"{k}={_short(v, 40)}" for k, v in data.items()
+    scalars = [_cell(k, v, 40) for k, v in data.items()
                if not isinstance(v, (dict, list)) and v not in (None, "") and not str(k).startswith("_")
                and k != "source"]
     if scalars:
@@ -555,30 +587,42 @@ def _data_lines(data: Any, full: bool, indent: str = "  ") -> list[str]:
     for key, value in data.items():
         if str(key).startswith("_") or value in (None, [], {}):
             continue
+        if key == "pivot_queries" and isinstance(value, list):
+            # suggested similar_samples calls: show them as console commands
+            out.append(f"{indent}next pivots ({len(value)}):")
+            for row in value:
+                if isinstance(row, dict) and row.get("kind"):
+                    why = f"   ({row['why']})" if row.get("why") else ""
+                    out.append(f"{indent}  similar {row['kind']} {row.get('value')}{why}")
+            continue
         if isinstance(value, list):
             rows = value if full else value[:10]
             more = "" if full or len(value) <= 10 else f" (first 10 of {len(value)}; 'full' shows all)"
             out.append(f"{indent}{key}: {len(value)}{more}")
             for row in rows:
                 if isinstance(row, dict):
-                    cells = [f"{k}={_short(v, 50)}" for k, v in row.items()
+                    cells = [_cell(k, v, 50) for k, v in row.items()
                              if not isinstance(v, (dict, list)) and v not in (None, "")][:6]
                     out.append(f"{indent}  - {'  '.join(cells)}")
                 else:
-                    out.append(f"{indent}  - {_short(row)}")
+                    text = " ".join(str(row).split())
+                    out.append(f"{indent}  - {text if _FULL_HASH_RE.fullmatch(text) else _short(text, 160 if text.startswith(('http://', 'https://')) else 90)}")
         elif isinstance(value, dict):
-            inner = [f"{k}={_short(v, 40)}" for k, v in value.items() if not isinstance(v, (dict, list)) and v not in (None, "")]
+            inner = [_cell(k, v, 40) for k, v in value.items() if not isinstance(v, (dict, list)) and v not in (None, "")]
             if inner:
                 out.append(f"{indent}{key}: {'  '.join(inner[:8])}")
             grouped = {k: v for k, v in value.items() if isinstance(v, list) and v and isinstance(v[0], dict)}
             if grouped:  # e.g. per-port history spans: {"443/tcp": [{first_seen, last_seen, title, ...}]}
                 out.append(f"{indent}{key}:")
                 for sub, rows in grouped.items():
-                    shown = rows if full else rows[-5:]
-                    more = "" if full or len(rows) <= 5 else f" (last 5 of {len(rows)}; 'full' shows all)"
+                    # time spans (oldest first) show the newest; other lists their first rows
+                    spans = any("first_seen" in r or "last_seen" in r for r in rows if isinstance(r, dict))
+                    shown = rows if full else (rows[-5:] if spans else rows[:5])
+                    more = ("" if full or len(rows) <= 5 else
+                            f" ({'last' if spans else 'first'} 5 of {len(rows)}; 'full' shows all)")
                     out.append(f"{indent}  {sub}{more}")
                     for row in shown:
-                        cells = [f"{k}={_short(v, 50)}" for k, v in row.items()
+                        cells = [_cell(k, v, 50) for k, v in row.items()
                                  if not isinstance(v, (dict, list)) and v not in (None, "")][:9]
                         out.append(f"{indent}    - {'  '.join(cells)}")
     return out
@@ -838,7 +882,9 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
             noise = f"  (noise: {item['noise']})" if item.get("noise") else ""
             tier = f"{item['tier']:<8}" if tool.startswith("case") and item.get("tier") else ""
             note = f"  note: {_short(item['note'], 60)}" if item.get("note") else ""
-            lines.append(f"  {tier}{str(item.get('type', '')):<8} {_short(item.get('value', ''), 60):<{width}}  "
+            value = str(item.get("value", ""))
+            value = value if _FULL_HASH_RE.fullmatch(value) else _short(value, 160 if "://" in value else 60)
+            lines.append(f"  {tier}{str(item.get('type', '')):<8} {value:<{width}}  "
                          f"{_short(rel, 70)}{seen}{noise}{note}".rstrip())
     for warning in result.get("warnings") or []:
         lines.append(f"[!] {warning}")

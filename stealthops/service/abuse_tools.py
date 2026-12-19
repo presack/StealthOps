@@ -18,6 +18,14 @@ BAZAAR_TTL = 86400
 _HASH_RE = re.compile(r"^(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64})$")
 
 
+# Report pages of analysis services (MalwareBazaar's file_information links to them).
+_REPORT_LINK_RE = re.compile(
+    r"https?://(?:[\w-]+\.)*(?:abuse\.ch|capesandbox\.com|any\.run|tria\.ge|virustotal\.com|hybrid-analysis\.com|"
+    r"joesandbox\.com|unpac\.me|intezer\.com|vmray\.com|filescan\.io|inquest\.net|reversinglabs\.com|"
+    r"malshare\.com|vx-underground\.org|doc\.guru|threat\.zone|yomi\.yoroi\.company|app\.docguard\.io)(?:[/:?#]|$)",
+    re.I)
+
+
 class AbuseToolsMixin:
     def _yaraify(self, value: str, fresh: bool) -> dict[str, Any] | None:
         """YARAify block for bazaar_file (same abuse.ch key; cached 24 h, found only)."""
@@ -144,6 +152,8 @@ class AbuseToolsMixin:
             for info in file.get("file_information") or []:
                 text = str(info.get("value") or "")
                 ctx = str(info.get("context") or "file information")
+                if _REPORT_LINK_RE.match(text):
+                    continue  # a link to another service's report on this file, not an indicator
                 if _HASH_RE.match(text.lower()):
                     found.append(ent._entity("hash", text.lower(), "malwarebazaar", f"MalwareBazaar: {ctx}", link=link))
                 else:

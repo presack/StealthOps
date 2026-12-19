@@ -56,9 +56,9 @@ def summarize(envs: dict[str, dict[str, Any]]) -> dict[str, Any]:
     if vt.get("found"):
         found_in.append("virustotal")
         stats = vt.get("last_analysis_stats") or {}
-        total = sum(v for v in stats.values() if isinstance(v, int))
+        total = sum(v for k, v in stats.items() if isinstance(v, int) and k not in ("type-unsupported", "failure"))
         bad = int(stats.get("malicious") or 0)
-        verdicts["virustotal"] = f"{bad}/{total} engines malicious" + (
+        verdicts["virustotal"] = (f"{vt['detections']}" if vt.get("detections") else f"{bad}/{total}") + " engines malicious" + (
             f", {stats['suspicious']} suspicious" if stats.get("suspicious") else "")
         _add(families, vt.get("threat_label"), vt.get("threat_names"))
         _add(names, vt.get("meaningful_name"), (vt.get("names") or [])[:5])
@@ -115,9 +115,12 @@ def summarize(envs: dict[str, dict[str, Any]]) -> dict[str, Any]:
         not_found.append("triage")
 
     first_seen.sort()
+    # Hybrid Analysis and AV labels sometimes give an exploit's CVE as the "family"
+    cves = [f for f in families if re.fullmatch(r"(?i)cve-\d{4}-\d{4,}", str(f))]
+    families = [f for f in families if f not in cves]
     out = {
         "found_in": found_in, "not_found_in": not_found, "verdicts": verdicts,
-        "family_names": families[:10], "names": names[:8], "signers": signers[:5],
+        "family_names": families[:10], "exploits": [c.upper() for c in cves][:5], "names": names[:8], "signers": signers[:5],
         "first_seen": {"date": first_seen[0][0], "source": first_seen[0][1]} if first_seen else None,
     }
     if len(families) > 1:

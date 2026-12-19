@@ -219,7 +219,11 @@ def file_report(file_hash: str, key: str) -> dict[str, Any]:
             partial["report_error"] = f"partial: report summary: {error}"
         elif isinstance(summary_body, dict):
             out["report"] = _report_summary(summary_body)
-            out["environments"] = [r.get("environment_description") for r in done if r.get("environment_description")]
+            envs: dict[str, int] = {}
+            for r in done:
+                if r.get("environment_description"):
+                    envs[r["environment_description"]] = envs.get(r["environment_description"], 0) + 1
+            out["environments"] = {name: count for name, count in sorted(envs.items(), key=lambda kv: -kv[1])}
     elif reports:
         out["note"] = "sandbox reports exist but none finished successfully"
     else:

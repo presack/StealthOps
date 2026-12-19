@@ -157,9 +157,11 @@ def _refresh_async(name: str) -> None:
     threading.Thread(target=_fetch_single_flight, args=(name, 0), name=f"feed-{name}", daemon=True).start()
 
 
-def get(name: str, wait: float = 30.0) -> tuple[str | None, float, str]:
+def get(name: str, wait: float = 30.0, download: bool = True) -> tuple[str | None, float, str]:
     """(text, fetched_at, error) for a registered list.  Stale copies are served while a
-    background refresh runs; with no copy at all this waits for (or does) the download."""
+    background refresh runs; with no copy at all this waits for (or does) the download.
+    download=False (checks that run inside every query): never starts a download or a refresh,
+    only uses a copy on hand or waits up to `wait` for one already running (the launch warm-up)."""
     feed = REGISTRY[name]
     with _lock:
         hit = _mem.get(name)
@@ -169,9 +171,19 @@ def get(name: str, wait: float = 30.0) -> tuple[str | None, float, str]:
             with _lock:
                 _mem.setdefault(name, hit)
     if hit:
-        if time.time() - hit[1] > feed.ttl:
+        if download and time.time() - hit[1] > feed.ttl:
             _refresh_async(name)
         return hit[0], hit[1], ""
+    if not download:
+        with _lock:
+            event = _inflight.get(name)
+        if event is not None:
+            event.wait(wait)
+            with _lock:
+                hit = _mem.get(name)
+            if hit:
+                return hit[0], hit[1], ""
+        return None, 0.0, "not downloaded yet"
     with _lock:
         err = _errors.get(name)
     if err and time.time() - err[1] < RETRY_SECONDS and name not in _inflight:

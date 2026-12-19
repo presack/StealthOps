@@ -619,6 +619,9 @@ class StealthQueryEngine(
         cloud = cloud_ranges.describe(cloud_ips)
         if cloud.get("checked"):
             final["cloud_hosting"] = cloud
+        if cloud_ips:
+            from stealthops.enrichment.providers import torproject  # downloaded lists only: no per-IP call
+            final["tor"] = dict(torproject.check(cloud_ips), target_is_ip=is_ip)
         if passive:
             final["passive_only"] = True
         emit(final)

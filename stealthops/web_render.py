@@ -375,10 +375,23 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
         )
         cloud_section_html = (
             "<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>"
-            "<h3 class='font-semibold mb-2' title='Published AWS / Google Cloud / Oracle / Cloudflare / Fastly IP ranges'>Cloud hosting</h3>"
+            "<h3 class='font-semibold mb-2' title='Published AWS / Azure / Google Cloud / Oracle / Cloudflare / Fastly IP ranges'>Cloud hosting</h3>"
             f"<table class='text-sm w-full'><tbody>{c_body}</tbody></table>"
             "</section>"
         )
+
+    tor_data = results.get("tor")
+    if isinstance(tor_data, dict):
+        from stealthops.enrichment.providers.torproject import format_lines as _tor_lines
+        t_lines = _tor_lines(tor_data, single_ip=bool(tor_data.get("target_is_ip")))
+        if t_lines:
+            hit = bool(tor_data.get("matches"))
+            css = "text-amber-300" if hit else "text-slate-400"
+            items = "".join(f"<li class='{css}'>{html.escape(line.strip())}</li>" for line in t_lines)
+            cloud_section_html += (
+                "<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>"
+                "<h3 class='font-semibold mb-2' title='Tor Project exit list + Onionoo relay list'>Tor</h3>"
+                f"<ul class='text-sm space-y-1'>{items}</ul></section>")
 
     headers_rows = ""
     if header_data.get("pending"):

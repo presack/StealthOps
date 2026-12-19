@@ -121,8 +121,9 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         Never contacts the target. `providers`: names or aliases (default: every configured
         provider except on-demand ones such as Validin, which must be named; Mnemonic passive DNS
         runs only when DNSDB has no key). IP results carry `cloud` when the IP is in a published
-        AWS / Google Cloud / Oracle / Cloudflare / Fastly range (provider, service, region, prefix);
-        `torproject` says whether an IP is a Tor exit or relay; `hybridanalysis` and `triage` list
+        AWS / Azure / Google Cloud / Oracle / Cloudflare / Fastly range (provider, service, region, prefix)
+        and `tor` (from the Tor Project lists: role exit, relay or null; an exit adds a warning first, its
+        traffic comes from Tor users); provider `torproject` adds the relay's details; `hybridanalysis` and `triage` list
         sandbox samples that contacted a domain or IP. A file hash (MD5/SHA-1/SHA-256) as target
         returns file_lookup's combined file report instead. Providers that don't
         apply or have no key are listed once in `skipped`. Results are cached for 6 hours;
