@@ -2,7 +2,7 @@
 
 DROP ("Don't Route Or Peer") lists netblocks and ASNs Spamhaus considers hijacked or operated by
 criminals.  The files are free, small (DROP v4 ~1,800 lines) and refreshed by Spamhaus about once a
-day, so they are downloaded once and kept in memory for FEED_TTL seconds per process.
+day: stealthops.feeds keeps them on disk (refreshed after FEED_TTL, downloaded at launch).
 """
 
 from __future__ import annotations
@@ -10,12 +10,12 @@ from __future__ import annotations
 import ipaddress
 import json
 import threading
-import time
 from typing import Any
 
-import requests
 
-from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, short_http_error
+from stealthops import feeds
+
+from ._shared import classify_target
 
 FEEDS = {
     "asndrop": "https://www.spamhaus.org/drop/asndrop.json",
@@ -59,23 +59,25 @@ def _parse(text: str) -> tuple[list[dict[str, Any]], str | None]:
 
 
 def _feed(name: str) -> tuple[list[dict[str, Any]], str | None, str]:
-    """(rows, feed_type, error) for one DROP file, from memory when fresh."""
+    """(rows, feed_type, error) for one DROP file (disk/memory copy from stealthops.feeds)."""
+    text, fetched, error = feeds.get(name)
+    if text is None:
+        return [], None, f"{name}: {error}"
     with _lock:
         hit = _feeds.get(name)
-        if hit and time.time() - hit[0] < FEED_TTL:
+        if hit and hit[0] == fetched:
             return hit[1], hit[2], ""
-    try:
-        response = requests.get(FEEDS[name], headers={"accept": "application/json"}, timeout=ENRICHMENT_TIMEOUT_SECONDS)
-    except Exception as exc:
-        return [], None, f"{name}: {str(exc)[:160]}"
-    if response.status_code >= 400:
-        return [], None, short_http_error(response)
-    rows, feed_type = _parse(response.text)
+    rows, feed_type = _parse(text)
     if not rows:
         return [], None, f"{name}: empty or unreadable list"
     with _lock:
-        _feeds[name] = (time.time(), rows, feed_type)
+        _feeds[name] = (fetched, rows, feed_type)
     return rows, feed_type, ""
+
+
+for _name, _url in FEEDS.items():
+    feeds.register(_name, _url, FEED_TTL, headers={"accept": "application/json"},
+                   validate=lambda text: bool(_parse(text)[0]))
 
 
 def run(target: str, key: str) -> dict[str, Any]:

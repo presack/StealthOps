@@ -831,6 +831,14 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
+    # Reference lists (cloud ranges, Tor relays, SSLBL, Feodo, DROP): background load/refresh,
+    # direct from their publishers (they reveal nothing about what is looked up).
+    try:
+        from stealthops import feeds
+        feeds.warm_up()
+    except Exception:
+        pass
+
     server = build_server(service, allow_active=args.allow_active, allow_downloads=args.allow_downloads,
                           allow_scans=args.allow_scans)
     server.run("stdio")

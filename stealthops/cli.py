@@ -281,6 +281,8 @@ def run_web(args: argparse.Namespace, host_override: str | None = None, port_ove
     )
     if not internet_available(timeout=1.0):
         print("[notice] internet connectivity check failed; queries will fail until connectivity returns")
+    from stealthops import feeds
+    feeds.warm_up()  # reference lists load/refresh in the background
     uvicorn.run(
         app,
         host=host_override or args.host,

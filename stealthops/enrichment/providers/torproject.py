@@ -3,7 +3,8 @@
 - Exit list (check.torproject.org/torbulkexitlist): addresses exits are seen leaving from.
 - Onionoo summary (onionoo.torproject.org/summary): every relay of the last week with its
   OR addresses (~1 MB).
-Both are downloaded once per FEED_TTL into memory and matched locally; only a match costs one
+Both are kept on disk by stealthops.feeds (downloaded at launch, refreshed after FEED_TTL) and
+matched locally; only a match costs one
 Onionoo details request (nickname, flags, AS, first/last seen, contact, family, exit policy).
 An exit's traffic leaves from the exit list address, which can differ from its OR address, so
 both are checked.  Not on either list = not a relay in the last week (ExoneraTor answers for
@@ -13,13 +14,15 @@ older dates).
 from __future__ import annotations
 
 import ipaddress
+import json
 import threading
-import time
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
-from ._shared import classify_target, short_http_error
+from stealthops import feeds
+
+from ._shared import classify_target
 
 EXIT_LIST = "https://check.torproject.org/torbulkexitlist"
 ONIONOO = "https://onionoo.torproject.org"
@@ -37,41 +40,19 @@ def _norm(ip: str) -> str:
         return ""
 
 
-def _exits() -> tuple[set[str], str]:
-    with _lock:
-        hit = _feeds.get("exits")
-        if hit and time.time() - hit[0] < FEED_TTL:
-            return hit[1], ""
-    try:
-        response = requests.get(EXIT_LIST, timeout=TIMEOUT)
-    except Exception as exc:
-        return set(), f"exit list: {str(exc)[:160]}"
-    if response.status_code >= 400:
-        return set(), f"exit list: {short_http_error(response)}"
-    rows = {_norm(line) for line in response.text.splitlines() if line.strip() and not line.startswith("#")}
+def _parse_exits(text: str) -> set[str]:
+    rows = {_norm(line) for line in str(text or "").splitlines() if line.strip() and not line.startswith("#")}
     rows.discard("")
-    if not rows:
-        return set(), "exit list: empty"
-    with _lock:
-        _feeds["exits"] = (time.time(), rows)
-    return rows, ""
+    return rows
 
 
-def _relays() -> tuple[dict[str, list[dict[str, Any]]], str]:
-    """{address: [{nickname, fingerprint, running}]} from the Onionoo summary."""
-    with _lock:
-        hit = _feeds.get("relays")
-        if hit and time.time() - hit[0] < FEED_TTL:
-            return hit[1], ""
+def _parse_relays(text: str) -> dict[str, list[dict[str, Any]]]:
     try:
-        response = requests.get(f"{ONIONOO}/summary", params={"type": "relay"}, timeout=TIMEOUT)
-        body = response.json() if response.status_code < 400 else None
-    except Exception as exc:
-        return {}, f"onionoo: {str(exc)[:160]}"
-    if not isinstance(body, dict):
-        return {}, f"onionoo: {short_http_error(response)}"
+        body = json.loads(text)
+    except ValueError:
+        return {}
     table: dict[str, list[dict[str, Any]]] = {}
-    for relay in body.get("relays") or []:
+    for relay in (body.get("relays") if isinstance(body, dict) else None) or []:
         if not isinstance(relay, dict):
             continue
         for addr in relay.get("a") or []:
@@ -79,11 +60,37 @@ def _relays() -> tuple[dict[str, list[dict[str, Any]]], str]:
             if ip:
                 table.setdefault(ip, []).append({"nickname": relay.get("n"), "fingerprint": relay.get("f"),
                                                  "running": relay.get("r")})
-    if not table:
-        return {}, "onionoo: empty relay list"
+    return table
+
+
+def _cached(name: str, parse: Callable[[str], Any], label: str) -> tuple[Any, str]:
+    text, fetched, error = feeds.get(name)
+    if text is None:
+        return parse(""), f"{label}: {error}"
     with _lock:
-        _feeds["relays"] = (time.time(), table)
-    return table, ""
+        hit = _feeds.get(name)
+        if hit and hit[0] == fetched:
+            return hit[1], ""
+    value = parse(text)
+    if not value:
+        return value, f"{label}: empty or unexpected list"
+    with _lock:
+        _feeds[name] = (fetched, value)
+    return value, ""
+
+
+def _exits() -> tuple[set[str], str]:
+    return _cached("tor_exits", _parse_exits, "exit list")
+
+
+def _relays() -> tuple[dict[str, list[dict[str, Any]]], str]:
+    """{address: [{nickname, fingerprint, running}]} from the Onionoo summary."""
+    return _cached("tor_relays", _parse_relays, "onionoo")
+
+
+feeds.register("tor_exits", EXIT_LIST, FEED_TTL, validate=lambda text: bool(_parse_exits(text)))
+feeds.register("tor_relays", f"{ONIONOO}/summary", FEED_TTL, params={"type": "relay"},
+               validate=lambda text: bool(_parse_relays(text)))
 
 
 def _details(fingerprint: str) -> dict[str, Any]:

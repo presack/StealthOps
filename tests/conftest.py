@@ -276,9 +276,13 @@ def svc_keyed(isolated_env, monkeypatch):  # noqa: ANN001
 
 
 @pytest.fixture(autouse=True)
-def _fresh_feed_caches() -> None:
-    """Spamhaus DROP and Feodo lists are kept in memory per process: never across tests."""
-    from stealthops import cloud_ranges
+def _fresh_feed_caches(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reference lists (stealthops.feeds) live in memory and on disk: a fresh empty folder per
+    test, no launch warm-up thread."""
+    from stealthops import cloud_ranges, feeds
+    monkeypatch.setenv("STEALTHOPS_FEEDS_DIR", str(tmp_path_factory.mktemp("feeds")))
+    monkeypatch.setenv("STEALTHOPS_FEEDS_WARMUP", "off")
+    feeds.reset()
     from stealthops.enrichment.providers import abusech, spamhaus
     spamhaus._feeds.clear()
     abusech._feodo.clear()

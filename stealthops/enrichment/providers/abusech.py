@@ -3,17 +3,19 @@
 Curated, analyst-reviewed threat data (different from crowd-sourced pulses).  The APIs need a free
 abuse.ch auth key (ABUSECH_API_KEY, sent as the Auth-Key header).  Calls per lookup: ThreatFox
 search_ioc + URLhaus host (or url) query; IPs also check the Feodo Tracker block list (a small file,
-kept in memory for FEED_TTL).  New IOCs can take a while to become searchable in ThreatFox.
+kept on disk by stealthops.feeds, refreshed after FEED_TTL).  New IOCs can take a while to become searchable in ThreatFox.
 """
 
 from __future__ import annotations
 
+import json
 import threading
-import time
 from typing import Any
 from urllib.parse import urlparse
 
 import requests
+
+from stealthops import feeds
 
 from ._shared import classify_target, short_http_error
 
@@ -120,20 +122,27 @@ def _urlhaus_url(url: str, key: str) -> tuple[dict[str, Any], str]:
     }.items() if v not in (None, "", [], {})}, "payloads": payloads}, ""
 
 
-def _feodo_list() -> tuple[list[dict[str, Any]], str]:
-    with _lock:
-        if _feodo.get("rows") is not None and time.time() - _feodo.get("at", 0) < FEED_TTL:
-            return _feodo["rows"], ""
+def _json_list(text: str) -> list[dict[str, Any]] | None:
     try:
-        response = requests.get(FEODO, timeout=TIMEOUT)
-        rows = response.json() if response.status_code < 400 else None
-    except Exception as exc:
-        return [], f"feodo: {str(exc)[:160]}"
-    if not isinstance(rows, list):
-        return [], f"feodo: {short_http_error(response)}"
-    rows = [r for r in rows if isinstance(r, dict)]
+        rows = json.loads(text)
+    except ValueError:
+        return None
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else None
+
+
+def _feodo_list() -> tuple[list[dict[str, Any]], str]:
+    """Feodo Tracker C2 list (disk/memory copy from stealthops.feeds, parsed once per download)."""
+    text, fetched, error = feeds.get("feodo")
+    if text is None:
+        return [], f"feodo: {error}"
     with _lock:
-        _feodo.update(rows=rows, at=time.time())
+        if _feodo.get("rows") is not None and _feodo.get("at") == fetched:
+            return _feodo["rows"], ""
+    rows = _json_list(text)
+    if rows is None:
+        return [], "feodo: unexpected list"
+    with _lock:
+        _feodo.update(rows=rows, at=fetched)
     return rows, ""
 
 
@@ -281,29 +290,35 @@ def bazaar_info(file_hash: str, key: str) -> dict[str, Any]:
     return out
 
 
-def _sslbl_table() -> tuple[dict[str, dict[str, str]], str]:
-    """SSLBL SHA-1 certificate blacklist {sha1: {listed, reason}} (memory, FEED_TTL)."""
-    with _lock:
-        if _sslbl.get("rows") is not None and time.time() - _sslbl.get("at", 0) < FEED_TTL:
-            return _sslbl["rows"], ""
-    try:
-        response = requests.get(SSLBL, timeout=TIMEOUT)
-    except Exception as exc:
-        return {}, f"sslbl: {str(exc)[:160]}"
-    if response.status_code >= 400:
-        return {}, f"sslbl: {short_http_error(response)}"
+def _parse_sslbl(text: str) -> dict[str, dict[str, str]]:
     rows: dict[str, dict[str, str]] = {}
-    for line in response.text.splitlines():
+    for line in str(text or "").splitlines():
         if not line or line.startswith("#"):
             continue
         parts = line.split(",", 2)
         if len(parts) == 3 and len(parts[1].strip()) == 40:
             rows[parts[1].strip().lower()] = {"listed": parts[0].strip(), "reason": parts[2].strip()}
+    return rows
+
+
+def _sslbl_table() -> tuple[dict[str, dict[str, str]], str]:
+    """SSLBL SHA-1 certificate blacklist {sha1: {listed, reason}} (disk/memory copy from stealthops.feeds)."""
+    text, fetched, error = feeds.get("sslbl")
+    if text is None:
+        return {}, f"sslbl: {error}"
+    with _lock:
+        if _sslbl.get("rows") is not None and _sslbl.get("at") == fetched:
+            return _sslbl["rows"], ""
+    rows = _parse_sslbl(text)
     if not rows:
         return {}, "sslbl: empty or unexpected list"
     with _lock:
-        _sslbl.update(rows=rows, at=time.time())
+        _sslbl.update(rows=rows, at=fetched)
     return rows, ""
+
+
+feeds.register("feodo", FEODO, FEED_TTL, validate=lambda text: _json_list(text) is not None)
+feeds.register("sslbl", SSLBL, 6 * 3600, validate=lambda text: bool(_parse_sslbl(text)))
 
 
 def sslbl_check(sha1s: list[str]) -> tuple[dict[str, dict[str, str]], str]:

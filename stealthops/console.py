@@ -167,6 +167,7 @@ class ConsoleSession(
         # "Starting", "Socks Proxy ..."), and a notice at the prompt says when it's ready.
         # Steps that need Tor (headers; DNS/RDAP in strict) wait for the warm-up.
         self.tor_ok = False
+        _warm_feeds()
         if self.route_mode != "public" or self.args.install_tor:
             self.tor_engine.warm_up_async(install_missing=True, force_update=bool(self.args.install_tor))
 
@@ -470,6 +471,15 @@ class ConsoleSession(
         print(f"[web] pid={self.web_process.pid} url=http://{host}:{port}")
         print("")
         return _HANDLED
+
+
+def _warm_feeds() -> None:
+    """Reference lists (cloud ranges, Tor relays, SSLBL, Feodo, DROP) load/refresh in the background."""
+    try:
+        from stealthops import feeds
+        feeds.warm_up()
+    except Exception:
+        pass
 
 
 def run_console(args: argparse.Namespace, tor_engine: TorEngine) -> int:
