@@ -140,7 +140,10 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
     @server.tool(annotations=passive)
     async def list_providers() -> dict[str, Any]:
         """List enrichment providers: supported target types, traffic class, whether a key is
-        configured (never the key itself), on-demand status and quota used/remaining."""
+        configured (never the key itself), on-demand status and quota used/remaining. `versions`:
+        server_version (this running server), installed_version (on disk), restart_needed (an update
+        installed since the server started: its new tools appear only after a reconnect; a warning
+        says so), latest_release / update_available from the updater's cached check."""
         return await call(service.list_providers)
 
     @server.tool(annotations=passive)
@@ -472,6 +475,23 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         return await call(service.triage_file, file_hash, fresh=fresh, defang=defang)
 
     @server.tool(annotations=passive)
+    async def vt_relations_sweep(targets: list[str] | str, relationship: str = "itw_urls", force: bool = False,
+                                 max_pages: int = 150, on_budget: str = "refuse",
+                                 wait_seconds: float = 20.0) -> dict[str, Any]:
+        """Recurring sweep of one VirusTotal relationship (default itw_urls of a file hash; any
+        vt_relations relationship of a hash, domain or IP) for up to 50 targets, as a background job
+        polled with bulk_status. Reports only what is NEW since the list stored on disk by the last
+        sweep (new_items + entities). VT returns relationship pages in no date order, so a sweep
+        fetches page 1 (1 call) and stops when the total and that page match the stored list
+        ("unchanged"); otherwise it pages through everything (1 call per 40 items) and stores the full
+        list. The first sweep of a target only stores a baseline. An item added while another drops
+        out keeps the total unchanged: force=True re-sweeps every page (do it now and then). Rows:
+        status (first_sweep/unchanged/swept/partial), total, previous_total, new, no_longer_listed,
+        calls_made. on_budget='trim' sweeps what the VT budget allows."""
+        return await call(service.vt_relations_sweep, targets, relationship=relationship, force=force,
+                          max_pages=max_pages, on_budget=on_budget, wait_seconds=wait_seconds)
+
+    @server.tool(annotations=passive)
     async def malware_contacts(target: str, fresh: bool = False, defang: bool = False) -> dict[str, Any]:
         """Which malware samples contacted, were downloaded from, or link to a domain / IP / URL (passive;
         never contacts the target): VirusTotal communicating / downloaded / referrer files, Hybrid
@@ -597,6 +617,29 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
                           wait_seconds=wait_seconds, fresh=fresh, ns_filter=ns_filter)
 
     @server.tool(annotations=passive)
+    async def registration_batches(domains: list[str], known: list[str] | None = None, window_days: int = 3,
+                                   small_pair_max: int = 50, pair_check: bool = True, on_budget: str = "refuse",
+                                   max_pages: int = 1, wait_seconds: float = 20.0,
+                                   fresh: bool = False) -> dict[str, Any]:
+        """Which domains were registered together? Background job (passive; poll with bulk_status, grades
+        appear when it is done). domains = candidates; known = domains already tied to the actor (graded
+        too, role "known"); up to 100 in all. Per domain: WHOIS history (VirusTotal, shares whois_history's
+        cache and budget plan; on_budget refuse|trim) gives created, the NS pair at registration, the
+        registrar while on that pair (registrars_while_on_ns) and re_registered; dns_history gives
+        dns_first_seen (DNSDB, or the free fallback). Per NS pair shared inside the job, pair_check runs one
+        reverse NS lookup to count how many domains share it in passive DNS: pair_small = at most
+        small_pair_max. Grades (best over siblings, matched siblings listed with day gaps):
+        batch = same pair + same registrar + created within window_days; dns_timing_batch = one creation
+        date missing, first DNS sighting within the window instead; same_registrar; pair_only; none.
+        bulk_status adds batches (domains joined by batch grades, with registrars, date span,
+        known_members, pair size), grade_counts, re_registered (their creation date is the new
+        registration's) and grade_note. A batch on a small pair is a strong lead; on a big shared pair
+        (pair_small false) it is weak."""
+        return await call(service.registration_batches, domains, known=known, window_days=window_days,
+                          small_pair_max=small_pair_max, pair_check=pair_check, on_budget=on_budget,
+                          max_pages=max_pages, wait_seconds=wait_seconds, fresh=fresh)
+
+    @server.tool(annotations=passive)
     async def baseline_check(name_pattern: str, asn: str | None = None, n: int = 20, observed: str | None = None,
                              seen_after: str | None = None, max_queries: int | None = None,
                              observed_basis: str = "all_ips") -> dict[str, Any]:
@@ -717,7 +760,9 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
     @server.tool(annotations=tor_read)
     async def tor_status() -> dict[str, Any]:
         """Verify the local Tor circuit now (starting the managed Tor runtime if needed) and
-        report the exit IP and check age. Contacts the Tor network and check.torproject.org only."""
+        report the exit IP and check age. Contacts the Tor network and check.torproject.org only.
+        Also carries `versions` (see list_providers): a warning when the server is older than the
+        installed StealthOps."""
         return await call(service.tor_status)
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True, destructive_hint=False,

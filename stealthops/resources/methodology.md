@@ -12,7 +12,11 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 - **Tool schemas after an upgrade.** Some MCP clients cache tool schemas for the life of
   a session. After upgrading StealthOps, a new parameter (e.g. `fresh` on `rdap_domain`
   and `urlscan_search`) may be rejected or silently dropped until the client reconnects
-  to the server or a new session starts.
+  to the server or a new session starts. `list_providers` and `tor_status` carry
+  `versions` (`server_version` = the running server, `installed_version` = the binary or
+  source on disk, `restart_needed`, `update_available`): when a warning says the server
+  is older than what is installed, ask the user to reconnect the MCP server (`/mcp` in
+  Claude Code) before relying on newly added tools.
 - **Passive first.** Exhaust third-party data (`lookup`, `dns_history`, `rdap_domain`)
   before anything that touches the target. Passive tools never contact the target or
   its nameservers.
@@ -141,7 +145,8 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 | Onion mirror | `active_fetch` `onion_addresses` / `onion_location` on the clearnet page, then `active_fetch` of the onion URL with `advertised_on=<that page>` (`onion_verification.matched`) | strong when the operator's own clearnet page or Onion-Location header names it; an address seen only on third-party lists is a claim |
 | Contact handles | `active_fetch` `contacts`: Telegram / Discord / WhatsApp / Signal links, e-mails, GitHub | strong for operator attribution when unique; ignore platform-wide links |
 | Asset filenames with `?v=` | kit build versions in asset URLs (`active_fetch` `asset_urls`) | medium |
-| Registrar + creation-date clustering | same registrar, nameservers and created within hours | medium |
+| Registrar + creation-date clustering | `registration_batches(domains, known=[...])`: per domain the NS pair at registration, the registrar while on that pair, creation date and first passive-DNS sighting; per shared pair, how many domains use it in passive DNS (`pair_small`). Grades: `batch` (same pair + registrar, created within `window_days`), `dns_timing_batch` (one creation date missing: first DNS sighting within the window instead), `same_registrar`, `pair_only`; `batches` joins the batch-graded domains. `re_registered` domains carry the new owner's creation date | **strong** for `batch` on a small pair; medium for `dns_timing_batch`; weak for `pair_only` and for any grade on a big shared pair (`pair_small: false`: registrar-default or provider NS) |
+| New items on a relation | `vt_relations_sweep(targets)` (default `itw_urls`): the first run stores every page on disk (baseline, nothing reported as new); later runs check page 1 only (1 call) and sweep all pages only when the total changed, reporting just the items not seen before (`new_items`, entities "new since the last sweep") and those gone (`no_longer_listed`). VirusTotal does not order these lists, so a full re-sweep is the only safe delta; `force=true` re-sweeps when an item was swapped without the total moving | depends on the relation: a new download URL for a known payload is a strong lead to fresh infrastructure |
 | Privacy-proxy contact ID | `privacy_proxy.id` from `rdap_domain` (e.g. Withheld for Privacy `<hash>.protect@withheldforprivacy.com`) | see below |
 | Reverse IP | other domains on the same IP | **noise on CDN/shared IPs** (thousands of domains on Cloudflare): ignore unless the IP is dedicated |
 
@@ -318,7 +323,12 @@ broad. Run `file_lookup` on a sibling to get its C2.
 downloaded and referrer files, Hybrid Analysis and Triage sandbox samples, ThreatFox IOCs and
 URLhaus URLs side by side, merged per hash with families, verdicts and dates. A family recurring
 across samples ties the host to it; a CDN IP or a popular name is contacted by unrelated malware
-(the tool warns), and referrer files only contain the string.
+(the tool warns), and referrer files only contain the string. Files no source flags are tagged
+`noise` and listed last: `benign_common_file` (Hybrid Analysis whitelists it, or it was first seen
+a year or more before the earliest detected sample: a generic file many servers serve) or
+`no_detections`; they don't count toward families, dates or `detected_count`. `file_lookup` says
+`assessment: likely benign` for a file no source flags. Pivots are never suggested on placeholder
+values ("Unknown", "None", all zeros).
 
 **Sandbox reports (Hybrid Analysis, free key).** `ha_file(hash)` reads the Falcon Sandbox report
 others already submitted (nothing is submitted): verdict, family, threat score, related parent and
@@ -335,7 +345,12 @@ none when only the generic AzureCloud range matches. `cdn: true` (CloudFront, Az
 Cloudflare, Fastly) means shared edge space: co-hosted names are not related. A cloud IP (EC2,
 Azure, Google Cloud, OCI) is re-used by successive customers: only names whose dates overlap the
 suspect activity belong to the same tenant, and the cloud provider is the recipient for a
-records request. For domains, `ns_lookup` with types CNAME/MX/TXT/NS reports AWS signals (the
+records request. Clouds without a published list (Tencent, Alibaba, Huawei, DigitalOcean, Vultr,
+Linode, Hetzner, OVH, Contabo, Scaleway, Gcore, M247, Hostinger, ...) are matched by the origin AS
+of the announced prefix: `basis: "asn"` (vs `"published list"`, which always wins), `asn`, and a
+GeoLite country/city as region (`region_basis: "geolite"`). An AS can announce space leased to
+other companies, so an AS-based answer is weaker: run `lookup` with provider `ripestat` and check
+`possible_leased_space` before naming the cloud in a report. For domains, `ns_lookup` with types CNAME/MX/TXT/NS reports AWS signals (the
 service behind a CNAME with its region, SES, Route 53) and `verification_tokens`: the
 `_amazonses` token and the TXT verification values of Meta, Apple, Atlassian, DocuSign and others
 each identify one account at that service, so the same value on two domains is a strong link

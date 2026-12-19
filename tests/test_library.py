@@ -358,3 +358,51 @@ class TestBulkEntitiesPerTarget:
         m = next(e for e in out["entities"] if e["value"] == shared)
         assert m["target_count"] == 12 and len(m["targets"]) == 10
         assert "entities" not in out["rows"][0]
+
+
+class TestVersionCheck:
+    def test_source_checkout_newer_on_disk(self, monkeypatch, tmp_path):  # noqa: ANN001
+        from stealthops import versioncheck
+        fake = tmp_path / "versioncheck.py"
+        (tmp_path / "_version.py").write_text('__version__ = "9.9.9"\n', encoding="utf-8")
+        monkeypatch.setattr(versioncheck, "__file__", str(fake))
+        monkeypatch.setattr(versioncheck, "latest_known", lambda: None)
+        data, warnings = versioncheck.status()
+        assert data["installed_version"] == "9.9.9" and data["restart_needed"] is True
+        assert "reconnect" in warnings[0] and data["server_version"] in warnings[0]
+
+    def test_same_version_and_update_available(self, monkeypatch):  # noqa: ANN001
+        from stealthops import versioncheck
+        from stealthops._version import __version__
+        monkeypatch.setattr(versioncheck, "installed_version", lambda: (__version__, "test"))
+        monkeypatch.setattr(versioncheck, "latest_known", lambda: None)
+        data, warnings = versioncheck.status()
+        assert data["restart_needed"] is False and warnings == []
+        monkeypatch.setattr(versioncheck, "latest_known", lambda: "99.0.0")
+        data, warnings = versioncheck.status()
+        assert data["update_available"] and "stealthops --update" in warnings[0]
+
+    def test_frozen_binary_replaced(self, monkeypatch, tmp_path):  # noqa: ANN001
+        import os
+        import subprocess
+        from stealthops import versioncheck
+        exe = tmp_path / "stealthops.exe"
+        exe.write_bytes(b"x")
+        monkeypatch.setattr(versioncheck.sys, "frozen", True, raising=False)
+        monkeypatch.setattr(versioncheck.sys, "executable", str(exe))
+        os.utime(exe, (versioncheck._START - 100, versioncheck._START - 100))
+        assert versioncheck.installed_version()[0] == versioncheck.__version__
+        os.utime(exe, (versioncheck._START + 100, versioncheck._START + 100))
+        calls = []
+
+        def fake_run(cmd, **kw):  # noqa: ANN001, ANN202
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="StealthOps 9.9.9\n")
+        monkeypatch.setattr(versioncheck.subprocess, "run", fake_run)
+        versioncheck._cache.clear()
+        assert versioncheck.installed_version()[0] == "9.9.9"
+        assert versioncheck.installed_version()[0] == "9.9.9" and len(calls) == 1   # cached per file
+
+    def test_list_providers_carries_versions(self, svc):  # noqa: ANN001
+        out = svc.list_providers()
+        assert out["versions"]["server_version"] and "restart_needed" in out["versions"]

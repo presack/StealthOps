@@ -114,6 +114,19 @@ def summarize(envs: dict[str, dict[str, Any]]) -> dict[str, Any]:
     elif envs.get("triage"):
         not_found.append("triage")
 
+    flagged = []
+    if vt.get("found") and (int((vt.get("last_analysis_stats") or {}).get("malicious") or 0)
+                            or int((vt.get("last_analysis_stats") or {}).get("suspicious") or 0)):
+        flagged.append("virustotal")
+    if mb.get("found"):
+        flagged.append("malwarebazaar")
+    ha_verdict = str(((ha.get("file") or {}).get("verdict") or (ha.get("report") or {}).get("verdict") or "")).lower()
+    if ha_verdict in ("malicious", "suspicious"):
+        flagged.append("hybridanalysis")
+    tg_score = (tg.get("report") or {}).get("score")
+    if isinstance(tg_score, (int, float)) and tg_score >= 6:
+        flagged.append("triage")
+    whitelisted = ha_verdict == "whitelisted" or bool((ha.get("file") or {}).get("whitelisted"))
     first_seen.sort()
     # Hybrid Analysis and AV labels sometimes give an exploit's CVE as the "family"
     cves = [f for f in families if re.fullmatch(r"(?i)cve-\d{4}-\d{4,}", str(f))]
@@ -123,6 +136,12 @@ def summarize(envs: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "family_names": families[:10], "exploits": [c.upper() for c in cves][:5], "names": names[:8], "signers": signers[:5],
         "first_seen": {"date": first_seen[0][0], "source": first_seen[0][1]} if first_seen else None,
     }
+    if found_in and not flagged:
+        out["assessment"] = ("likely benign: no source flags this file"
+                             + ("; Hybrid Analysis whitelists it" if whitelisted else "")
+                             + " (a generic file many servers serve is not a link)")
+    elif flagged:
+        out["flagged_by"] = flagged
     if len(families) > 1:
         out["family_note"] = ("sources name families differently (AV labels, YARA, sandbox parsers): agreement "
                               "between independent sources is the stronger signal")
@@ -221,6 +240,15 @@ SIMILAR_KINDS: dict[str, dict[str, str]] = {
 _SOURCE_KEY = {"malwarebazaar": "abusech", "hybridanalysis": "hybridanalysis", "triage": "triage"}
 
 
+_PLACEHOLDER_RE = re.compile(r"(?i)(unknown|none|null|nil|n/?a|-+|\?+|0+|undefined|not available)")
+
+
+def is_placeholder(text: Any) -> bool:
+    """Values sources print when they have none ("Unknown", "None", all zeros): never a pivot."""
+    value = str(text or "").strip()
+    return not value or bool(_PLACEHOLDER_RE.fullmatch(value))
+
+
 def pivot_queries(results: dict[str, Any], value: str) -> list[dict[str, str]]:
     """similar_samples calls worth making for this file, from what the sources reported."""
     mb = (results.get("malwarebazaar") or {}).get("data") or {}
@@ -230,7 +258,9 @@ def pivot_queries(results: dict[str, Any], value: str) -> list[dict[str, str]]:
 
     def add(kind: str, val: Any, why: str) -> None:
         text = str(val or "").strip()
-        if text and not any(q["kind"] == kind and q["value"] == text for q in out):
+        if is_placeholder(text):
+            return
+        if not any(q["kind"] == kind and q["value"] == text for q in out):
             out.append({"kind": kind, "value": text, "why": why,
                         "call": f"similar_samples(kind={kind!r}, value={text!r})"})
     add("imphash", mb.get("imphash") or (vt.get("pe_info") or {}).get("imphash") or
@@ -252,11 +282,52 @@ def _sample_rows(source: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
         sha = str(r.get("sha256") or "").lower()
         if len(sha) != 64:
             continue
+        verdict = str(r.get("verdict") or "").lower()
+        detected = whitelisted = None
+        if source == "hybridanalysis" and verdict:
+            detected = verdict in ("malicious", "suspicious")
+            whitelisted = verdict == "whitelisted"
+        elif source == "triage" and isinstance(r.get("score"), (int, float)):
+            detected = True if r["score"] >= 6 else (False if r["score"] <= 3 else None)
+        elif source == "malwarebazaar":
+            detected = True   # MalwareBazaar only takes malware
         rows.append({"sha256": sha, "first_seen": r.get("first_seen") or r.get("analysed") or r.get("submitted"),
                      "family": r.get("family"), "name": r.get("name"),
                      "verdict": r.get("verdict") or (f"score {r['score']}/10" if r.get("score") is not None else None),
-                     "source": source, "link": r.get("link")})
+                     "source": source, "link": r.get("link"), "detected": detected, "whitelisted": whitelisted})
     return rows
+
+
+# Sources that list only reported malware: a hash from them counts as detected.
+_MALWARE_ONLY_SOURCES = {"threatfox", "urlhaus", "malwarebazaar", "abusech"}
+BENIGN_AGE_DAYS = 365
+
+
+def tag_benign(samples: list[dict[str, Any]]) -> None:
+    """Mark merged samples no source flags: noise=benign_common_file when Hybrid Analysis whitelists the
+    file, or when it was first seen a year or more before the result's earliest detected sample (a
+    generic file many servers serve); else noise=no_detections.  Unassessed samples stay untagged."""
+    from datetime import datetime
+    def when(text: Any) -> datetime | None:
+        try:
+            return datetime.fromisoformat(str(text).replace("Z", "+00:00").replace(" UTC", "").strip()[:19])
+        except ValueError:
+            return None
+    detected_dates = [d for s in samples if s.get("detected") for d in [when(s.get("first_seen"))] if d]
+    earliest_bad = min(detected_dates) if detected_dates else None
+    for s in samples:
+        if s.get("detected") or not s.get("assessed"):
+            continue
+        first = when(s.get("first_seen"))
+        if s.get("whitelisted"):
+            s["noise"], s["noise_reason"] = "benign_common_file", "whitelisted by Hybrid Analysis"
+        elif first and earliest_bad and (earliest_bad - first).days >= BENIGN_AGE_DAYS:
+            s["noise"] = "benign_common_file"
+            s["noise_reason"] = (f"no detections; first seen {first.date()}, "
+                                 f"{(earliest_bad - first).days // 365}+ years before the earliest detected sample")
+        else:
+            s["noise"], s["noise_reason"] = "no_detections", "no source flags this file"
+    samples.sort(key=lambda s: bool(s.get("noise")))   # stable: keeps the order within each group
 
 
 def merge_samples(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -265,6 +336,12 @@ def merge_samples(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for r in rows:
         m = merged.setdefault(r["sha256"], {"sha256": r["sha256"], "families": [], "names": [], "verdicts": {},
                                             "sources": [], "links": {}, "relations": []})
+        detected = True if r.get("source") in _MALWARE_ONLY_SOURCES else r.get("detected")
+        if detected is not None:
+            m["assessed"] = True
+            m["detected"] = bool(m.get("detected")) or bool(detected)
+        if r.get("whitelisted"):
+            m["whitelisted"] = True
         _add(m["families"], str(r.get("family") or "").strip(" ./") or None)
         _add(m["names"], r.get("name"))
         if r.get("verdict"):
@@ -282,7 +359,7 @@ def merge_samples(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # plain-text copies first: the console renderer shows scalars, not lists
         flat = {"sha256": m["sha256"], "family": ", ".join(m["families"][:3]) or None,
                 "name": (m["names"] or [None])[0], "seen_by": "+".join(m["sources"])}
-        out.append({k: v for k, v in {**flat, **m}.items() if v not in (None, "", [], {})})
+        out.append({k: v for k, v in {**flat, **m}.items() if v not in (None, "", [], {}) or k == "detected"})
     # seen by most sources first, then newest
     out.sort(key=lambda m: (len(m.get("sources") or []), str(m.get("last_seen") or m.get("first_seen") or "")),
              reverse=True)
@@ -405,39 +482,59 @@ class SampleToolsMixin:
                     for item in ((block or {}).get("data") or {}).get("items") or []:
                         sha = str(item.get("sha256") or "").lower()
                         if len(sha) == 64:
+                            vt_bad = item.get("malicious")
                             rows.append({"sha256": sha, "source": "virustotal", "family": item.get("threat_label"),
                                          "name": item.get("name"), "first_seen": item.get("first_submission"),
-                                         "link": item.get("link")})
+                                         "link": item.get("link"),
+                                         "verdict": item.get("detections") and f"{item['detections']} engines",
+                                         "detected": (None if vt_bad is None else
+                                                      bool(vt_bad or item.get("suspicious")))})
             samples = merge_samples(rows)
+            tag_benign(samples)
+            noisy = [s for s in samples if s.get("noise")]
             data_ach = (results.get("abusech") or {}).get("data") or {}
             families: dict[str, int] = {}
             for s in samples:
+                if s.get("noise"):
+                    continue
                 for f in s.get("families") or []:
                     families[f] = families.get(f, 0) + 1
             for f in data_ach.get("malware_families") or []:
                 families.setdefault(f, 0)
             summary = {
                 "sample_count": len(samples),
+                "detected_count": sum(1 for s in samples if s.get("detected")),
+                "likely_benign": len(noisy),
                 "by_source": {src: sum(1 for s in samples if src in s.get("sources", [])) for src in
                               ("virustotal", "hybridanalysis", "triage") if any(src in s.get("sources", []) for s in samples)},
                 "families": dict(sorted(families.items(), key=lambda kv: -kv[1])[:10]),
                 "threatfox_iocs": data_ach.get("threatfox_ioc_count"), "urlhaus_urls": len(data_ach.get("urlhaus_urls") or []),
                 "feodo_listed": data_ach.get("feodo_listed"),
-                "first_seen": min((s["first_seen"] for s in samples if s.get("first_seen")), default=None),
+                # dates of the samples that matter: benign / undetected files left out
+                "first_seen": min((s["first_seen"] for s in samples if s.get("first_seen") and not s.get("noise")),
+                                  default=None),
                 "last_seen": max((s.get("last_seen") or s.get("first_seen") for s in samples
-                                  if s.get("last_seen") or s.get("first_seen")), default=None),
+                                  if (s.get("last_seen") or s.get("first_seen")) and not s.get("noise")), default=None),
                 "samples": samples[:50],
             }
+            if noisy:
+                warnings.append(f"{len(noisy)} file(s) no source flags as malicious (noise benign_common_file / "
+                                "no_detections, listed last): generic files many servers serve are not a link")
             if kind == "ip" and noise.cdn_for_ip(host):
                 warnings.insert(0, f"{host} is shared CDN space ({noise.cdn_for_ip(host)}): samples that contacted it "
                                    "are unrelated to each other")
-            elif len(samples) >= 40:
+            elif len(samples) - len(noisy) >= 40:
                 warnings.insert(0, "many samples: a popular or shared name/IP is contacted by unrelated malware; "
                                    "weigh families and dates, not the count")
-            found = [ent._entity("hash", s["sha256"], ",".join(s["sources"]), (s.get("relations") or
-                                 ["sandbox sample that contacted this"])[0],
-                                 first_seen=s.get("first_seen"), last_seen=s.get("last_seen"),
-                                 link=next(iter(s.get("links", {}).values()), None)) for s in samples]
+            found = []
+            for s in samples:
+                item = ent._entity("hash", s["sha256"], ",".join(s["sources"]), (s.get("relations") or
+                                   ["sandbox sample that contacted this"])[0],
+                                   first_seen=s.get("first_seen"), last_seen=s.get("last_seen"),
+                                   link=next(iter(s.get("links", {}).values()), None))
+                if s.get("noise"):
+                    item["noise"], item["noise_reason"] = s["noise"], s.get("noise_reason")
+                found.append(item)
             found += [e for e in other if str(e.get("value")).lower() != clean.lower()]
             return self._envelope("malware_contacts", clean, target_type=kind,
                                   results={"malware_contacts": {"ok": True, "class": "summary",

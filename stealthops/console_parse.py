@@ -153,6 +153,32 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
     elif cmd in ("tg", "triage") and len(parts) == 2 and \
             re.fullmatch(r"(?i)[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{128}", parts[1]):
         return "triage_file", {"file_hash": parts[1]}   # `tg <domain|ip>` stays a provider lookup
+    elif cmd == "job":
+        if len(parts) != 2:
+            return "usage: job <id>   (progress and results of a running sweep or bulk job)"
+        return "bulk_status", {"job_id": parts[1]}
+    elif cmd in ("vtsweep", "sweep"):
+        args = parts[1:]
+        force = any(a.lower() == "force" for a in args)
+        args = [a for a in args if a.lower() != "force"]
+        if not args:
+            return ("usage: vtsweep <hash|domain|ip>[,more] [relationship] [force]   "
+                    "(new items since the last sweep; default relationship itw_urls)")
+        rel = args[1] if len(args) > 1 else "itw_urls"
+        return "vt_relations_sweep", {"targets": args[0], "relationship": rel, "force": force, "wait_seconds": 120}
+    elif cmd in ("batches", "batch"):
+        opts = {k.lower(): v for k, v in (a.split("=", 1) for a in parts[1:] if "=" in a)}
+        names = ",".join(a for a in parts[1:] if "=" not in a)
+        if not names:
+            return ("usage: batches <d1,d2,...> [known=d3,d4] [window=3] [small=50]   "
+                    "(which domains were registered together)")
+        kwargs: dict = {"domains": names, "wait_seconds": 120}
+        if opts.get("known"):
+            kwargs["known"] = opts["known"]
+        for key, name in (("window", "window_days"), ("small", "small_pair_max")):
+            if opts.get(key, "").isdigit():
+                kwargs[name] = int(opts[key])
+        return "registration_batches", kwargs
     elif cmd in ("samples", "contacts"):
         target = parts[1] if len(parts) == 2 else (last_target if len(parts) == 1 else "")
         if not target:

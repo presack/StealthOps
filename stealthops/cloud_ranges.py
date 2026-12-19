@@ -18,6 +18,7 @@ local longest-prefix match.  Only the very first use on a machine waits for the 
 from __future__ import annotations
 
 import ipaddress
+import sys
 import json
 import os
 import threading
@@ -43,7 +44,8 @@ AWS_SERVICE_LABELS = {
     "IVS_LOW_LATENCY": "IVS low-latency", "EBS": "EBS",
 }
 PROVIDER_LABELS = {"aws": "AWS", "gcp": "Google Cloud", "oracle": "Oracle Cloud", "azure": "Azure",
-                   "cloudflare": "Cloudflare", "fastly": "Fastly"}
+                   "cloudflare": "Cloudflare", "fastly": "Fastly",
+                   "asn": "cloud AS prefixes (RIPEstat)"}
 CDN_SERVICES = {("aws", "CLOUDFRONT")}
 CDN_PROVIDERS = {"cloudflare", "fastly"}
 
@@ -184,8 +186,67 @@ def _fetch_azure():
     return _parse_azure(_get_json(_azure_newest_url()))
 
 
+# Clouds without a published list: attribution by origin AS (resources/cloud_asns.csv), prefixes
+# from RIPEstat announced-prefixes.  Kept in a separate index that answers only when no published
+# list matches, and marked basis "asn" (the AS may announce space it leases to others).
+RIPESTAT_PREFIXES = "https://stat.ripe.net/data/announced-prefixes/data.json"
+ASN_FETCH_WORKERS = 6
+
+
+def _resource(name: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", "")) / "resources" if getattr(sys, "_MEIPASS", None) else \
+        Path(__file__).parent / "resources"
+    return base / name
+
+
+def cloud_asns() -> dict[int, dict[str, str]]:
+    """{asn: {provider, kind}} from the bundled table."""
+    out: dict[int, dict[str, str]] = {}
+    try:
+        text = _resource("cloud_asns.csv").read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 3 and parts[0].isdigit():
+            out[int(parts[0])] = {"provider": parts[1], "kind": parts[2]}
+    return out
+
+
+def _asn_prefixes(asn: int) -> list[tuple[str, str, str]]:
+    data = _get_json(f"{RIPESTAT_PREFIXES}?resource=AS{asn}&sourceapp=stealthops")
+    rows = ((data or {}).get("data") or {}).get("prefixes") or []
+    return [(str(r["prefix"]), "", f"AS{asn}") for r in rows if isinstance(r, dict) and r.get("prefix")]
+
+
+def _fetch_asn():
+    from concurrent.futures import ThreadPoolExecutor
+    table = cloud_asns()
+    out: list[tuple[str, str, str]] = []
+    failed = 0
+    with ThreadPoolExecutor(max_workers=ASN_FETCH_WORKERS) as pool:
+        for rows in pool.map(lambda a: _safe_prefixes(a), sorted(table)):
+            if rows is None:
+                failed += 1
+            else:
+                out.extend(rows)
+    if table and failed > len(table) // 2:
+        raise ValueError(f"RIPEstat announced-prefixes failed for {failed} of {len(table)} networks")
+    return out
+
+
+def _safe_prefixes(asn: int) -> list[tuple[str, str, str]] | None:
+    try:
+        return _asn_prefixes(asn)
+    except Exception:
+        return None
+
+
 SOURCES = {"aws": _fetch_aws, "gcp": _fetch_gcp, "oracle": _fetch_oracle, "azure": _fetch_azure,
-           "cloudflare": _fetch_cloudflare, "fastly": _fetch_fastly}
+           "cloudflare": _fetch_cloudflare, "fastly": _fetch_fastly, "asn": _fetch_asn}
+ASN_SOURCE = "asn"
 
 
 # ---------------------------------------------------------------------------
@@ -251,11 +312,12 @@ def _path() -> Path:
 
 
 def _install(sources: dict[str, dict[str, Any]], origin: str, gen: int | None = None) -> None:
-    index = _Index(sources)
+    index = _Index({k: v for k, v in sources.items() if k != ASN_SOURCE})
+    asn_index = _Index({k: v for k, v in sources.items() if k == ASN_SOURCE})
     with _lock:
         if gen is not None and gen != _generation:
             return
-        _state.update(index=index, sources=sources, loaded_from=origin)
+        _state.update(index=index, asn_index=asn_index, sources=sources, loaded_from=origin)
 
 
 def load_entries(entries: dict[str, list[tuple[str, str, str]]], fetched_at: float | None = None) -> None:
@@ -270,7 +332,7 @@ def reset() -> None:
     global _thread, _last_start, _generation
     with _lock:
         _generation += 1
-        _state.update(index=None, sources={}, loaded_from=None)
+        _state.update(index=None, asn_index=None, sources={}, loaded_from=None)
     _thread = None
     _last_start = 0.0
     _done.clear()
@@ -367,11 +429,30 @@ def lookup(ip: str, wait: float = 0.0) -> dict[str, Any] | None:
         _done.wait(wait)
     index = _state.get("index")
     entry = index.match(ip) if index is not None else None
+    if entry is None:   # no published list: the AS-number fallback
+        asn_index = _state.get("asn_index")
+        entry = asn_index.match(ip) if asn_index is not None else None
     return _describe_entry(ip, entry) if entry else None
+
+
+ASN_NOTE = ("attributed by origin AS (no published range list): the AS may announce space it leases to other "
+            "companies; RIPEstat's possible_leased_space (lookup with provider ripestat) checks that")
+
+
+def _describe_asn_entry(ip: str, entry: dict[str, Any]) -> dict[str, Any]:
+    table = cloud_asns()
+    asns = [int(s[2:]) for s in entry.get("services") or [] if s.startswith("AS") and s[2:].isdigit()]
+    info = next((table[a] for a in asns if a in table), {})
+    out: dict[str, Any] = {"ip": ip, "provider": info.get("provider") or (f"AS{asns[0]}" if asns else "unknown"),
+                           "prefix": entry["prefix"], "basis": "asn", "asn": asns[0] if asns else None,
+                           "kind": info.get("kind"), "note": ASN_NOTE}
+    return {k: v for k, v in out.items() if v not in (None, "")}
 
 
 def _describe_entry(ip: str, entry: dict[str, Any]) -> dict[str, Any]:
     provider = entry["provider"]
+    if provider == ASN_SOURCE:
+        return _describe_asn_entry(ip, entry)
     services = list(entry.get("services") or [])
     if provider == "aws" and len(services) > 1 and "AMAZON" in services:
         services.remove("AMAZON")  # the general block also lists the specific service
@@ -384,7 +465,8 @@ def _describe_entry(ip: str, entry: dict[str, Any]) -> dict[str, Any]:
         labels = specific or []
     else:
         labels = [s for s in services if s and s != "Google Cloud"]
-    out: dict[str, Any] = {"ip": ip, "provider": PROVIDER_LABELS.get(provider, provider), "prefix": entry["prefix"]}
+    out: dict[str, Any] = {"ip": ip, "provider": PROVIDER_LABELS.get(provider, provider), "prefix": entry["prefix"],
+                           "basis": "published list"}
     if labels:
         out["service"] = ", ".join(labels)
     if entry.get("region") and entry["region"] not in ("GLOBAL", "global"):
@@ -434,7 +516,10 @@ def describe(ips: list[str], wait: float = 5.0) -> dict[str, Any]:
 def match_label(hit: dict[str, Any]) -> str:
     bits = [hit.get("provider") or "", hit.get("service") or "", hit.get("region") or ""]
     text = " ".join(b for b in bits if b)
-    return f"{text} ({hit.get('prefix')})" + (" [CDN]" if hit.get("cdn") else "")
+    via = f", AS{hit['asn']}" if hit.get("basis") == "asn" and hit.get("asn") else ""
+    geo = " [GeoLite]" if hit.get("region_basis") == "geolite" else ""
+    return (f"{text}{geo} ({hit.get('prefix')}{via})" + (" [CDN]" if hit.get("cdn") else "")
+            + (" [by AS number]" if hit.get("basis") == "asn" else ""))
 
 
 def format_lines(section: dict[str, Any]) -> list[str]:
@@ -447,7 +532,10 @@ def format_lines(section: dict[str, Any]) -> list[str]:
         lines.append(f"- {shown}: {label}")
     if section.get("unmatched"):
         shown = ", ".join(section["unmatched"][:5]) + (" ..." if len(section["unmatched"]) > 5 else "")
-        lines.append(f"- not in AWS / Azure / Google Cloud / Oracle / Cloudflare / Fastly ranges: {shown}")
+        lines.append(f"- not in AWS / Azure / Google Cloud / Oracle / Cloudflare / Fastly ranges or a known "
+                     f"cloud AS: {shown}")
+    if any(m.get("basis") == "asn" for m in section.get("matches") or []):
+        lines.append("  [by AS number]: the AS may announce space it leases to others (weaker than a published list)")
     if section.get("status") == "loading" and not section.get("matches"):
         lines.append("  (cloud range lists still downloading: try again in a moment)")
     if section.get("sources_unavailable"):

@@ -108,6 +108,8 @@ from stealthops.service.archive_tools import ArchiveToolsMixin
 from stealthops.service.otx_tools import OtxToolsMixin
 from stealthops.service.abuse_tools import AbuseToolsMixin
 from stealthops.service.file_tools import FileToolsMixin, SampleToolsMixin
+from stealthops.service.vt_sweep_tools import VtSweepMixin
+from stealthops.service.batch_tools import RegistrationBatchMixin
 from stealthops.service.whois_history_tools import WhoisHistoryMixin
 
 # A bare MD5 / SHA-1 / SHA-256 (lookup refuses it: see vt_file).
@@ -179,6 +181,8 @@ class StealthService(
     AbuseToolsMixin,
     FileToolsMixin,
     SampleToolsMixin,
+    VtSweepMixin,
+    RegistrationBatchMixin,
     WhoisHistoryMixin,
     ShodanScanMixin,
 ):
@@ -233,6 +237,16 @@ class StealthService(
         self._bulk_lock = threading.Lock()
 
     # ------------------------------------------------------------------ infra
+
+    def _sync_vt_budget(self) -> None:
+        """Bring the VirusTotal budget in line with the keys' own quotas BEFORE a job plans against it
+        (the sync otherwise happens on the first call: a plan read the 500/day default and refused)."""
+        if not self.enforce_budgets:
+            return
+        try:
+            self.manager.ordered_keys("virustotal")
+        except Exception:
+            pass
 
     def _engine(self, passive: bool, mode: str | None = None) -> StealthQueryEngine:
         return StealthQueryEngine(
@@ -489,8 +503,11 @@ class StealthService(
                 providers["shodan"]["scan_budget"] = budget.snapshot("shodan_scan")
                 providers["shodan"]["scans_enabled"] = self.allow_scans
             core = {name: cls for name, cls in COLLECTOR_TRAFFIC_CLASSES.items()}
+            from stealthops import versioncheck
+            versions, version_warnings = versioncheck.status()
             return self._envelope("list_providers", None, results={"providers": providers, "core_collectors": core},
-                                  cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP)
+                                  cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP, versions=versions,
+                                  warnings=version_warnings)
         return self._safe("list_providers", None, run)
 
     def _resolve_providers(self, requested: list[str] | str | None, target_type: str, warnings: list[str],
@@ -676,6 +693,14 @@ class StealthService(
             if target_type == "ip" and not offset:
                 from stealthops import cloud_ranges
                 hit = cloud_ranges.lookup(clean, wait=5.0)
+                if hit and hit.get("basis") == "asn":
+                    section = {"matches": [hit]}
+                    self._engine(passive=True).add_cloud_regions(section)
+                    rs = ((results.get("ripestat") or {}).get("data") or {}) if isinstance(results, dict) else {}
+                    if rs.get("possible_leased_space"):
+                        hit["possible_leased_space"] = True
+                        if rs.get("leasing_note"):
+                            hit["leasing_note"] = rs["leasing_note"]
                 if hit:
                     common["cloud"] = hit
                     if not hit.get("cdn"):

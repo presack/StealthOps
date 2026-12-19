@@ -252,6 +252,8 @@ STABLE_METHODS = (
     "file_lookup",
     "similar_samples",
     "malware_contacts",
+    "vt_relations_sweep",
+    "registration_batches",
 )
 def _read_user_env(names: set[str]) -> dict[str, str]:
     """User-level environment variables as stored now (Windows: HKCU\\Environment), so a long-running

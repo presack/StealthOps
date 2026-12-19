@@ -1,0 +1,37 @@
+# Cloud / VPS networks without a published IP range list: attribution by origin AS (StealthOps
+# cloud_ranges "asn" source; prefixes from RIPEstat announced-prefixes, refreshed daily).
+# Holder names checked against RIPEstat as-overview 2026-12-19. An AS can announce space it leases
+# to other companies: answers from this list are weaker than a provider's own published list.
+# asn,provider,kind
+132203,Tencent Cloud,cloud
+45090,Tencent (incl. Tencent Cloud),cloud
+45102,Alibaba Cloud,cloud
+37963,Alibaba Cloud (China),cloud
+134963,Alibaba Cloud (Singapore),cloud
+136907,Huawei Cloud,cloud
+55990,Huawei Cloud,cloud
+265443,Huawei Cloud (LATAM),cloud
+14061,DigitalOcean,cloud
+20473,Vultr,cloud
+63949,Akamai Connected Cloud (Linode),cloud
+24940,Hetzner,hosting
+213230,Hetzner Cloud,cloud
+212317,Hetzner Cloud,cloud
+16276,OVHcloud,hosting
+51167,Contabo,vps
+141995,Contabo (Asia),vps
+40021,Contabo (US),vps
+12876,Scaleway,cloud
+8560,IONOS,hosting
+60781,Leaseweb (NL),hosting
+28753,Leaseweb (DE),hosting
+53667,FranTech / BuyVM,vps
+9009,M247,hosting
+47583,Hostinger,hosting
+54290,Hostwinds,vps
+21859,Zenlayer,cloud
+199524,Gcore,cloud
+49505,Selectel,cloud
+36352,ColoCrossing,hosting
+22612,Namecheap hosting,hosting
+135377,UCloud,cloud

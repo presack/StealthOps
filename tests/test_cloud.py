@@ -52,7 +52,8 @@ class TestLookup:
     def test_cdn_and_global_region(self, ranges):
         hit = cr.lookup("203.0.113.200")
         assert hit["service"] == "CloudFront" and hit["cdn"] is True and "region" not in hit
-        assert cr.lookup("192.0.2.5") == {"ip": "192.0.2.5", "provider": "Fastly", "prefix": "192.0.2.0/24", "cdn": True}
+        assert cr.lookup("192.0.2.5") == {"ip": "192.0.2.5", "provider": "Fastly", "prefix": "192.0.2.0/24", "cdn": True,
+                                              "basis": "published list"}
 
     def test_other_providers_and_ipv6(self, ranges):
         assert cr.lookup("198.51.100.1")["provider"] == "Google Cloud"
@@ -235,3 +236,73 @@ class TestAzure:
         finally:
             cr._azure_candidates = real
         assert [c.method for c in netjail.calls][:2] == ["HEAD", "HEAD"]
+
+
+class TestAsnFallback:
+    def test_published_list_wins_and_asn_fallback(self):
+        cr.reset()
+        cr.load_entries({"gcp": [("198.51.100.0/25", "us-east1", "Google Cloud")],
+                         "asn": [("198.51.100.0/24", "", "AS132203"), ("203.0.113.0/24", "", "AS14061")]})
+        assert cr.lookup("198.51.100.10")["provider"] == "Google Cloud"            # published, more specific
+        hit = cr.lookup("198.51.100.200")                                          # only the AS list
+        assert hit["provider"] == "Tencent Cloud" and hit["basis"] == "asn" and hit["asn"] == 132203
+        assert hit["kind"] == "cloud" and "leases" in hit["note"]
+        label = cr.match_label(hit)
+        assert "AS132203" in label and "[by AS number]" in label
+        lines = cr.format_lines({"matches": [hit], "unmatched": []})
+        assert any("weaker than a published list" in line for line in lines)
+
+    def test_same_prefix_in_both_keeps_published(self):
+        cr.reset()
+        cr.load_entries({"aws": [("203.0.113.0/24", "us-east-1", "EC2")], "asn": [("203.0.113.0/24", "", "AS14061")]})
+        assert cr.lookup("203.0.113.9")["provider"] == "AWS"
+
+    def test_table_and_fetch(self, netjail):  # noqa: ANN001
+        from conftest import make_response
+        table = cr.cloud_asns()
+        assert table[132203]["provider"] == "Tencent Cloud" and table[14061]["provider"] == "DigitalOcean"
+        assert 16509 not in table and 15169 not in table and 8075 not in table   # published lists cover these
+        netjail.responder = lambda m, url, kw: make_response(url, 200, {"data": {"prefixes": [
+            {"prefix": "203.0.113.0/24"}, {"prefix": "2001:db8::/32"}]}})
+        rows = cr._fetch_asn()
+        assert ("203.0.113.0/24", "", "AS132203") in rows and len(rows) == 2 * len(table)
+        assert all("sourceapp=stealthops" in c.url for c in netjail.calls)
+
+    def test_fetch_fails_when_most_networks_fail(self, netjail):  # noqa: ANN001
+        from conftest import make_response
+        netjail.responder = lambda m, url, kw: make_response(url, 503, "down", content_type="text/plain")
+        with pytest.raises(ValueError):
+            cr._fetch_asn()
+
+
+GEOLITE = {"data": {"located_resources": [{"resource": "203.0.113.0/24", "locations": [
+    {"country": "US", "city": "Santa Clara", "resources": ["203.0.113.0/25"]},
+    {"country": "DE", "city": "Frankfurt am Main", "resources": ["203.0.113.128/26"]},
+    {"country": "SG", "city": "", "resources": ["203.0.113.192/26"]}]}]}}
+
+
+class TestGeoliteRegion:
+    def _engine(self, mode="stealth", up=True):  # noqa: ANN001, ANN202
+        from conftest import FakeTor
+        from stealthops.core_ops import QueryConfig, StealthQueryEngine
+        return StealthQueryEngine(FakeTor(up=up), QueryConfig(route_mode=mode, block_non_tor=True))
+
+    def test_region_per_sub_prefix_and_cached(self, netjail, isolated_env):  # noqa: ANN001
+        from conftest import make_response
+        netjail.responder = lambda m, url, kw: make_response(url, 200, GEOLITE)
+        eng = self._engine()
+        section = {"matches": [{"ip": "203.0.113.10", "prefix": "203.0.113.0/24", "basis": "asn", "provider": "X"},
+                               {"ip": "203.0.113.150", "prefix": "203.0.113.0/24", "basis": "asn", "provider": "X"},
+                               {"ip": "203.0.113.200", "prefix": "203.0.113.0/24", "basis": "published list"}]}
+        eng.add_cloud_regions(section)
+        m = section["matches"]
+        assert m[0]["region"] == "US Santa Clara" and m[0]["region_basis"] == "geolite"
+        assert m[1]["region"] == "DE Frankfurt am Main" and "region" not in m[2]   # published lists keep their own
+        assert "sourceapp=stealthops" in netjail.calls[0].url and netjail.calls[0].proxies is None  # stealth: direct
+        before = len(netjail.calls)
+        assert eng.geolite_location("203.0.113.0/24", "203.0.113.200") == {"country": "SG", "city": None}
+        assert len(netjail.calls) == before                                          # cached per prefix
+
+    def test_strict_without_tor_sends_nothing(self, netjail, isolated_env):  # noqa: ANN001
+        eng = self._engine(mode="strict", up=False)
+        assert eng.geolite_location("198.51.100.0/24", "198.51.100.10") is None and not netjail.calls

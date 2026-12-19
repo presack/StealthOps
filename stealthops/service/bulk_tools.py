@@ -65,6 +65,8 @@ class BulkToolsMixin:
                     row["_uncached"].append(t)
         if "censys" in plan:
             self._censys_budget_sync()  # the org credit balance caps the censys budget
+        if "virustotal" in plan:
+            self._sync_vt_budget()      # the keys' own quotas, not the 500/day default
         for p, row in plan.items():
             remaining = budget.snapshot(p).get("remaining") or {}
             left = [v for w, v in remaining.items() if w in ("day", "month")]
@@ -300,6 +302,24 @@ class BulkToolsMixin:
             warnings.append(f"{shared} entities are shared by more than one target (listed first): check noise "
                             "tags and the shared-infrastructure caveat before treating them as links")
         kind_extra: dict[str, Any] = {}
+        if job.get("kind") == "vt_sweep":
+            from stealthops.service.vt_sweep_tools import sweep_extras
+            with job["lock"]:
+                kind_extra = sweep_extras(job)
+            if kind_extra["new_item_count"]:
+                warnings.append(f"{kind_extra['new_item_count']} item(s) new since the last sweep (new_items; also "
+                                "the entities)")
+        if job.get("kind") == "registration_batches":
+            from stealthops.service.batch_tools import batch_extras
+            page = [dict(r) for r in page]
+            with job["lock"]:
+                kind_extra = batch_extras(job, page) if done else {"note": "grades appear when the job is done"}
+            if kind_extra.get("batches"):
+                warnings.append(f"{len(kind_extra['batches'])} registration batch(es) found (batches): leads, check "
+                                "pair_small and the grade_note before treating them as one actor")
+            if kind_extra.get("re_registered"):
+                warnings.append(f"{len(kind_extra['re_registered'])} domain(s) were re-registered (re_registered): their "
+                                "creation date is the new registration's, older history belongs to another owner")
         if job.get("kind") == "whois_history":
             from stealthops.service.whois_history_tools import PIVOT_NOTE, bulk_extras
             page = [dict(r) for r in page]

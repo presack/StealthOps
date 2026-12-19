@@ -850,8 +850,13 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
         lines.append(f"saved: {info.get('path')}  ({info.get('entity_count')} entities, {info.get('bytes')} bytes)")
     extras = [f"{k}: {_short(v)}" for k, v in result.items()
               if k not in _ENVELOPE_STANDARD and not k.startswith("_") and not isinstance(v, dict)
-              and v not in (None, "", [])]
+              and v not in (None, "", []) and not (isinstance(v, list) and isinstance(v[0], dict))]
     lines.extend(extras)
+    # lists of rows at the top level (job rows, new items): one line per row, like provider data
+    row_lists = {k: v for k, v in result.items() if k not in _ENVELOPE_STANDARD and not k.startswith("_")
+                 and isinstance(v, list) and v and isinstance(v[0], dict)}
+    if row_lists:
+        lines.extend(_data_lines(row_lists, full, indent=""))
     for source, entry in (result.get("results") or {}).items():
         if not isinstance(entry, dict):
             continue

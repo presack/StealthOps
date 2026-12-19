@@ -124,8 +124,11 @@ class ActiveToolsMixin:
                 "circuit": "isolated: this process has its own circuits (tor_new_circuit changes them)",
                 "error": None if ok else getattr(self.tor, "last_error", None) or "unverified",
             }
+            from stealthops import versioncheck
+            versions, version_warnings = versioncheck.status()
             return self._envelope("tor_status", None, results={"tor": {"ok": ok, "class": None, "cached_at": None,
                                                                        "data": data, "error": data["error"]}},
+                                  versions=versions, warnings=version_warnings,
                                   route={"mode": "tor-only", "passive_only": False, "tor_verified": ok,
                                          "fallback_used": False})
         return self._safe("tor_status", None, run)

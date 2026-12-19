@@ -364,6 +364,7 @@ class WhoisHistoryMixin:
                 warnings.append(f"{len(asked) - len(clean)} duplicate, non-domain or empty entries dropped")
             uncached = [d for d in clean if fresh or not cache.get(f"{d}\x1f40\x1f", WHOIS_HISTORY_SCOPE,
                                                                    ttl=WHOIS_HISTORY_TTL)]
+            self._sync_vt_budget()
             limits = budget.limits_for("virustotal") if self.enforce_budgets else {}
             remaining = (budget.snapshot("virustotal").get("remaining") or {}) if self.enforce_budgets else {}
             left = [v for w, v in remaining.items() if w in ("day", "month")]

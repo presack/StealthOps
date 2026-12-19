@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.67).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.68).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -52,6 +52,8 @@ of a missing key or a missing tool. Keep it short when everything is in place.
      unless the user wants them.
 2. **Version.** Report the version (`stealthops --version`). The user can update with `stealthops --update` (or
    `update` in the console). After an update, restart Claude so the MCP server reloads: new tools appear only then.
+   `list_providers` / `tor_status` show `versions`; a warning there means the running MCP server is older than the
+   installed one: ask the user to reconnect it (`/mcp`) before using new tools.
    Read the release notes (https://github.com/presack/StealthOps/releases) for what changed.
 3. **Keys.** Call `list_providers` and see "API keys" below. If high-value keys are missing, tell the user once, in a
    short table: what they would gain and where to get each key. Then carry on with what is available; don't repeat
@@ -77,7 +79,7 @@ one; StealthOps redacts keys from its own output.
 
 **Without any key** you still get: DNS (DoH), RDAP registration, M365/Google/AWS tenant signals and service
 verification tokens, cloud hosting and Tor exit/relay status of every IP (AWS/Azure/Google Cloud/Oracle/Cloudflare/
-Fastly ranges, Tor Project lists), HTTP headers
+Fastly ranges, other clouds and hosters by AS number, Tor Project lists), HTTP headers
 through Tor, certificate transparency (crt.sh), RIPEstat (registration, routing history, transfers, RPKI,
 upstreams), Spamhaus DROP, PeeringDB, Tor exit/relay checks, Mnemonic passive DNS (small anonymous quota), Wayback
 Machine, ipinfo (free tier), Tranco popularity, the case and evidence stores, and the active tools.
@@ -156,6 +158,7 @@ closed last time.
 | Bulk triage (up to 500) | `bulk_lookup` → `bulk_status` | providers |
 | Current registration | `rdap_domain` (privacy-proxy ID in `privacy_proxy.id`) | registries, no key |
 | **Registration history** | `whois_history` (one domain), `whois_history_bulk` → `bulk_status` (many). `ns_filter=` gives the registrar(s) while on given name servers | VirusTotal (1 call per 40 snapshots) |
+| **Registration batches** | `registration_batches(domains, known=[...])` → `bulk_status`: graded batch / DNS-timing batch / same registrar / pair only per domain, `batches`, `pair_small` (how widely the NS pair is shared) | VirusTotal + passive DNS |
 | Current DNS | `ns_lookup` (DoH **through Tor**; also AWS signals, verification tokens, cloud hosting of the answers) | Tor, no key |
 | Historical DNS | `dns_history` (`scope` name/subdomains/both) | DNSDB / Validin; Mnemonic (free) without DNSDB |
 | Reverse NS/MX/WHOIS | `reverse_lookup` | DNSDB, ViewDNS, SecurityTrails |
@@ -165,6 +168,7 @@ closed last time.
 | Shodan | `shodan_search` (1 credit per page), `shodan_history` (free), `fingerprint_search` | Shodan |
 | Censys | `censys_search`, `censys_history`, `censys_credits` (free) | Censys (paid organization for search/history) |
 | VirusTotal relations | `vt_relations` (domains, IPs, URLs and files: `itw_urls`, `contacted_*`, `referrer_files`, `resolutions`) | VirusTotal |
+| New relation items | `vt_relations_sweep(targets)` (default `itw_urls`): stores the full list, later runs report only new items; 1 call when page 1's total is unchanged | VirusTotal |
 | **Malware ↔ infrastructure** | `malware_contacts` (samples that contacted, were downloaded from or link to a domain/IP/URL: VirusTotal, Hybrid Analysis, Triage, ThreatFox, URLhaus, merged per hash) | those keys |
 | Sibling samples | `similar_samples(kind, value)`: imphash, dhash_icon, signer, serial, yara, similar_to, ssdeep, family, tag ... (`file_lookup` lists the calls worth making in `file_summary.pivot_queries`) | abuse.ch, Hybrid Analysis, Triage |
 | File report / sandbox | `file_lookup` first (every source below side by side; `lookup` with a hash does the same), then `vt_file` (`behaviour=` for sandbox data), `bazaar_file` (MalwareBazaar + YARAify rules), `ha_file` (Hybrid Analysis), `triage_file` (Triage: extracted C2 config). MalwareBazaar's block adds ThreatFox C2 IOCs and URLhaus download URLs for the file; VirusTotal's adds IDS alerts (with destinations) and Sigma rules from its sandboxes | VirusTotal, abuse.ch, Hybrid Analysis, Triage |
@@ -336,6 +340,11 @@ values such as registrar names before diffing.
 - **Infrastructure → samples.** `malware_contacts` on a domain or IP lists the samples that called it, with families
   and dates. A family that recurs across samples ties the host to that family; on CDN or popular shared hosts the
   list is unrelated malware (the tool warns).
+- **Benign files.** Files no source flags are tagged `noise` (`benign_common_file`: whitelisted, or first seen a year+
+  before the earliest detected sample; else `no_detections`) and listed last. A generic file many servers serve is
+  not a link between them.
+- **New download URLs.** `vt_relations_sweep` on a payload hash (`itw_urls`) keeps the full URL list locally; re-run it
+  to see only the URLs added since (new delivery infrastructure). The first run is the baseline.
 - **Sibling samples.** Run `similar_samples` from `file_summary.pivot_queries`, then `file_lookup` the new hashes for
   their C2. Strength varies: a shared code-signing certificate serial is strong (stolen or bought certificates are
   used by few actors); an icon hash (`dhash_icon`) or imphash is medium and needs a count first (packers, installers
@@ -358,7 +367,9 @@ values such as registrar names before diffing.
   hosts, it's noise.
 - **Recycled cloud IPs** (AWS, Azure, Google Cloud, Oracle). Hostnames that pointed at a cloud IP are often earlier or later tenants. Use them only when
   the dates overlap the suspect service's span. The `cloud` block names the provider, service and region: the
-  recipient for a records request. `cdn: true` space is shared edge, never a link.
+  recipient for a records request. `cdn: true` space is shared edge, never a link. `basis: "asn"` (Tencent, Alibaba,
+  DigitalOcean, Hetzner, OVH, ...: no published list) means the cloud was inferred from the announcing AS; check
+  RIPEstat's `possible_leased_space` before naming it in a report.
 - **AWS and SaaS accounts.** The `_amazonses` token and service verification TXT values (Meta, Apple, Atlassian,
   DocuSign, ...) identify one account each: the same value on two domains is a strong link (`record_search`).
 - **Reverse IP on cloud hosting is thin.** Passive DNS (`dns_history`) is the main source; the others cross-check.
@@ -387,9 +398,14 @@ values such as registrar names before diffing.
   | Grade | Pair | Registrar | Timing | Weight |
   |---|---|---|---|---|
   | batch | same | same | created within ~3 days | Uncertain-to-Probable clustering |
+  | DNS-timing batch | same | same or unknown | no creation date; first passive-DNS sighting within ~3 days | weaker than batch |
   | same registrar | same | same | dates apart | weak |
   | pair only | same | — | — | Uncertain |
 
+  `registration_batches(domains, known=[<domains already tied to the actor>])` computes these grades (`window_days`,
+  default 3) with the matched siblings and day gaps, and counts how many domains share each pair in passive DNS:
+  on a big pair (`pair_small: false`) every grade is weak. Re-registered domains (`re_registered`) carry the new
+  owner's creation date.
 - **Namecheap Withheld-for-Privacy hash** is issued **per domain**: same hash = linked (strong); different hashes
   prove nothing. The privacy service's own organization/name values are shared by all its customers: never a link.
 - **Google site verification and other TXT tokens:** the same token on several domains means a shared account

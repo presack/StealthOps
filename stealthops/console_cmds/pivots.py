@@ -21,6 +21,8 @@ _ACTIVITY = {
     "file_lookup": "Asking the malware sources (VirusTotal, MalwareBazaar, Hybrid Analysis, Triage)",
     "malware_contacts": "Collecting samples (VirusTotal, Hybrid Analysis, Triage, abuse.ch)",
     "similar_samples": "Searching for similar samples",
+    "vt_relations_sweep": "Sweeping VirusTotal relationship pages",
+    "registration_batches": "Reading WHOIS history and passive DNS",
 }
 
 

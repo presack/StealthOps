@@ -274,6 +274,65 @@ class StealthQueryEngine(
             _cache.put(reg, "tranco", out)
         return out
 
+    GEOLITE_TTL = 7 * 86400
+
+    def geolite_location(self, prefix: str, ip: str) -> dict[str, Any] | None:
+        """Country / city of an IP from RIPEstat's MaxMind GeoLite data, asked per announced prefix
+        (one call covers every IP in it; cached 7 days).  RIPEstat sees the prefix, so it rides the
+        "registry" route (Tor in strict).  None when unknown or unavailable."""
+        from stealthops import cache as _cache
+        key = prefix.encode().hex()
+        hit = _cache.get(key, "geolite:prefix", ttl=self.GEOLITE_TTL)
+        if hit:
+            located = hit[0]
+        else:
+            try:
+                proxies = self._proxies_for("registry")
+            except RuntimeError:
+                return None
+            try:
+                response = routed_get("https://stat.ripe.net/data/maxmind-geo-lite/data.json", proxies,
+                                      params={"resource": prefix, "sourceapp": "stealthops"},
+                                      headers={"accept": "application/json"}, timeout=(3, 15))
+                response.raise_for_status()
+                data = (response.json() or {}).get("data") or {}
+            except Exception:
+                return None
+            located = []
+            for res in data.get("located_resources") or []:
+                for loc in res.get("locations") or []:
+                    located.append({"country": loc.get("country"), "city": loc.get("city"),
+                                    "resources": list(loc.get("resources") or [])})
+            _cache.put(key, "geolite:prefix", located)
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return None
+        best: tuple[int, dict[str, Any]] | None = None
+        for loc in located or []:
+            for res in loc.get("resources") or []:
+                try:
+                    net = ipaddress.ip_network(res, strict=False)
+                except ValueError:
+                    continue
+                if addr.version == net.version and addr in net and (best is None or net.prefixlen > best[0]):
+                    best = (net.prefixlen, loc)
+        if not best or not (best[1].get("country") or best[1].get("city")):
+            return None
+        return {"country": best[1].get("country") or None, "city": best[1].get("city") or None}
+
+    def add_cloud_regions(self, cloud: dict[str, Any]) -> None:
+        """Fill region for matches attributed by AS number (no published list): GeoLite city/country."""
+        todo = [m for m in cloud.get("matches") or [] if m.get("basis") == "asn" and not m.get("region")]
+        if not todo:
+            return
+        with ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
+            found = list(pool.map(lambda m: self.geolite_location(m["prefix"], m["ip"]), todo))
+        for match, loc in zip(todo, found):
+            if loc:
+                match["region"] = " ".join(v for v in (loc.get("country"), loc.get("city")) if v)
+                match["region_basis"] = "geolite"
+
     def tenant_lookup(self, domain: str, dns_data: dict[str, Any] | None = None, mx_data: dict[str, Any] | None = None) -> dict[str, Any]:
         """Standalone cloud tenant lookup (console `m365`). Fetches TXT/MX if not supplied."""
         raw = self.tenant_probe(domain)
@@ -618,6 +677,7 @@ class StealthQueryEngine(
         cloud_ips = [lookup_target] if is_ip else list((address_data or {}).get("addresses") or [])
         cloud = cloud_ranges.describe(cloud_ips)
         if cloud.get("checked"):
+            self.add_cloud_regions(cloud)
             final["cloud_hosting"] = cloud
         if cloud_ips:
             from stealthops.enrichment.providers import torproject  # downloaded lists only: no per-IP call
