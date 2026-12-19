@@ -145,7 +145,7 @@ class TestShodanKeys:
         svc._refresh_keys()
         assert svc.manager._keys["shodan"] == [PAID, DEV]
         assert svc._key_source("shodan") == {"keys_configured": 2,
-                                             "key_source": "user environment (changed since start)"}
+                                             "key_source": "user environment (newer than this process's copy)"}
         keys_file(SHODAN_API_KEY=DEV)  # keys.env wins over the user environment
         svc._refresh_keys()
         assert svc.manager._keys["shodan"] == [DEV] and svc._key_source("shodan")["key_source"] == "keys.env"
@@ -158,6 +158,16 @@ class TestShodanKeys:
         svc._refresh_keys()
         assert svc.manager._keys["shodan"] == [PAID]
 
+
+    def test_inherited_subset_takes_user_variable(self, keys_file, monkeypatch) -> None:  # noqa: ANN001
+        """A shell opened before the second key was added: the inherited list is a strict subset."""
+        from stealthops import service
+        monkeypatch.setattr(service, "_read_user_env", lambda names: {"SHODAN_API_KEY": f"{DEV},{PAID}"})
+        monkeypatch.setenv("SHODAN_API_KEY", DEV)
+        svc = _svc()
+        svc._refresh_keys()
+        assert svc.manager._keys["shodan"] == [DEV, PAID]
+        assert svc._key_source("shodan")["key_source"] == "user environment (newer than this process's copy)"
 
     def test_user_environment_used_when_process_has_none(self, keys_file, monkeypatch) -> None:  # noqa: ANN001
         """A server launched from a session older than the key: the user variable is the only copy."""

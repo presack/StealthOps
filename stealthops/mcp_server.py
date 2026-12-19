@@ -122,8 +122,9 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         provider except on-demand ones such as Validin, which must be named; Mnemonic passive DNS
         runs only when DNSDB has no key). IP results carry `cloud` when the IP is in a published
         AWS / Google Cloud / Oracle / Cloudflare / Fastly range (provider, service, region, prefix);
-        `torproject` says whether an IP is a Tor exit or relay; `hybridanalysis` lists sandbox
-        samples that contacted a domain or IP. Providers that don't
+        `torproject` says whether an IP is a Tor exit or relay; `hybridanalysis` and `triage` list
+        sandbox samples that contacted a domain or IP. A file hash (MD5/SHA-1/SHA-256) as target
+        returns file_lookup's combined file report instead. Providers that don't
         apply or have no key are listed once in `skipped`. Results are cached for 6 hours;
         fresh=true bypasses the cache (spends quota).
 
@@ -454,6 +455,63 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         command lines. The lookup provider `hybridanalysis` (alias ha) answers the reverse question for a
         domain or IP: samples whose sandbox run contacted it."""
         return await call(service.ha_file, file_hash, fresh=fresh, defang=defang)
+
+    @server.tool(annotations=passive)
+    async def triage_file(file_hash: str, fresh: bool = False, defang: bool = False) -> dict[str, Any]:
+        """Recorded Future Triage (tria.ge) report for one file hash (MD5, SHA-1, SHA-256 or SHA-512;
+        passive: searches existing public submissions, never submits; needs TRIAGE_API_KEY; 2 calls;
+        cached 24 h). results.triage.data: found, submissions, other_submissions (links), report =
+        newest finished analysis: score (0-10), family, tags, signatures (name, score, attck),
+        attack_techniques, contacted_domains / contacted_ips / urls, and malware_configs extracted by
+        Triage's family parsers (family, c2, botnet, campaign, version, mutex, dns, keys, dropper urls,
+        exfiltration credentials as protocol/host/user only). Entities: C2 / dropper / exfiltration hosts
+        from the configs (strong pivots; `port_seen` when the C2 was host:port), contacted hosts
+        (Windows background tagged noise=sandbox_background, listed last), the file's other hashes.
+        Field names follow Triage's documentation and are not yet checked against a live answer."""
+        return await call(service.triage_file, file_hash, fresh=fresh, defang=defang)
+
+    @server.tool(annotations=passive)
+    async def malware_contacts(target: str, fresh: bool = False, defang: bool = False) -> dict[str, Any]:
+        """Which malware samples contacted, were downloaded from, or link to a domain / IP / URL (passive;
+        never contacts the target): VirusTotal communicating / downloaded / referrer files, Hybrid
+        Analysis and Triage sandbox samples, ThreatFox IOCs and URLhaus URLs, run in parallel.
+        results.malware_contacts.data: sample_count, by_source, families (count of samples), threatfox_iocs,
+        urlhaus_urls, feodo_listed, first_seen / last_seen, samples (merged per sha256: families, names,
+        verdicts per source, sources, links, relations). Each source's own block follows. Shared CDN IPs
+        and popular names are contacted by unrelated malware: a warning says so. Next: file_lookup on a
+        sample hash."""
+        return await call(service.malware_contacts, target, fresh=fresh, defang=defang)
+
+    @server.tool(annotations=passive)
+    async def similar_samples(kind: str, value: str, sources: list[str] | None = None, limit: int = 25,
+                              fresh: bool = False, defang: bool = False) -> dict[str, Any]:
+        """Sibling samples that share an attribute (passive): kind = imphash, tlsh, telfhash, gimphash,
+        dhash_icon (MalwareBazaar), ssdeep, authentihash, similar_to = a sha256 (Hybrid Analysis'
+        similarity search), family, tag (MalwareBazaar, Hybrid Analysis, Triage), yara (rule name),
+        signer (code-signing subject CN), issuer, serial, clamav (MalwareBazaar; tlsh is an exact match
+        there, not a similarity search), filename (Hybrid
+        Analysis). One call per source that supports the kind and has a key; cached 24 h. Samples merged
+        per sha256 (families, names, verdicts, sources, links). file_lookup's file_summary.pivot_queries
+        lists the calls worth making for a file. A shared signer serial or imphash is a strong link;
+        family and tag searches are broad."""
+        return await call(service.similar_samples, kind, value, sources=sources, limit=limit, fresh=fresh,
+                          defang=defang)
+
+    @server.tool(annotations=passive)
+    async def file_lookup(file_hash: str, fresh: bool = False, defang: bool = False,
+                          behaviour: bool = False) -> dict[str, Any]:
+        """Every malware source with a key for one file hash, side by side (passive; never submits):
+        VirusTotal (vt_file), MalwareBazaar + YARAify (bazaar_file), Hybrid Analysis (ha_file), Triage
+        (triage_file), run in parallel. results.file_summary.data: found_in / not_found_in, verdicts
+        per source (VT engines, MalwareBazaar listing, YARA rule count, HA verdict + threat score,
+        Triage score + configs), family_names (as each source names them), names, signers, earliest
+        first_seen with its source. Each source's own block follows under results; entities from all
+        sources merged. Sources without a key are listed in `skipped`. behaviour=true adds VirusTotal
+        sandbox data (see vt_file). file_summary.pivot_queries: similar_samples calls worth making
+        (imphash, icon, TLSH, signer, serial, similar_to). MalwareBazaar's block comes with ThreatFox (C2
+        IOCs reported for the sample) and URLhaus (URLs that served it). Use the single-source tools for
+        paging or a deeper look."""
+        return await call(service.file_lookup, file_hash, fresh=fresh, defang=defang, behaviour=behaviour)
 
     @server.tool(annotations=passive)
     async def otx_pulse(pulse_id: str, types: list[str] | str | None = None, limit: int = 100, offset: int = 0,

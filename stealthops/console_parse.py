@@ -111,6 +111,21 @@ def shodan_account_line(accounts: list[dict]) -> str | None:
     return ("  Shodan account: " + "; ".join(parts)) if parts else None
 
 
+def vt_account_line(accounts: list[dict]) -> str | None:
+    """VirusTotal keys for the providers command: daily quota used / allowed per key."""
+    parts = []
+    for a in accounts:
+        if a.get("error"):
+            parts.append(f"key {a.get('index')}: {a['error']}")
+            continue
+        allowed = a.get("daily_allowed")
+        label = "unlimited" if isinstance(allowed, int) and allowed >= 10_000_000 else allowed
+        state = " (used up today)" if isinstance(allowed, int) and a.get("daily_used", 0) >= allowed else ""
+        parts.append(f"key {a.get('index')}: {a.get('daily_used')}/{label} today"
+                     f"{' (public API)' if a.get('public') else ''}{state}")
+    return ("  VirusTotal keys: " + "; ".join(parts) + " (the key with the most quota left is used first)") if parts else None
+
+
 def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, dict] | str | None:
     """Map a console line to (service method, kwargs) for the pivot commands; a str is a usage
     or error message; None means "not a pivot command" (e.g. `shodan <ip>` = provider lookup)."""
@@ -135,6 +150,23 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
     elif cmd in ("ha", "hybrid", "hybridanalysis", "hafile") and len(parts) == 2 and \
             re.fullmatch(r"(?i)[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}", parts[1]):
         return "ha_file", {"file_hash": parts[1]}   # `ha <domain|ip>` stays a provider lookup
+    elif cmd in ("tg", "triage") and len(parts) == 2 and \
+            re.fullmatch(r"(?i)[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{128}", parts[1]):
+        return "triage_file", {"file_hash": parts[1]}   # `tg <domain|ip>` stays a provider lookup
+    elif cmd in ("samples", "contacts"):
+        target = parts[1] if len(parts) == 2 else (last_target if len(parts) == 1 else "")
+        if not target:
+            return "usage: samples <domain|ip|url>   (malware that contacted it: VT, Hybrid Analysis, Triage, abuse.ch)"
+        return "malware_contacts", {"target": target}
+    elif cmd == "similar":
+        if len(parts) < 3:
+            return ("usage: similar <kind> <value>   kinds: imphash tlsh dhash_icon ssdeep similar_to family tag yara "
+                    "signer issuer serial clamav filename gimphash telfhash authentihash")
+        return "similar_samples", {"kind": parts[1].lower(), "value": " ".join(parts[2:])}
+    elif cmd in ("file", "hash"):
+        if len(parts) != 2 or not re.fullmatch(r"(?i)[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}", parts[1]):
+            return "usage: file <md5|sha1|sha256>   (every malware source with a key, side by side)"
+        return "file_lookup", {"file_hash": parts[1]}
     elif cmd == "otx" and sub == "pulse":
         words, opts = _split_options(parts[2:], {"type", "n"})
         if len(words) != 1:

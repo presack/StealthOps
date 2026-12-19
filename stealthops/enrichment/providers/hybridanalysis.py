@@ -227,3 +227,20 @@ def file_report(file_hash: str, key: str) -> dict[str, Any]:
     out.update(partial)
     out["calls_made"] = len(calls)
     return out
+
+
+# kind -> search/terms field
+HA_PIVOTS = {"similar_to": "similar_to", "imphash": "imp_hash", "ssdeep": "ssdeep", "authentihash": "authentihash",
+             "family": "vx_family", "filename": "filename", "tag": "tag", "domain": "domain", "ip": "host",
+             "url": "url"}
+
+
+def search_terms(kind: str, value: str, key: str) -> dict[str, Any]:
+    """Samples by one search/terms field (similar_to = sha256 of a file; at most 50).  1 call."""
+    calls: list[str] = []
+    body, error = _request("POST", "/search/terms", key, calls, data={HA_PIVOTS[kind]: value})
+    if error:
+        return {"source": "hybridanalysis", "error": error}
+    rows = [r for r in (body or {}).get("result") or [] if isinstance(r, dict)]
+    samples = sorted((_search_row(r) for r in rows), key=lambda r: str(r.get("analysed") or ""), reverse=True)
+    return {"source": "hybridanalysis", "samples": samples, "count": int((body or {}).get("count") or len(samples))}

@@ -55,8 +55,10 @@ def _status_error(body: dict[str, Any], label: str) -> str:
     return f"{label}: {status}"
 
 
-def _threatfox(term: str, key: str) -> tuple[dict[str, Any], str]:
-    body, error = _post(THREATFOX, key, json={"query": "search_ioc", "search_term": term})
+def _threatfox(term: str, key: str, by_hash: bool = False) -> tuple[dict[str, Any], str]:
+    """search_ioc (an IOC) or search_hash (IOCs tied to a malware sample)."""
+    query = {"query": "search_hash", "hash": term} if by_hash else {"query": "search_ioc", "search_term": term}
+    body, error = _post(THREATFOX, key, json=query)
     if error:
         return {}, f"threatfox: {error}"
     error = _status_error(body, "threatfox")
@@ -368,3 +370,73 @@ def yaraify_info(file_hash: str, key: str) -> dict[str, Any]:
            "rules": list(rules.values())[:40], "rule_count": len(rules), "clamav": clamav[:20],
            "tasks": len(tasks), "link": f"https://yaraify.abuse.ch/sample/{meta.get('sha256_hash') or file_hash}/"}
     return {k: v for k, v in out.items() if v not in (None, "", [])}
+
+
+# --------------------------------------------------------------------------- hash pivots
+
+def threatfox_hash(file_hash: str, key: str) -> dict[str, Any]:
+    """ThreatFox IOCs (C2 servers, payload URLs) reported for a malware sample.  1 call."""
+    tf, error = _threatfox(str(file_hash).lower(), key, by_hash=True)
+    if error:
+        return {"source": "threatfox", "error": error}
+    iocs = tf.get("iocs") or []
+    return {"source": "threatfox", "found": bool(iocs), "ioc_count": len(iocs), "iocs": iocs[:50],
+            "malware_families": sorted({i["malware"] for i in iocs if i.get("malware")})}
+
+
+def urlhaus_payload(file_hash: str, key: str) -> dict[str, Any]:
+    """URLhaus: the URLs that served this file, with first/last seen.  1 call (MD5 or SHA-256)."""
+    value = str(file_hash).lower()
+    field = {32: "md5_hash", 64: "sha256_hash"}.get(len(value))
+    if not field:
+        return {"source": "urlhaus", "found": False, "note": "URLhaus takes MD5 or SHA-256"}
+    body, error = _post(f"{URLHAUS}/payload/", key, data={field: value})
+    if error:
+        return {"source": "urlhaus", "error": f"urlhaus: {error}"}
+    status = str(body.get("query_status") or "")
+    if status != "ok":
+        return {"source": "urlhaus", "found": False} if status.startswith("no_") or status == "" else \
+            {"source": "urlhaus", "error": f"urlhaus: {status}"}
+    urls = [{k: v for k, v in {"url": u.get("url"), "status": u.get("url_status"), "first_seen": u.get("firstseen"),
+                                "last_seen": u.get("lastseen"), "filename": u.get("filename"),
+                                "link": u.get("urlhaus_reference")}.items() if v not in (None, "")}
+            for u in body.get("urls") or [] if isinstance(u, dict) and u.get("url")]
+    urls.sort(key=lambda u: str(u.get("first_seen") or ""), reverse=True)
+    out = {"source": "urlhaus", "found": True, "first_seen": body.get("firstseen"), "last_seen": body.get("lastseen"),
+           "url_count": _int(body.get("url_count")), "signature": body.get("signature"),
+           "file_type": body.get("file_type"), "urls": urls[:50],
+           "online_urls": sum(1 for u in urls if u.get("status") == "online"),
+           "link": f"https://urlhaus.abuse.ch/browse.php?search={value}"}
+    return {k: v for k, v in out.items() if v not in (None, "", [])}
+
+
+# kind -> (MalwareBazaar query, form field)
+BAZAAR_PIVOTS: dict[str, tuple[str, str]] = {
+    "imphash": ("get_imphash", "imphash"), "tlsh": ("get_tlsh", "tlsh"), "telfhash": ("get_telfhash", "telfhash"),
+    "gimphash": ("get_gimphash", "gimphash"), "dhash_icon": ("get_dhash_icon", "dhash_icon"),
+    "family": ("get_siginfo", "signature"), "tag": ("get_taginfo", "tag"), "yara": ("get_yarainfo", "yara_rule"),
+    "signer": ("get_subjectinfo", "subject_cn"), "issuer": ("get_issuerinfo", "issuer_cn"),
+    "serial": ("get_certificate", "serial_number"), "clamav": ("get_clamavinfo", "clamav"),
+}
+
+
+def bazaar_search(kind: str, value: str, key: str, limit: int = 50) -> dict[str, Any]:
+    """MalwareBazaar samples sharing an attribute (imphash, TLSH, icon dhash, family, tag, YARA rule,
+    code-signing subject / issuer / serial, ClamAV signature).  1 call, newest first."""
+    query, field = BAZAAR_PIVOTS[kind]
+    body, error = _post(BAZAAR, key, data={"query": query, field: value, "limit": max(1, min(int(limit), 1000))})
+    if error:
+        return {"source": "malwarebazaar", "error": f"malwarebazaar: {error}"}
+    status = str(body.get("query_status") or "")
+    if status != "ok":
+        if status.startswith("no_") or status.endswith("_not_found") or status == "":
+            return {"source": "malwarebazaar", "samples": []}
+        return {"source": "malwarebazaar", "error": f"malwarebazaar: {status}"}
+    rows = [r for r in body.get("data") or [] if isinstance(r, dict) and r.get("sha256_hash")]
+    samples = [{k: v for k, v in {
+        "sha256": str(r["sha256_hash"]).lower(), "first_seen": r.get("first_seen"), "name": r.get("file_name"),
+        "type": r.get("file_type"), "family": r.get("signature"), "tags": r.get("tags"), "reporter": r.get("reporter"),
+        "link": f"https://bazaar.abuse.ch/sample/{r['sha256_hash']}/",
+    }.items() if v not in (None, "", [])} for r in rows]
+    samples.sort(key=lambda r: str(r.get("first_seen") or ""), reverse=True)
+    return {"source": "malwarebazaar", "samples": samples[:limit], "total_returned": len(rows)}

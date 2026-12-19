@@ -52,8 +52,9 @@ VT_DOWNLOAD_MAX_BYTES = 128 * 1024 * 1024
 _SHODAN_BUDGET_HINT = ("Shodan search credits are budgeted per month (default 100, the dev plan). With a larger plan "
                        "set STEALTHOPS_BUDGET_SHODAN_SEARCH=month=<credits>; count_only=true and host history "
                        "cost nothing.")
-_VT_BUDGET_HINT = ("StealthOps' VirusTotal budget defaults to the free public API (4/minute, 500/day). With a "
-                   "premium/GTI key raise it, e.g. STEALTHOPS_BUDGET_VIRUSTOTAL=day=3000,minute=60, then restart.")
+_VT_BUDGET_HINT = ("The VirusTotal budget follows the keys' own daily quota (read from VirusTotal every 10 minutes): "
+                   "every key has used its quota for today, or the quota couldn't be read and the public-API default "
+                   "(4/minute, 500/day) applies. `providers` shows each key; STEALTHOPS_BUDGET_VIRUSTOTAL overrides.")
 BODY_RETURN_LIMIT = 64 * 1024
 FETCH_TIMEOUT = (15, 45)
 MAX_REDIRECTS = 5
@@ -247,6 +248,10 @@ STABLE_METHODS = (
     "evidence_list", "evidence_get", "active_fetch", "asset_hash", "vt_download", "vt_file",
     "wayback_versions", "wayback_snapshot", "otx_pulse", "whois_history", "whois_history_bulk", "bazaar_file",
     "ha_file",
+    "triage_file",
+    "file_lookup",
+    "similar_samples",
+    "malware_contacts",
 )
 def _read_user_env(names: set[str]) -> dict[str, str]:
     """User-level environment variables as stored now (Windows: HKCU\\Environment), so a long-running

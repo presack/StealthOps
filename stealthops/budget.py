@@ -42,6 +42,7 @@ DEFAULT_LIMITS: dict[str, dict[str, int]] = {
                                                 # balance from /api-info once a key is seen
     "securitytrails": {"month": 50},            # free tier
     "hybridanalysis": {"minute": 100},          # restricted key: 200/minute, 2000/hour
+    "triage": {"minute": 30},                   # researcher account limits unpublished: conservative
     "wayback_archive": {"minute": 15},          # wayback_versions / wayback_snapshot HTTP calls: archive.org
                                                 # blocks clients that call too fast
 }

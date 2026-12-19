@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
@@ -15,6 +16,10 @@ from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, extract_domain
 
 
 LOW_VALUE_RRTYPES = ("SOA", "HINFO")  # SOA serial churn, RFC 8482 HINFO answers
+# HTTPS/SVCB records carry a rotating ECH key (Cloudflare publishes a new one every few hours), so
+# every rotation is a new rrset: folded into one row per name and type (`versions`).
+ROTATING_RRTYPES = ("HTTPS", "SVCB")
+_ECH_RE = re.compile(r'ech="?[A-Za-z0-9+/=_-]+"?')
 NAME_FETCH_MIN = 1000  # DNSDB bills per query, not per row: ask for plenty so SOA can't crowd rows out
 MAX_QUERY_LIMIT = 10000
 SCOPES = ("both", "name", "subdomains")
@@ -110,6 +115,11 @@ def _run(target: str, key: str, scope: str, limit: int | None, rrtypes: Any, cal
         out["rrset_limit"] = rr_limit
         if dropped:
             out["dropped_rrtypes"] = dropped
+        folded = {str(r.get("rrtype") or "").upper(): r["_versions"] for r in apex_rows if r.get("_versions")}
+        if folded:
+            out["folded_rrtypes"] = folded
+            out["folded_note"] = ("HTTPS/SVCB rrsets differ only by a rotating ECH key: one row per name, "
+                                  "first/last seen over all versions")
         if len(apex_rows) > rr_limit:
             out["rrsets_not_returned"] = len(apex_rows) - rr_limit
             out["rrset_limit_hit"] = True
@@ -282,8 +292,37 @@ def _name_rrsets(domain: str, key: str, limit: int, types: list[str],
             dropped[rtype] = dropped.get(rtype, 0) + 1
         else:
             kept.append(row)
+    kept = _fold_rotating(kept)
     kept.sort(key=lambda r: -_int(r.get("time_last")))
     return kept, error, dropped, fetched, fetch_limit
+
+
+def _fold_rotating(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One row per (name, HTTPS/SVCB): newest rdata with the ECH key masked, first/last seen over
+    all versions, summed count, `_versions` = rrsets folded.  Other rows unchanged."""
+    out: list[dict[str, Any]] = []
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        rtype = str(row.get("rrtype") or row.get("type") or "").strip().upper()
+        if rtype in ROTATING_RRTYPES:
+            groups.setdefault((str(row.get("rrname") or "").lower(), rtype), []).append(row)
+        else:
+            out.append(row)
+    for batch in groups.values():
+        if len(batch) == 1:
+            out.append(batch[0])
+            continue
+        newest = max(batch, key=lambda r: _int(r.get("time_last")))
+        rdata = newest.get("rdata", [])
+        rdata = rdata if isinstance(rdata, list) else [rdata]
+        firsts = [_int(r.get("time_first")) for r in batch if _int(r.get("time_first"))]
+        folded = dict(newest)
+        folded.update(rdata=[_ECH_RE.sub("ech=<rotating key>", str(v)) for v in rdata],
+                      count=sum(_int(r.get("count")) for r in batch),
+                      time_first=min(firsts) if firsts else newest.get("time_first"),
+                      time_last=max(_int(r.get("time_last")) for r in batch), _versions=len(batch))
+        out.append(folded)
+    return out
 
 
 def _int(value: Any) -> int:
@@ -418,6 +457,9 @@ def _row_preview(row: dict[str, Any]) -> dict[str, Any]:
     bailiwick = str(row.get("bailiwick") or "").strip()
     if bailiwick:
         out["bailiwick"] = bailiwick
+    if row.get("_versions"):
+        out["versions"] = row["_versions"]
+        out["rdata_text"] = f"[{row['_versions']} versions, newest shown] " + text
     return out
 
 

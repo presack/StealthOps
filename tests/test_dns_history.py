@@ -186,3 +186,23 @@ class TestSubdomainPart:
         assert not any("partial" in w for w in out["warnings"])
         assert {r["rrname"].rstrip(".") for r in _dnsdb(out)["subdomain_rrsets"]} == {f"www.{TARGET_DOMAIN}",
                                                                                      f"mail.{TARGET_DOMAIN}"}
+
+
+class TestRotatingHttps:
+    def test_https_versions_folded(self) -> None:
+        from stealthops.enrichment.providers import dnsdb
+        rows = [{"rrname": "evil-target.example.", "rrtype": "HTTPS", "count": 1, "time_first": 1700000000 + i * 1000,
+                 "time_last": 1700000000 + i * 1000,
+                 "rdata": [f'1 . alpn="h3,h2" ipv4hint=203.0.113.10 ech="AEX{i}abc+/=="']} for i in range(5)]
+        rows.append({"rrname": "evil-target.example.", "rrtype": "A", "count": 9, "time_first": 1600000000,
+                     "time_last": 1700009000, "rdata": ["203.0.113.10"]})
+        folded = dnsdb._fold_rotating(rows)
+        assert len(folded) == 2
+        https = next(r for r in folded if r["rrtype"] == "HTTPS")
+        assert https["_versions"] == 5 and https["count"] == 5
+        assert https["time_first"] == 1700000000 and https["time_last"] == 1700004000
+        assert https["rdata"] == ['1 . alpn="h3,h2" ipv4hint=203.0.113.10 ech=<rotating key>']
+        preview = dnsdb._row_preview(https)
+        assert preview["versions"] == 5 and preview["rdata_text"].startswith("[5 versions, newest shown]")
+        # a single HTTPS rrset stays as it is
+        assert dnsdb._fold_rotating(rows[:1]) == rows[:1]

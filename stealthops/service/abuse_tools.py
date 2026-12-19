@@ -30,13 +30,57 @@ class AbuseToolsMixin:
             cache.put(value, "abusech:yaraify", payload)
         return payload
 
+    def _abusech_infra(self, value: str, fresh: bool) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+        """ThreatFox IOCs tied to the sample + URLhaus URLs that served it (same abuse.ch key, 2 calls,
+        cached 24 h when found): (results blocks, entities, warnings)."""
+        from stealthops.enrichment.providers import abusech
+        blocks: dict[str, Any] = {}
+        found: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        for label, scope, fn in (("threatfox", "abusech:tf_hash", abusech.threatfox_hash),
+                                 ("urlhaus", "abusech:uh_payload", abusech.urlhaus_payload)):
+            hit = None if fresh else cache.get(value, scope, ttl=BAZAAR_TTL)
+            if hit:
+                payload, cached_at = hit[0], _iso(hit[1])
+            else:
+                payload, cached_at = self._keyed_call("abusech", lambda key, fn=fn: fn(value, key)), None
+                if payload.get("found"):
+                    cache.put(value, scope, payload)
+            err = payload.get("error")
+            if err:
+                warnings.append(str(err))
+            blocks[label] = {"ok": not err, "class": "passive-third-party", "cached_at": cached_at, "error": err,
+                             "data": {k: v for k, v in payload.items() if k not in ("source", "error")}}
+        for ioc in (blocks["threatfox"]["data"].get("iocs") or []):
+            rel = (f"{ioc.get('threat_type') or 'IOC'} tied to this sample (ThreatFox"
+                   + (f", {ioc['malware']}" if ioc.get("malware") else "") + ")")
+            text = str(ioc.get("ioc") or "")
+            kind = ent.classify(text)
+            port = None
+            if kind is None and ":" in text:
+                text, port = text.rsplit(":", 1)
+                kind = ent.classify(text)
+            if kind in ("ip", "domain", "url"):
+                item = ent._entity(kind, text.lower() if kind == "domain" else text, "threatfox", rel,
+                                   first_seen=ioc.get("first_seen"), last_seen=ioc.get("last_seen"),
+                                   link=ioc.get("link"))
+                if port:
+                    item["port_seen"] = port
+                found.append(item)
+        for u in (blocks["urlhaus"]["data"].get("urls") or []):
+            found.append(ent._entity("url", u["url"], "urlhaus", "URL that served this file (URLhaus)",
+                                     first_seen=u.get("first_seen"), last_seen=u.get("last_seen"),
+                                     link=u.get("link")))
+        return blocks, found, warnings
+
     def bazaar_file(self, file_hash: str, defang: bool = False, fresh: bool = False,
-                    yara: bool = True) -> dict[str, Any]:
+                    yara: bool = True, infra: bool = True) -> dict[str, Any]:
         """MalwareBazaar sample report: names, type, family (signature), tags, first/last seen,
         reporter, delivery method, imphash/TLSH/ssdeep, code-signing certificates, YARA rules,
         vendor verdicts and the sample link.  One abuse.ch call, cached 24 h (found samples only).
         yara=True adds YARAify (second call, same key): the public YARA rules and ClamAV signatures
-        that matched the file, also for files MalwareBazaar doesn't have."""
+        that matched the file, also for files MalwareBazaar doesn't have.  infra=True adds ThreatFox (C2
+        IOCs reported for the sample) and URLhaus (URLs that served it): 2 calls, same key."""
         def run() -> dict[str, Any]:
             from stealthops.enrichment.providers import abusech
             self._refresh_keys()
@@ -53,6 +97,11 @@ class AbuseToolsMixin:
                     cache.put(value, "abusech:bazaar", payload)
             extra: dict[str, Any] = {}
             yara_warnings: list[str] = []
+            infra_found: list[dict[str, Any]] = []
+            if infra:
+                blocks, infra_found, infra_warnings = self._abusech_infra(value, fresh)
+                extra.update(blocks)
+                yara_warnings.extend(infra_warnings)
             if yara:
                 y = self._yaraify(value, fresh)
                 if y is not None:
@@ -69,7 +118,8 @@ class AbuseToolsMixin:
                 return self._envelope("bazaar_file", value, target_type="hash", error=payload["error"],
                                       results={"malwarebazaar": {"ok": False, "class": "passive-third-party",
                                                                  "cached_at": None, "error": payload["error"], "data": {}},
-                                               **extra}, warnings=yara_warnings)
+                                               **extra}, warnings=yara_warnings,
+                                      entities=ent.dedupe(infra_found, exclude=[value]), defang=defang)
             if not payload.get("found"):
                 y_found = bool(((extra.get("yaraify") or {}).get("data") or {}).get("found"))
                 return self._envelope("bazaar_file", value, target_type="hash",
@@ -78,7 +128,8 @@ class AbuseToolsMixin:
                                                                  "data": {"found": False}}, **extra},
                                       warnings=["MalwareBazaar has no sample with this hash"
                                                 + ("; YARAify has scanned it (see results.yaraify)" if y_found else "")]
-                                      + yara_warnings)
+                                      + yara_warnings, entities=ent.dedupe(infra_found, exclude=[value]),
+                                      defang=defang)
             file = dict(payload["file"])
             data: dict[str, Any] = {"found": True, **file}
             warnings: list[str] = []
@@ -100,6 +151,7 @@ class AbuseToolsMixin:
             for signer in file.get("code_sign") or []:
                 if signer.get("thumbprint"):
                     data.setdefault("signer_thumbprints", []).append(signer["thumbprint"])
+            found.extend(infra_found)
             entry = {"ok": True, "class": "passive-third-party", "cached_at": cached_at, "data": data, "error": None}
             return self._envelope("bazaar_file", value, target_type="hash", results={"malwarebazaar": entry, **extra},
                                   entities=ent.dedupe(found, exclude=[value]), warnings=warnings + yara_warnings,
@@ -181,3 +233,107 @@ class AbuseToolsMixin:
                                   entities=found, warnings=warnings, defang=defang)
         return self._safe("ha_file", file_hash, run)
 
+
+    def triage_file(self, file_hash: str, defang: bool = False, fresh: bool = False) -> dict[str, Any]:
+        """Recorded Future Triage (tria.ge) report for a hash: score, family, tags, signatures with
+        ATT&CK ids, contacted domains/IPs/URLs and, Triage's strength, the extracted malware
+        configuration (C2 servers, botnet / campaign ids, mutexes, dropper URLs).  Passive (nothing is
+        submitted); 2 calls; cached 24 h (found reports only).  Built from the API documentation:
+        unverified against a live key."""
+        def run() -> dict[str, Any]:
+            from stealthops.enrichment.providers import triage
+            self._refresh_keys()
+            value = str(file_hash or "").strip().lower()
+            if not (_HASH_RE.match(value) or re.fullmatch(r"[a-f0-9]{128}", value)):
+                return self._envelope("triage_file", str(file_hash)[:80],
+                                      error="file_hash must be an MD5, SHA-1, SHA-256 or SHA-512")
+            hit = None if fresh else cache.get(value, "triage:file", ttl=BAZAAR_TTL)
+            cached_at = None
+            if hit:
+                payload, cached_at = hit[0], _iso(hit[1])
+            else:
+                payload = self._keyed_call("triage", lambda key: triage.file_report(value, key))
+                if payload.get("found") and payload.get("report"):
+                    cache.put(value, "triage:file", payload)
+            base = {"ok": True, "class": "passive-third-party", "cached_at": cached_at, "error": None}
+            if payload.get("error"):
+                return self._envelope("triage_file", value, target_type="hash", error=payload["error"],
+                                      results={"triage": dict(base, ok=False, error=payload["error"], data={})})
+            if not payload.get("found"):
+                return self._envelope("triage_file", value, target_type="hash",
+                                      results={"triage": dict(base, data={"found": False})},
+                                      warnings=["Triage has no public sample with this hash"])
+            data = {k: v for k, v in payload.items() if k not in ("source", "calls_made")}
+            warnings = [str(v) for k, v in payload.items() if k.endswith("_error")]
+            report = payload.get("report") or {}
+            link = report.get("link")
+            when = report.get("completed") or report.get("created")
+            found: list[dict[str, Any]] = []
+            for cfg in report.get("malware_configs") or []:
+                fam = cfg.get("family") or "malware"
+                for c2 in cfg.get("c2") or []:
+                    for item in _c2_entities(c2, f"C2 in extracted {fam} config (Triage)", when, link):
+                        found.append(item)
+                for url in (cfg.get("dropper") or {}).get("urls") or []:
+                    found += _c2_entities(url, f"download URL in extracted {fam} dropper config (Triage)", when, link)
+                host = (cfg.get("credentials") or {}).get("host")
+                if host:
+                    found += _c2_entities(str(host), f"exfiltration server in extracted {fam} config (Triage)",
+                                          when, link)
+            for d in report.get("contacted_domains") or []:
+                if ent.classify(d) == "domain":
+                    item = ent._entity("domain", d.lower(), "triage", "contacted in sandbox (Triage)",
+                                       first_seen=when, link=link)
+                    if _is_background_host(d):
+                        item["noise"] = "sandbox_background"
+                    found.append(item)
+            for ip in report.get("contacted_ips") or []:
+                if ent.classify(ip) == "ip":
+                    found.append(ent._entity("ip", ip, "triage", "contacted in sandbox (Triage)",
+                                             first_seen=when, link=link))
+            for url in report.get("urls") or []:
+                if ent.classify(url) == "url":
+                    found.append(ent._entity("url", url, "triage", "requested in sandbox (Triage)",
+                                             first_seen=when, link=link))
+            for kind in ("md5", "sha1", "sha256"):
+                h = str(report.get(kind) or "").lower()
+                if _HASH_RE.match(h) and h != value:
+                    found.append(ent._entity("hash", h, "triage", f"same file ({kind})", link=link))
+            if report.get("malware_configs"):
+                warnings.append("malware_configs come from Triage's family parsers: C2 values are strong "
+                                "pivots, but a parser can mislabel a family")
+            found = [e for e in _dedupe_background(found) if str(e.get("value")).lower() != value]
+            found.sort(key=lambda e: bool(e.get("noise")))
+            warnings.append("Triage support is built from the API documentation and not yet checked against "
+                            "a live answer: report odd or missing fields")
+            return self._envelope("triage_file", value, target_type="hash",
+                                  results={"triage": dict(base, data=data)}, entities=found, warnings=warnings,
+                                  defang=defang)
+        return self._safe("triage_file", file_hash, run)
+
+
+def _c2_entities(value: str, relation: str, when: Any, link: Any) -> list[dict[str, Any]]:
+    """A config value as entities: URL as given, `host:port` → host; non-global IPs dropped."""
+    import ipaddress
+    text = str(value or "").strip()
+    if not text:
+        return []
+    etype = ent.classify(text)
+    if etype in ("url", "domain", "ip"):
+        return [ent._entity(etype, text.lower() if etype == "domain" else text, "triage", relation,
+                            first_seen=when, link=link)]
+    host = text.rsplit(":", 1)[0].strip("[]") if ":" in text else text
+    etype = ent.classify(host)
+    if etype == "ip":
+        try:
+            if not ipaddress.ip_address(host).is_global:
+                return []
+        except ValueError:
+            return []
+    if etype in ("domain", "ip"):
+        item = ent._entity(etype, host.lower() if etype == "domain" else host, "triage", relation,
+                           first_seen=when, link=link)
+        if host != text:
+            item["port_seen"] = text.rsplit(":", 1)[1]
+        return [item]
+    return []

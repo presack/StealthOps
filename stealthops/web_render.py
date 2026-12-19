@@ -489,6 +489,7 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                 ("mnemonic", "records"): ["last_seen", "first_seen", "rrtype", "query", "answer", "count"],
                 ("torproject", "relays"): ["nickname", "flags", "first_seen", "last_seen", "as_name", "contact", "link"],
                 ("hybridanalysis", "samples"): ["analysed", "verdict", "threat_score", "family", "name", "sha256", "link"],
+                ("triage", "samples"): ["submitted", "score", "family", "name", "link"],
                 ("wayback", "urls"): ["first_seen", "status", "mimetype", "url"],
                 ("crtsh", "ct_names"): ["name", "first_seen", "last_seen", "certificates", "issuers", "cert"],
                 ("crtsh", "ct_co_certificate_names"): ["name", "shared_cert_names", "first_seen", "last_seen", "issuers"],

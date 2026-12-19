@@ -342,6 +342,42 @@ def _signature(info: Any) -> dict[str, Any] | None:
     return out or None
 
 
+_SEVERITY = {"high": 0, "medium": 1, "low": 2, "info": 3, "critical": -1}
+
+
+def _ids_alerts(rows: Any, cap: int = 20) -> list[dict[str, Any]]:
+    """Crowdsourced IDS (Suricata / Snort) alerts from sandbox traffic: one row per rule, with the
+    network destinations it fired on (dest_ip / dest_port / hostname / url; never the sandbox's src)."""
+    out: list[dict[str, Any]] = []
+    for r in rows or []:
+        if not isinstance(r, dict) or not r.get("rule_msg"):
+            continue
+        dests: list[str] = []
+        for ctx in r.get("alert_context") or []:
+            if not isinstance(ctx, dict):
+                continue
+            host = ctx.get("hostname") or ctx.get("dest_ip")
+            if ctx.get("url"):
+                dests.append(str(ctx["url"])[:300])
+            elif host:
+                port = ctx.get("dest_port")
+                dests.append(f"{host}:{port}" if port and not ctx.get("hostname") else str(host))
+        out.append({k: v for k, v in {
+            "rule": str(r["rule_msg"])[:200], "severity": r.get("alert_severity"), "category": r.get("rule_category"),
+            "source": r.get("rule_source"), "destinations": sorted(set(dests))[:10] or None,
+        }.items() if v not in (None, "")})
+    out.sort(key=lambda a: _SEVERITY.get(str(a.get("severity")), 9))
+    return out[:cap]
+
+
+def _sigma_rules(rows: Any, cap: int = 20) -> list[dict[str, Any]]:
+    out = [{k: v for k, v in {"title": r.get("rule_title"), "level": r.get("rule_level"),
+                               "source": r.get("rule_source"), "author": r.get("rule_author")}.items() if v}
+           for r in rows or [] if isinstance(r, dict) and r.get("rule_title")]
+    out.sort(key=lambda a: _SEVERITY.get(str(a.get("level")), 9))
+    return out[:cap]
+
+
 def file_report(file_hash: str, key: str) -> dict[str, Any]:
     """Normalized VirusTotal file object for an MD5 / SHA-1 / SHA-256."""
     value = str(file_hash or "").strip().lower()
@@ -411,6 +447,14 @@ def file_report(file_hash: str, key: str) -> dict[str, Any]:
     yara = [r.get("rule_name") for r in attrs.get("crowdsourced_yara_results") or [] if isinstance(r, dict)]
     if yara:
         out["yara_rules"] = sorted({str(r) for r in yara if r})[:15]
+    ids = _ids_alerts(attrs.get("crowdsourced_ids_results"))
+    if ids:
+        out["ids_alerts"] = ids
+        out["ids_stats"] = attrs.get("crowdsourced_ids_stats")
+    sigma = _sigma_rules(attrs.get("sigma_analysis_results"))
+    if sigma:
+        out["sigma_rules"] = sigma
+        out["sigma_stats"] = attrs.get("sigma_analysis_stats")
     verdicts = attrs.get("sandbox_verdicts")
     if isinstance(verdicts, dict) and verdicts:
         out["sandbox_verdicts"] = [
@@ -608,3 +652,38 @@ def download(file_hash: str, key: str, max_bytes: int) -> dict[str, Any]:
     except requests.RequestException as exc:
         return {"error": f"download failed: {type(exc).__name__}"}  # type only: str(exc) holds the signed URL
     return {"body": b"".join(chunks), "truncated": truncated}
+
+
+# Public API keys allow 500 lookups a day and 4 a minute; premium keys report their own quota.
+PUBLIC_DAILY = 500
+PUBLIC_MINUTE = 4
+
+
+def quotas(key: str) -> dict[str, Any]:
+    """The key's own quota (GET /users/<key>/overall_quotas; not counted against it):
+    {daily_used, daily_allowed, monthly_used, monthly_allowed, hourly_allowed, public} or {error}."""
+    try:
+        response = requests.get(f"{_API}/users/{key}/overall_quotas", headers={"x-apikey": key},
+                                timeout=ENRICHMENT_TIMEOUT_SECONDS)
+    except Exception as exc:
+        return {"error": (str(exc).splitlines() or [exc.__class__.__name__])[0][:160]}
+    if response.status_code >= 400:
+        return {"error": short_http_error(response)}
+    try:
+        data = response.json().get("data") or {}
+    except ValueError:
+        return {"error": "unexpected quota answer"}
+
+    def pair(name: str) -> tuple[int | None, int | None]:
+        user = (data.get(name) or {}).get("user") or {}
+        used, allowed = user.get("used"), user.get("allowed")
+        return (used if isinstance(used, int) else None, allowed if isinstance(allowed, int) else None)
+
+    daily_used, daily_allowed = pair("api_requests_daily")
+    monthly_used, monthly_allowed = pair("api_requests_monthly")
+    _, hourly_allowed = pair("api_requests_hourly")
+    if daily_allowed is None:
+        return {"error": "no daily quota in the answer"}
+    return {"daily_used": daily_used or 0, "daily_allowed": daily_allowed, "monthly_used": monthly_used,
+            "monthly_allowed": monthly_allowed, "hourly_allowed": hourly_allowed,
+            "public": daily_allowed <= PUBLIC_DAILY}

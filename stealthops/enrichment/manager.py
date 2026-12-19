@@ -13,6 +13,7 @@ from typing import Any
 from .providers import (
     abusech,
     hybridanalysis,
+    triage,
     mnemonic,
     torproject,
     abuseipdb,
@@ -52,6 +53,7 @@ TRAFFIC_CLASSES = ("passive-third-party", "resolver", "active-target")
 # (1 on Free/Starter, more on paid tiers; a timed-out request keeps its slot); the
 # others have per-second/minute limits that bursts trip.  Unlisted = unlimited.
 ENRICHMENT_WORKERS = 8  # providers in flight at once for one target
+VT_QUOTA_TTL = 600      # VirusTotal key quota (free call) re-read after 10 minutes
 PROVIDER_CONCURRENCY: dict[str, int] = {
     "censys": 3, "shodan": 1, "securitytrails": 1, "validin": 1, "virustotal": 2, "dnsdb": 2,
 }
@@ -82,6 +84,7 @@ _PROVIDER_ADAPTERS = {
     "peeringdb": peeringdb,
     "abusech": abusech,
     "hybridanalysis": hybridanalysis,
+    "triage": triage,
     "mnemonic": mnemonic,
     "torproject": torproject,
     "crtsh": crtsh,
@@ -169,6 +172,8 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
     # Samples whose sandbox run contacted the domain/IP (search only, nothing submitted).
     "hybridanalysis": ProviderSpec("hybridanalysis", "Hybrid Analysis", ("HYBRIDANALYSIS_API_KEY",), True,
                                    ("ip", "domain", "url")),
+    # Recorded Future Triage (tria.ge): samples whose analysis contacted it; triage_file for hashes.
+    "triage": ProviderSpec("triage", "Triage (tria.ge)", ("TRIAGE_API_KEY",), True, ("ip", "domain", "url")),
     # Keyless passive DNS with a small anonymous quota: only when DNSDB has no key (or named).
     "mnemonic": ProviderSpec("mnemonic", "Mnemonic pDNS", (), True, ("ip", "domain", "url"),
                              fallback_for=("dnsdb",)),
@@ -231,6 +236,8 @@ PROVIDER_ALIASES: dict[str, str] = {
     "hybridanalysis": "hybridanalysis",
     "hybrid": "hybridanalysis",
     "ha": "hybridanalysis",
+    "triage": "triage",
+    "tg": "triage",
     "mnemonic": "mnemonic",
     "mn": "mnemonic",
     "torproject": "torproject",
@@ -586,7 +593,7 @@ class EnrichmentManager:
             if self._provider_requires_key(provider) and not keys:
                 out["skipped"].append({"provider": provider, "reason": "missing_api_key"})
                 continue
-            runnable.append((provider, keys))
+            runnable.append((provider, self.ordered_keys(provider)))
 
         def one(provider: str, keys: list[str]) -> dict[str, Any]:
             blocked = self._budget_gate(provider)
@@ -653,6 +660,58 @@ class EnrichmentManager:
                 return payload
         payload["summary"] = f"{provider}: ok"
         return payload
+
+    def vt_accounts(self, fresh: bool = False) -> list[dict[str, Any]]:
+        """Quota per configured VirusTotal key, by 0-based index (cached VT_QUOTA_TTL per key under a
+        hash of the key; the key is never returned)."""
+        import hashlib
+        from stealthops import cache
+        out: list[dict[str, Any]] = []
+        for i, key in enumerate(self._keys.get("virustotal", [])):
+            ck = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+            hit = None if fresh else cache.get(ck, "vt:quota", ttl=VT_QUOTA_TTL)
+            if hit:
+                info = dict(hit[0])
+            else:
+                info = self._redacted(virustotal.quotas(key))
+                if not info.get("error"):
+                    cache.put(ck, "vt:quota", info)
+            out.append({"index": i, **info})
+        return out
+
+    def ordered_keys(self, provider: str) -> list[str]:
+        """Keys in the order to try them.  VirusTotal: the key with the most daily quota left first
+        (a used-up key last, so it doesn't cost a refused request per lookup), and the budget follows
+        the keys' own quotas unless STEALTHOPS_BUDGET_VIRUSTOTAL is set."""
+        keys = list(self._keys.get(provider, []))
+        if provider != "virustotal" or not keys or not self.enforce_budgets:
+            return keys
+        try:
+            accounts = self.vt_accounts()
+        except Exception:
+            return keys
+        self._vt_budget_sync(accounts)
+        left = {a["index"]: max(0, a["daily_allowed"] - a["daily_used"]) for a in accounts
+                if isinstance(a.get("daily_allowed"), int) and isinstance(a.get("daily_used"), int)}
+        order = sorted(range(len(keys)), key=lambda i: (0 if left.get(i, 1) > 0 else 1, -left.get(i, 0), i))
+        return [keys[i] for i in order]
+
+    @staticmethod
+    def _vt_budget_sync(accounts: list[dict[str, Any]]) -> None:
+        """Day limit = calls already counted today + quota the keys have left; month the same;
+        4/minute per key only when every key is a public one."""
+        from stealthops import budget
+        known = [a for a in accounts if isinstance(a.get("daily_allowed"), int)]
+        if not known or len(known) < len(accounts):
+            return  # a key we couldn't read: keep the configured limits
+        used = budget.usage("virustotal")
+        limits = {"day": used.get("day", 0) + sum(max(0, a["daily_allowed"] - a["daily_used"]) for a in known)}
+        if all(isinstance(a.get("monthly_allowed"), int) and isinstance(a.get("monthly_used"), int) for a in known):
+            limits["month"] = used.get("month", 0) + sum(max(0, a["monthly_allowed"] - a["monthly_used"])
+                                                         for a in known)
+        if all(a.get("public") for a in known):
+            limits["minute"] = virustotal.PUBLIC_MINUTE * len(known)
+        budget.set_runtime_limits("virustotal", limits)
 
     def _budget_gate(self, provider: str) -> dict[str, Any] | None:
         """None when the lookup may run, else the budget-exhausted payload."""
@@ -774,6 +833,7 @@ class EnrichmentManager:
             return {"error": f"unsupported_target_type:{target_type}"}
         if self._provider_requires_key(provider) and not keys:
             return {"error": "missing_api_key"}
+        keys = self.ordered_keys(provider)
         blocked = self._budget_gate(provider)
         if blocked:
             return blocked

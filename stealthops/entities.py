@@ -218,6 +218,13 @@ def extract(source: str, payload: Any, exclude: Iterable[str] = ()) -> list[dict
                 found.append(_entity("hash", str(row["sha256"]).lower(), source,
                                      f"sandbox sample that contacted this (Hybrid Analysis{verdict})",
                                      first_seen=row.get("analysed"), link=row.get("link")))
+    if source == "triage":
+        for row in payload.get("samples") or []:
+            if isinstance(row, dict) and _HASH_RE.match(str(row.get("sha256") or "")):
+                score = f", score {row['score']}" if row.get("score") is not None else ""
+                found.append(_entity("hash", str(row["sha256"]).lower(), source,
+                                     f"sandbox sample that contacted this (Triage{score})",
+                                     first_seen=row.get("submitted"), link=row.get("link")))
     found.extend(identifier_entities(payload.get("trackers"), payload.get("contacts"), source))
     for pulse in payload.get("pulses") or []:
         if isinstance(pulse, dict) and pulse.get("id"):

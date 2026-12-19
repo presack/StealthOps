@@ -193,3 +193,45 @@ def test_formatter_section(ranges):
               "cloud_hosting": {"checked": 1, "matches": [cr.lookup("203.0.113.10")], "unmatched": [], "status": "ready"}}
     text = format_cli_report(result)
     assert "=== CLOUD HOSTING ===" in text and "AWS EC2 us-east-1 (203.0.113.0/26)" in text
+
+
+AZURE_TAGS = {"changeNumber": 1, "cloud": "Public", "values": [
+    {"name": "AzureCloud", "properties": {"region": "", "addressPrefixes": ["198.51.100.0/24"]}},
+    {"name": "AzureCloud.eastus", "properties": {"region": "eastus", "addressPrefixes": ["198.51.100.0/24"]}},
+    {"name": "Storage.EastUS", "properties": {"region": "eastus", "systemService": "AzureStorage",
+                                               "addressPrefixes": ["198.51.100.128/25", "2001:db8:1::/48"]}},
+    {"name": "AzureFrontDoor.Frontend", "properties": {"region": "", "addressPrefixes": ["192.0.2.0/24"]}},
+]}
+
+
+class TestAzure:
+    def test_parse_and_labels(self, monkeypatch):
+        rows = cr._parse_azure(AZURE_TAGS)
+        assert ("198.51.100.128/25", "eastus", "Storage") in rows and ("192.0.2.0/24", "", "AzureFrontDoor.Frontend") in rows
+        cr.reset()
+        cr.load_entries({"azure": rows})
+        storage = cr.lookup("198.51.100.200")
+        assert storage["provider"] == "Azure" and storage["service"] == "Storage" and storage["region"] == "eastus"
+        plain = cr.lookup("198.51.100.7")
+        assert plain["provider"] == "Azure" and "service" not in plain and plain["region"] == "eastus"
+        afd = cr.lookup("192.0.2.9")
+        assert afd["cdn"] is True and afd["service"] == "AzureFrontDoor.Frontend"
+
+    def test_candidates_newest_monday_first(self):
+        import datetime
+        dates = cr._azure_candidates(datetime.date(2026, 12, 19))   # a Saturday
+        assert dates[:3] == ["20261214", "20261207", "20261130"] and len(dates) == len(set(dates))
+        assert "20261218" in dates                                     # other weekdays are tried too
+
+    def test_newest_url_found_by_head(self, netjail):  # noqa: ANN001
+        from conftest import make_response
+        netjail.responder = lambda m, url, kw: make_response(url, 200 if "20261207" in url else 404, "")
+        import datetime
+        real = cr._azure_candidates
+        cr_dates = real(datetime.date(2026, 12, 19))
+        try:
+            cr._azure_candidates = lambda today=None: cr_dates
+            assert cr._azure_newest_url().endswith("ServiceTags_Public_20261207.json")
+        finally:
+            cr._azure_candidates = real
+        assert [c.method for c in netjail.calls][:2] == ["HEAD", "HEAD"]

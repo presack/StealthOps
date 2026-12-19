@@ -36,6 +36,7 @@ registration.py.  Both are re-exported here so `from stealthops.service import X
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import os
@@ -45,6 +46,10 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 from stealthops import budget, cache, cases, entities as ent, noise
+
+# Set while file_lookup runs its per-source tools: their envelopes keep every entity and the full
+# result lists, skip the case store and the size shrink; the combined envelope does all of that once.
+_SUBCALL: contextvars.ContextVar[bool] = contextvars.ContextVar("stealthops_subcall", default=False)
 from stealthops.core_ops import (
     COLLECTOR_TRAFFIC_CLASSES,
     QueryConfig,
@@ -102,6 +107,7 @@ from stealthops.service.active_tools import ActiveToolsMixin
 from stealthops.service.archive_tools import ArchiveToolsMixin
 from stealthops.service.otx_tools import OtxToolsMixin
 from stealthops.service.abuse_tools import AbuseToolsMixin
+from stealthops.service.file_tools import FileToolsMixin, SampleToolsMixin
 from stealthops.service.whois_history_tools import WhoisHistoryMixin
 
 # A bare MD5 / SHA-1 / SHA-256 (lookup refuses it: see vt_file).
@@ -148,6 +154,17 @@ from stealthops.service._common import (  # noqa: E402,F401  (re-exports)
 )
 
 
+def _stale_inherited(inherited: str | None, user_value: str) -> bool:
+    """True when an inherited comma-separated key list is a strict subset of the user variable's
+    (the user added a key after this process's shell started).  A different value is kept: it may be
+    a deliberate per-shell override."""
+    if not inherited:
+        return False
+    have = {k.strip() for k in inherited.split(",") if k.strip()}
+    want = {k.strip() for k in user_value.split(",") if k.strip()}
+    return bool(have) and have < want
+
+
 class StealthService(
     PivotToolsMixin,
     CaseToolsMixin,
@@ -160,6 +177,8 @@ class StealthService(
     ArchiveToolsMixin,
     OtxToolsMixin,
     AbuseToolsMixin,
+    FileToolsMixin,
+    SampleToolsMixin,
     WhoisHistoryMixin,
     ShodanScanMixin,
 ):
@@ -237,6 +256,10 @@ class StealthService(
                 # Unchanged since start = the process inherited it, unless the process has no value at all
                 # (launched from a session older than the key: the user variable is the only copy).
                 unchanged = value == self._user_env_at_start.get(name)
+                if unchanged and _stale_inherited(os.environ.get(name), value):
+                    # The process inherited an older copy (a shell opened before a key was added):
+                    # every inherited key is still in the user variable, which has more.  Take it.
+                    unchanged = False
                 if name in file_vars or (unchanged and name in os.environ and name not in self._env_from_user_store):
                     continue
                 if unchanged and name not in self._env_from_user_store:
@@ -264,7 +287,7 @@ class StealthService(
                 continue
             source = ("keys.env" if name in file_vars
                       else "user environment (not inherited by this process)" if name in self._user_store_missing
-                      else "user environment (changed since start)" if name in self._env_from_user_store
+                      else "user environment (newer than this process's copy)" if name in self._env_from_user_store
                       else "Windows user environment (via WSL)" if name in from_windows
                       else "process environment")
             break
@@ -332,11 +355,12 @@ class StealthService(
         result_cap: int = RESULT_LIST_CAP,
         **extra: Any,
     ) -> dict[str, Any]:
-        cap = max(1, min(int(cap or DEFAULT_LIST_CAP), MAX_LIST_CAP))
+        subcall = _SUBCALL.get()
+        cap = len(entities or []) + 1 if subcall else max(1, min(int(cap or DEFAULT_LIST_CAP), MAX_LIST_CAP))
         offset = max(0, int(offset or 0))
         truncated: dict[str, int] = {}
         results = (_cap_lists(results or {}, result_cap, "results", truncated)
-                   if self.max_result_bytes is not None else (results or {}))
+                   if self.max_result_bytes is not None and not subcall else (results or {}))
         all_entities = entities or []
         page = all_entities[offset:offset + cap]
         more_entities = offset + cap < len(all_entities)
@@ -369,7 +393,7 @@ class StealthService(
         for item in all_entities:
             if isinstance(item, dict) and "tier" not in item:
                 item["tier"] = cases.suggest_tier(item)
-        if (self._active_case and all_entities and not error and offset == 0
+        if (self._active_case and all_entities and not error and offset == 0 and not subcall
                 and not tool.startswith(("case_", "export"))):
             try:
                 added = cases.add_entities(self._active_case, all_entities, tool=tool, target=target)
@@ -381,7 +405,7 @@ class StealthService(
             out["entities"] = [dict(e, value=ent.defang(e["value"])) for e in out["entities"]]
             if out.get("target"):
                 out["target"] = ent.defang(out["target"])
-        if tool not in SHRINK_EXEMPT_TOOLS and self.max_result_bytes is not None:
+        if tool not in SHRINK_EXEMPT_TOOLS and self.max_result_bytes is not None and not subcall:
             out = _shrink_to_fit(out, offset, self.max_result_bytes)
         return self._finish(out)
 
@@ -448,6 +472,14 @@ class StealthService(
                     providers[name].update(self._key_source(name))
             if self.manager._keys.get("censys"):
                 providers["censys"]["account"] = self._censys_budget_sync()
+            if self.manager._keys.get("virustotal"):
+                self.manager.ordered_keys("virustotal")
+                providers["virustotal"]["accounts"] = [
+                    {k: a.get(k) for k in ("index", "daily_used", "daily_allowed", "monthly_used", "monthly_allowed",
+                                           "public", "error") if a.get(k) is not None}
+                    for a in self.manager.vt_accounts()]
+                providers["virustotal"]["key_order"] = "most daily quota left first"
+                providers["virustotal"]["budget"] = budget.snapshot("virustotal")
             if self.manager._keys.get("shodan"):
                 accounts = self._shodan_budget_sync()
                 providers["shodan"]["accounts"] = accounts
@@ -567,6 +599,9 @@ class StealthService(
             clean = refang(str(target or "").strip())
             if not clean:
                 return self._envelope(_tool, target, error="empty_target")
+            if _HASH_RE.match(clean) and _tool == "lookup":
+                # A file hash: every malware source with a key, side by side.
+                return self.file_lookup(clean.lower(), defang=defang, fresh=fresh)
             if _HASH_RE.match(clean):
                 # A bare hex hash would otherwise be classified as a domain and sent to DNS providers.
                 return self._envelope(_tool, clean.lower(), target_type="file",
@@ -748,11 +783,14 @@ class StealthService(
                     retry_codes: tuple[str, ...] = ("401", "429")) -> dict[str, Any]:
         """One provider API call with budget + key rotation (next key on the HTTP codes in
         retry_codes); errors come back as payloads."""
+        if keys is None and provider == "virustotal":
+            keys = self.manager.ordered_keys(provider)  # most quota left first; budget from the keys' quota
         if self.enforce_budgets:
             self._wait_for_minute_budget(provider)
             verdict = budget.check(provider)
             if not verdict.allowed:
-                return {"error": "budget_exhausted", "window": verdict.window, "resets_at": verdict.resets_at}
+                return {"error": "budget_exhausted", "window": verdict.window, "resets_at": verdict.resets_at,
+                        "limit": verdict.limit, "used": verdict.used, "limits_source": budget.limits_source(provider)}
         payload: dict[str, Any] = {"error": "missing_api_key"}
         for key in (keys if keys is not None else self.manager._keys.get(provider, [])):
             payload = fn(key)

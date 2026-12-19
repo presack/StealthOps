@@ -193,6 +193,16 @@ class TestSslbl:
         assert out["sslbl_matches"][0]["reason"] == "ExampleRAT C&C" and out["sslbl_matches"][0]["port"] == 443
 
 
+TF_HASH = {"query_status": "ok", "data": [
+    {"id": "9001", "ioc": "1.0.0.1:4782", "ioc_type": "ip:port", "threat_type": "botnet_cc", "malware": "win.examplerat",
+     "malware_printable": "ExampleRAT", "confidence_level": 100, "first_seen": "2026-12-01 10:00:00 UTC"}]}
+UH_PAYLOAD = {"query_status": "ok", "sha256_hash": "b" * 64, "firstseen": "2026-11-30 08:00:00", "lastseen": "2026-12-02",
+              "url_count": "2", "signature": "ExampleRAT", "urls": [
+                  {"url": "http://relay.example.com/dl/inv.exe", "url_status": "offline", "firstseen": "2026-11-30",
+                   "lastseen": "2026-12-01", "urlhaus_reference": "https://urlhaus.abuse.ch/url/1/"},
+                  {"url": "https://relay.example.com/x.exe", "url_status": "online", "firstseen": "2026-12-01"}]}
+
+
 class TestBazaar:
     def test_report(self, netjail, svc_keyed, monkeypatch):  # noqa: ANN001
         monkeypatch.setenv("ABUSECH_API_KEY", "k")
@@ -202,10 +212,20 @@ class TestBazaar:
         def responder(m, url, kw):  # noqa: ANN001
             if "yaraify" in url:
                 return make_response(url, 200, YARAIFY_BODY)
+            if "threatfox" in url:
+                return make_response(url, 200, TF_HASH)
+            if "urlhaus" in url:
+                return make_response(url, 200, UH_PAYLOAD)
             bodies.append(kw.get("data"))
             return make_response(url, 200, {"query_status": "ok", "data": [MB_ROW]})
         netjail.responder = responder
         out = svc_keyed.bazaar_file(SHA.upper())
+        tf = out["results"]["threatfox"]["data"]
+        assert tf["found"] and tf["malware_families"] == ["ExampleRAT"]
+        assert out["results"]["urlhaus"]["data"]["url_count"] == 2
+        by = {(e["type"], e["value"]): e for e in out["entities"]}
+        assert by[("ip", "1.0.0.1")]["port_seen"] == "4782" and "ThreatFox, ExampleRAT" in by[("ip", "1.0.0.1")]["relation"]
+        assert by[("url", "http://relay.example.com/dl/inv.exe")]["relation"] == "URL that served this file (URLhaus)"
         y = out["results"]["yaraify"]["data"]
         assert y["found"] and y["rule_count"] == 2 and y["clamav"] == ["Win.Example-1"]
         assert y["rules"][0] == {"rule": "Example_Rule", "author": "analyst",

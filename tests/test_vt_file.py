@@ -179,14 +179,16 @@ class TestVtFile:
         assert "relay.example.com" in text
 
 
-class TestLookupRefusesHashes:
-    def test_hash_is_not_a_domain(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+class TestLookupRoutesHashes:
+    def test_hash_goes_to_file_lookup_never_dns(self, netjail, svc_keyed) -> None:  # noqa: ANN001
+        netjail.responder = lambda m, url, kw: make_response(url, 404, {"error": {"code": "NotFoundError"}})
         for value in ("a" * 32, "B" * 40, SHA):
             out = svc_keyed.lookup(value)
-            assert out["error"].startswith("file_hash") and "vt_file" in out["error"]
-            assert out["target_type"] == "file"
-        assert netjail.calls == []
-        assert not svc_keyed.lookup("deadbeef.example").get("error", "").startswith("file_hash")
+            assert out["tool"] == "file_lookup" and out["target_type"] == "hash"
+        assert not any("dns" in c.url or "rdap" in c.url for c in netjail.calls if c.kind == "http")
+        assert not svc_keyed.lookup("deadbeef.example").get("tool") == "file_lookup"
+        # other tools built on lookup still refuse a hash
+        assert svc_keyed.lookup(SHA, _tool="dns_history")["error"].startswith("file_hash")
 
 
 class TestMcpAndConsole:
@@ -223,9 +225,11 @@ class TestMcpAndConsole:
         return seen, capsys.readouterr().out
 
     def test_bare_hash_vt_hash_and_vtfile(self, isolated_env, monkeypatch, capsys) -> None:  # noqa: ANN001
+        monkeypatch.setenv("VIRUSTOTAL_API_KEY", "FAKEVIRUSTOTALkey0123456789a")
         seen, out = self._run(monkeypatch, capsys, [SHA, f"vt {'a' * 32}", f"vtfile {'b' * 40}", "vtfile", "exit"])
-        assert seen == [SHA, "a" * 32, "b" * 40]
-        assert out.count("=== VIRUSTOTAL VT FILE ===") == 3 and "usage: vtfile" in out
+        assert seen == [SHA, "a" * 32, "b" * 40]   # the bare hash reaches VT through file_lookup
+        assert out.count("=== VIRUSTOTAL VT FILE ===") == 2 and "usage: vtfile" in out
+        assert "FILE LOOKUP" in out.upper()
 
 
 # ---------------------------------------------------------------------------

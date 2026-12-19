@@ -293,6 +293,33 @@ certificates by SHA-1): Shodan IP results list `certificates` and `sslbl_matches
 `active_fetch` adds `certificate.sslbl` with a warning. A listed certificate is strong evidence
 that the service is (or was) C2.
 
+**A file hash: start with `file_lookup`.** `file_lookup(hash)` (or `lookup` with the hash) asks every
+malware source with a key at once: VirusTotal, MalwareBazaar + YARAify, Hybrid Analysis and Triage.
+`file_summary` lines them up: which sources know the file, each one's verdict, the family names as
+each names them, file names, signers and the earliest first seen. Agreement between independent
+sources is the strong signal; family names often differ (AV labels, YARA rules, sandbox parsers).
+A source that doesn't know the file says little: it only means nobody submitted it there. Then use
+the single-source tool for depth. `triage_file` matters most for malware families with a config
+parser: `malware_configs` holds the C2 servers, botnet and campaign ids and mutexes extracted from
+the sample, and C2 entities from it are among the strongest pivots a file gives. The MalwareBazaar
+block brings `threatfox` (C2 IOCs analysts reported for this sample) and `urlhaus` (URLs that
+served it); the VirusTotal block brings `ids_alerts` (Snort/Suricata rules that fired on the
+sandbox traffic, with their destinations: a C2 signature with a destination is strong) and
+`sigma_rules`. `file_summary.pivot_queries` lists `similar_samples` calls worth making.
+
+**Siblings: `similar_samples(kind, value)`.** Samples sharing an attribute, from MalwareBazaar
+(imphash, tlsh exact, telfhash, gimphash, dhash_icon, signer, issuer, serial, yara, clamav),
+Hybrid Analysis (similar_to = its own similarity search on a sha256, imphash, ssdeep, authentihash,
+filename) and Triage (family, tag). A shared certificate serial is strong; an imphash or icon hash
+is medium and needs its count weighed (stock builds and packers share them); family and tag are
+broad. Run `file_lookup` on a sibling to get its C2.
+
+**Infrastructure → samples: `malware_contacts(domain|ip|url)`.** VirusTotal communicating,
+downloaded and referrer files, Hybrid Analysis and Triage sandbox samples, ThreatFox IOCs and
+URLhaus URLs side by side, merged per hash with families, verdicts and dates. A family recurring
+across samples ties the host to it; a CDN IP or a popular name is contacted by unrelated malware
+(the tool warns), and referrer files only contain the string.
+
 **Sandbox reports (Hybrid Analysis, free key).** `ha_file(hash)` reads the Falcon Sandbox report
 others already submitted (nothing is submitted): verdict, family, threat score, related parent and
 child hashes, and the newest run's contacted domains and hosts, dropped files, MITRE ATT&CK
@@ -301,10 +328,12 @@ last. The reverse question goes through `lookup`: provider `hybridanalysis` list
 sandbox run contacted a domain or IP (at most 50; popular names and shared IPs are contacted by
 many unrelated samples, so weigh the hits against the target's popularity and noise flags).
 
-**Cloud hosting and AWS.** IP results carry `cloud` (from the published AWS, Google Cloud, Oracle,
-Cloudflare and Fastly ranges): provider, service, region and prefix. `cdn: true` (CloudFront,
+**Cloud hosting and AWS.** IP results carry `cloud` (from the published AWS, Azure, Google Cloud,
+Oracle, Cloudflare and Fastly ranges): provider, service, region and prefix. Azure comes from its
+weekly Service Tags file: the most specific tag is shown (Storage, AppService, AzureFrontDoor...),
+none when only the generic AzureCloud range matches. `cdn: true` (CloudFront, Azure Front Door,
 Cloudflare, Fastly) means shared edge space: co-hosted names are not related. A cloud IP (EC2,
-Google Cloud, OCI) is re-used by successive customers: only names whose dates overlap the
+Azure, Google Cloud, OCI) is re-used by successive customers: only names whose dates overlap the
 suspect activity belong to the same tenant, and the cloud provider is the recipient for a
 records request. For domains, `ns_lookup` with types CNAME/MX/TXT/NS reports AWS signals (the
 service behind a CNAME with its region, SES, Route 53) and `verification_tokens`: the

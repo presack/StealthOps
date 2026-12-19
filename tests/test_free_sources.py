@@ -132,3 +132,11 @@ class TestTor:
 
     def test_registered(self):
         assert PROVIDER_SPECS["torproject"].target_types == ("ip",) and PROVIDER_ALIASES["tr"] == "torproject"
+
+
+class TestMnemonicZero:
+    def test_absence_explained(self, netjail):  # noqa: ANN001
+        netjail.responder = lambda m, url, kw: make_response(url, 200, {"responseCode": 200, "count": 0, "data": []})
+        out = mnemonic.run("evil-target.example", "")
+        assert out["not_seen"] is True and "absence means little" in out["note"]
+        assert "not seen" in mnemonic.summary(out)

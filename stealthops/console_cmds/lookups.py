@@ -257,7 +257,8 @@ class LookupCommandsMixin:
 
     def _cmd_target_query(self, raw: str, parts: list[str], cmd: str) -> Any:
         if len(parts) == 1 and _FILE_HASH_RE.match(refang(raw)):
-            return self._cmd_vtrel(raw, ["vtfile", raw], "vtfile")  # a hash isn't a DNS name: file report
+            # a hash isn't a DNS name: every malware source with a key, side by side
+            return self._cmd_pivot(raw, ["file", refang(raw)], "file")
         shorthand_target = refang(raw)
         if shorthand_target != raw:
             print(f"→ Refanged: {shorthand_target}")

@@ -58,6 +58,35 @@ def _metadata_strings(payload: dict[str, Any]) -> list[tuple[str, str]]:
     return out
 
 
+def _ids_entities(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Destinations of crowdsourced IDS alerts (sandbox traffic that matched a Suricata/Snort rule)."""
+    import ipaddress
+    out: list[dict[str, Any]] = []
+    for alert in payload.get("ids_alerts") or []:
+        rel = f"IDS alert in sandbox traffic (VirusTotal): {alert.get('rule')}"[:240]
+        for dest in alert.get("destinations") or []:
+            kind = ent.classify(dest)
+            value = dest
+            if kind is None:
+                value = dest.rsplit(":", 1)[0]
+                kind = ent.classify(value)
+            if kind == "ip":
+                try:
+                    if not ipaddress.ip_address(value).is_global:
+                        continue
+                except ValueError:
+                    continue
+            if kind not in ("ip", "domain", "url"):
+                continue
+            item = ent._entity(kind, value.lower() if kind == "domain" else value, "virustotal", rel,
+                               link=payload.get("link"))
+            host = value if kind != "url" else (urlparse(value).hostname or "")
+            if _is_background_host(host):
+                item["noise"] = "sandbox_background"
+            out.append(item)
+    return out
+
+
 def _metadata_entities(payload: dict[str, Any]) -> list[dict[str, Any]]:
     from stealthops import extract, psl
     found: list[dict[str, Any]] = []
@@ -495,6 +524,7 @@ class VirusTotalToolsMixin:
                                          first_seen=payload.get("first_submission"),
                                          last_seen=payload.get("last_submission")))
                 found.extend(_metadata_entities(payload))
+                found.extend(_ids_entities(payload))
                 if (not behaviour and payload.get("installer_info") is None
                         and str(payload.get("type_tag") or "").lower() == "msi"):
                     warnings.append("no MSI property data in VirusTotal's file object: call again with "

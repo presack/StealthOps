@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.64).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.66).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -23,8 +23,8 @@ machine.
 
 StealthOps (https://github.com/presack/StealthOps) is an open-source, privacy-hardened infrastructure OSINT tool:
 DNS, WHOIS/RDAP and historical WHOIS, certificate transparency, M365/Google tenant discovery, about 20 threat-intel
-providers, pivots (reverse NS/MX/WHOIS, TXT tokens, Shodan, Censys, URLScan, passive DNS, VirusTotal relations), a
-local case and evidence store, and an MCP server that gives Claude all of it as tools. It routes through Tor exactly
+providers, pivots (reverse NS/MX/WHOIS, TXT tokens, Shodan, Censys, URLScan, passive DNS, VirusTotal relations,
+malware samples ↔ infrastructure across four malware sources), a local case and evidence store, and an MCP server that gives Claude all of it as tools. It routes through Tor exactly
 where Tor hides you from the target, and never lets a request to the target fall back to a direct connection.
 
 ## First session: setup check
@@ -76,7 +76,7 @@ On Windows it also picks up a new user environment variable. Never print, log or
 one; StealthOps redacts keys from its own output.
 
 **Without any key** you still get: DNS (DoH), RDAP registration, M365/Google/AWS tenant signals and service
-verification tokens, cloud hosting of every IP (AWS/Google Cloud/Oracle/Cloudflare/Fastly ranges), HTTP headers
+verification tokens, cloud hosting of every IP (AWS/Azure/Google Cloud/Oracle/Cloudflare/Fastly ranges), HTTP headers
 through Tor, certificate transparency (crt.sh), RIPEstat (registration, routing history, transfers, RPKI,
 upstreams), Spamhaus DROP, PeeringDB, Tor exit/relay checks, Mnemonic passive DNS (small anonymous quota), Wayback
 Machine, ipinfo (free tier), Tranco popularity, the case and evidence stores, and the active tools.
@@ -87,13 +87,14 @@ Machine, ipinfo (free tier), Tranco popularity, the case and evidence stores, an
 |---|---|---|---|---|
 | 1 | VirusTotal | `virustotal` / `VIRUSTOTAL_API_KEY` | free community key (small daily and per-minute limits) | detections, passive DNS, relations (files ↔ domains/IPs), file reports and sandbox data, **historical WHOIS** (`whois_history`) |
 | 1 | urlscan.io | `urlscan` / `URLSCAN_API_KEY` | free account | search of millions of past page scans: page hashes, trackers, co-hosted sites (`urlscan_search`, `urlscan_result`) |
-| 1 | abuse.ch | `abusech` / `ABUSECH_API_KEY` | free (auth.abuse.ch) | ThreatFox IOCs, URLhaus, MalwareBazaar (`bazaar_file`) |
-| 2 | Hybrid Analysis | `HYBRIDANALYSIS_API_KEY` (variable) | free account (vetted) | sandbox reports for a hash (`ha_file`), samples that contacted a domain or IP |
+| 1 | abuse.ch | `abusech` / `ABUSECH_API_KEY` | free (auth.abuse.ch) | ThreatFox IOCs, URLhaus, MalwareBazaar (`bazaar_file`), sibling samples by imphash/icon/signer (`similar_samples`) |
+| 2 | Hybrid Analysis | `HYBRIDANALYSIS_API_KEY` (variable) | free account (vetted) | sandbox reports for a hash (`ha_file`), samples that contacted a domain or IP, similar-sample search |
 | 2 | AlienVault OTX | `otx` / `ALIENVAULT_API_KEY` | free | community threat pulses (`otx_pulse`) |
 | 2 | AbuseIPDB | `abuseipdb` / `ABUSEIPDB_API_KEY` | free tier | abuse reports and comments on IPs |
 | 2 | GreyNoise | `greynoise` / `GREYNOISE_API_KEY` | free community key | is an IP an internet-wide scanner (noise)? |
 | 2 | Shodan | `shodan` / `SHODAN_API_KEY` | free account is limited; a paid membership unlocks search | host banners and history, fingerprint search (`shodan_search`, `shodan_history`, `fingerprint_search`) |
 | 2 | Censys | `censys` / `CENSYS_API_KEY`, plus `censys_org` / `CENSYS_ORGANIZATION_ID` | free account: host lookups only; search and history need a paid organization | hosts, certificates, web properties, 90-day host history |
+| 3 | Triage (tria.ge) | `TRIAGE_API_KEY` (variable) | free researcher account (vetted) | sandbox reports with extracted malware configs: C2, botnet, campaign (`triage_file`) |
 | 3 | DNSDB (DomainTools) | `dnsdb` / `DNSDB_API_KEY` | commercial | the deepest passive DNS: `dns_history`, reverse NS/MX, TXT-token search |
 | 3 | Validin | `validin` / `VALIDIN_API_KEY` | free community tier for one named person | passive DNS (used only when named: `lookup` with Validin, or `dns_history`) |
 | 3 | SecurityTrails | `securitytrails` / `SECURITYTRAILS_API_KEY` | small free tier where offered | DNS history, reverse WHOIS |
@@ -163,7 +164,9 @@ closed last time.
 | Shodan | `shodan_search` (1 credit per page), `shodan_history` (free), `fingerprint_search` | Shodan |
 | Censys | `censys_search`, `censys_history`, `censys_credits` (free) | Censys (paid organization for search/history) |
 | VirusTotal relations | `vt_relations` (domains, IPs, URLs and files: `itw_urls`, `contacted_*`, `referrer_files`, `resolutions`) | VirusTotal |
-| File report / sandbox | `vt_file` (`behaviour=` for sandbox data), `bazaar_file` (MalwareBazaar + YARAify rules), `ha_file` (Hybrid Analysis sandbox) | VirusTotal, abuse.ch, Hybrid Analysis |
+| **Malware ↔ infrastructure** | `malware_contacts` (samples that contacted, were downloaded from or link to a domain/IP/URL: VirusTotal, Hybrid Analysis, Triage, ThreatFox, URLhaus, merged per hash) | those keys |
+| Sibling samples | `similar_samples(kind, value)`: imphash, dhash_icon, signer, serial, yara, similar_to, ssdeep, family, tag ... (`file_lookup` lists the calls worth making in `file_summary.pivot_queries`) | abuse.ch, Hybrid Analysis, Triage |
+| File report / sandbox | `file_lookup` first (every source below side by side; `lookup` with a hash does the same), then `vt_file` (`behaviour=` for sandbox data), `bazaar_file` (MalwareBazaar + YARAify rules), `ha_file` (Hybrid Analysis), `triage_file` (Triage: extracted C2 config). MalwareBazaar's block adds ThreatFox C2 IOCs and URLhaus download URLs for the file; VirusTotal's adds IDS alerts (with destinations) and Sigma rules from its sandboxes | VirusTotal, abuse.ch, Hybrid Analysis, Triage |
 | Threat-intel pulses | `otx_pulse` | OTX |
 | Archived pages | `wayback_versions`, `wayback_snapshot` | Wayback, no key |
 | Is a recurring name noise? | `baseline_check` | DNSDB, RIPEstat |
@@ -182,7 +185,7 @@ closed last time.
 | PeeringDB (`pdb`) | ASNs | What kind of network an AS is, self-reported. |
 | RIPEstat | IPs and ASNs | Holder, abuse contact, origin-AS history, transfers, RPKI, upstream neighbours, leased-space heuristic. |
 | ipinfo | IPs | Hosting company and country: what legal process needs. |
-| Hybrid Analysis (`ha`) | domains, IPs | Sandbox samples that contacted it. |
+| Hybrid Analysis (`ha`), Triage (`tg`) | domains, IPs | Sandbox samples that contacted it. |
 | Tor relays (`tr`) | IPs | Is it a Tor exit or relay (then the traffic isn't the operator's). |
 | Mnemonic (`mn`) | domains, IPs | Free passive DNS: runs only without a DNSDB key; the `dns_history` fallback. |
 | Spur | IPs | Proxy, VPN and residential-proxy classification. |
@@ -258,7 +261,9 @@ DNS to the target's own nameservers.
 
 - **Budgets:** call `list_providers` before heavy use. StealthOps enforces per-provider budgets across all its
   interfaces and returns `budget_exhausted` with the reset time. Plan bulk jobs against what's left.
-- **VirusTotal:** free keys have small per-minute and per-day limits: read them from `list_providers`. `whois_history`
+- **VirusTotal:** free keys have small per-minute and per-day limits. With several keys (comma-separated)
+  StealthOps reads each key's own quota from VirusTotal, uses the one with most left first and moves to the next when
+  one runs out; `list_providers` shows each key's daily use. `whois_history`
   costs 1 call per page of 40 snapshots (one or two pages usually cover a domain); `whois_history_bulk` plans the
   budget up front. A per-minute limit makes long batches slow: run them in the background.
 - **Censys:** credits per call. Before any run that costs more than about 10 credits, state the cost and ask. Size a
@@ -266,6 +271,7 @@ DNS to the target's own nameservers.
 - **Shodan:** search pages cost query credits; the count and host history are free.
 - **Validin:** small daily quota, used only when named. **SecurityTrails:** small monthly quota.
 - **URLScan:** cheap but rate-limited. Batch names into one query with `OR`, about 15 per query.
+- **Hybrid Analysis / Triage:** per-minute limits; `file_lookup` and `malware_contacts` cost one or two calls each.
 - **Free and unmetered:** abuse.ch, Spamhaus DROP, PeeringDB, RIPEstat, crt.sh, Wayback (be polite: no tight loops).
 
 ## Workflow
@@ -274,10 +280,11 @@ DNS to the target's own nameservers.
 
 | Type | Baseline |
 |---|---|
-| Domain | `lookup` (all providers), `rdap_domain`, `whois_history`, `ns_lookup`, `dns_history` (name + subdomains), `ct_search`, `urlscan_search domain:`, `vt_relations` |
-| IP | `lookup` (VirusTotal, AbuseIPDB, GreyNoise, abuse.ch, Hybrid Analysis, Spamhaus, ipinfo, RIPEstat, Tor relays, Censys; `cloud` says which cloud range holds it), `shodan_history`, `urlscan_search page.ip:`, `dns_history` (reverse), `vt_relations` |
+| Domain | `lookup` (all providers), `rdap_domain`, `whois_history`, `ns_lookup`, `dns_history` (name + subdomains), `ct_search`, `urlscan_search domain:`, `malware_contacts`, `vt_relations` |
+| IP | `lookup` (VirusTotal, AbuseIPDB, GreyNoise, abuse.ch, Hybrid Analysis, Spamhaus, ipinfo, RIPEstat, Tor relays, Censys; `cloud` says which cloud range holds it), `shodan_history`, `urlscan_search page.ip:`, `dns_history` (reverse), `malware_contacts`, `vt_relations` |
 | URL | the domain and IP steps, plus `urlscan_search` on the exact URL, the path pattern and the page hashes |
-| Hash (page, asset or file) | `urlscan_search hash:<sha256>`, `fingerprint_search`, `vt_file`, `vt_relations` (`itw_urls`, `contacted_*`), `bazaar_file`, `ha_file` |
+| File hash | `file_lookup` (every malware source at once), then its `pivot_queries` through `similar_samples`, `vt_relations` (`itw_urls`, `contacted_*`), `vt_file` with `behaviour=` for RMM tools |
+| Page or asset hash | `urlscan_search hash:<sha256>`, `fingerprint_search` |
 | ASN | `lookup` (RIPEstat, PeeringDB, Spamhaus ASN-DROP) |
 
 Then pivot from what the data shows, one batch at a time. Keep the chain in `notes/findings.md`: which observable led
@@ -319,6 +326,24 @@ values such as registrar names before diffing.
 - **Panels and lures may be separate.** A panel IP that answers the same page for every Host header doesn't serve
   the lure domains.
 
+### Malware samples and their infrastructure
+- **Hash → C2.** In `file_lookup`, the C2 comes from several places of different strength: extracted malware
+  configs (Triage, `malware_configs`: the strongest, it is what the sample is built to call), ThreatFox IOCs reported
+  for the sample (analyst-reviewed), VirusTotal IDS alerts with a destination (a signature fired on that traffic),
+  and plain sandbox contacts (`contacted_*`, HA domains/hosts: weakest, mixed with OS background). Entities tagged
+  `sandbox_background` are the sandbox's own traffic.
+- **Infrastructure → samples.** `malware_contacts` on a domain or IP lists the samples that called it, with families
+  and dates. A family that recurs across samples ties the host to that family; on CDN or popular shared hosts the
+  list is unrelated malware (the tool warns).
+- **Sibling samples.** Run `similar_samples` from `file_summary.pivot_queries`, then `file_lookup` the new hashes for
+  their C2. Strength varies: a shared code-signing certificate serial is strong (stolen or bought certificates are
+  used by few actors); an icon hash (`dhash_icon`) or imphash is medium and needs a count first (packers, installers
+  and stock builds share imphashes across thousands of unrelated files); `family` and `tag` searches are broad (every
+  operator of the same malware).
+- **Dates.** A sample's first-seen date (earliest across sources: `file_summary.first_seen`) shows the
+  infrastructure it contacts was in use, or planned, by then. Compare it with the domain's registration and passive
+  DNS window; a sample older than the registration points at an earlier owner of the name.
+
 ### Abused remote-management (RMM) tools
 - Self-hosted RMM (ScreenConnect, MeshCentral, TacticalRMM and similar) is legitimate software: the **vendor-signed
   installer and stock login page are shared by thousands** and tie a host to the product, not to an operator.
@@ -330,7 +355,7 @@ values such as registrar names before diffing.
 - **Census before pivot.** Before trusting a shared value (a TLS cert, JARM, SSH key, favicon, NS pair), count how
   many hosts carry it (a Censys `by=` count, the Shodan free count, `baseline_check`). On hundreds or thousands of
   hosts, it's noise.
-- **Recycled cloud IPs.** Hostnames that pointed at a cloud IP are often earlier or later tenants. Use them only when
+- **Recycled cloud IPs** (AWS, Azure, Google Cloud, Oracle). Hostnames that pointed at a cloud IP are often earlier or later tenants. Use them only when
   the dates overlap the suspect service's span. The `cloud` block names the provider, service and region: the
   recipient for a records request. `cdn: true` space is shared edge, never a link.
 - **AWS and SaaS accounts.** The `_amazonses` token and service verification TXT values (Meta, Apple, Atlassian,
@@ -417,6 +442,8 @@ Avoid these overclaims:
 - a host missing from one search is not down: check its history first
 - activity on an aged or drop-caught domain may belong to an earlier owner
 - a vendor-signed RMM installer or stock login page is not operator-specific
+- a sample contacting a host is not the host's operator: sandboxes record every connection, including CDNs and
+  legitimate services the malware abuses
 
 ## Data handling
 
@@ -453,6 +480,9 @@ Avoid these overclaims:
   default cp1252 fails on characters such as `→`). Write multi-line Python to a script file instead of inline
   PowerShell (quotes and `$` break).
 - **Tor:** StealthOps manages its own Tor (SOCKS `127.0.0.1:9050`).
+- **Reference lists** (cloud ranges incl. Azure's weekly Service Tags file, Tor exits/relays, Feodo, SSLBL, Spamhaus
+  DROP) download in the background when StealthOps or its MCP server starts and are kept on disk; the first lookup
+  after a fresh install may wait a few seconds for them.
 - **Censys:** search covers the current index only; host history goes back about 90 days.
 - **Shodan:** search covers about the last month; `shodan_history` goes further back.
 - **Long-running jobs:** run them in the background and record progress in the data store, not only in stdout.

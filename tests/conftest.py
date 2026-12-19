@@ -276,6 +276,17 @@ def svc_keyed(isolated_env, monkeypatch):  # noqa: ANN001
 
 
 @pytest.fixture(autouse=True)
+def _no_vt_quota_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """VirusTotal key quotas are read before VT calls; tests count calls, so the quota read is
+    stubbed (unknown quota = configured limits, key order unchanged).  tests/test_vt_quota.py
+    restores it."""
+    from stealthops.enrichment.providers import virustotal
+    monkeypatch.setattr(virustotal, "quotas", lambda key: {"error": "quota read disabled in tests"})
+    from stealthops import budget
+    budget.set_runtime_limits("virustotal", None)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_feed_caches(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
     """Reference lists (stealthops.feeds) live in memory and on disk: a fresh empty folder per
     test, no launch warm-up thread."""

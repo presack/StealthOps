@@ -42,7 +42,7 @@ AWS_SERVICE_LABELS = {
     "AMAZON_APPFLOW": "AppFlow", "MEDIA_PACKAGE_V2": "MediaPackage", "IVS_REALTIME": "IVS real-time",
     "IVS_LOW_LATENCY": "IVS low-latency", "EBS": "EBS",
 }
-PROVIDER_LABELS = {"aws": "AWS", "gcp": "Google Cloud", "oracle": "Oracle Cloud",
+PROVIDER_LABELS = {"aws": "AWS", "gcp": "Google Cloud", "oracle": "Oracle Cloud", "azure": "Azure",
                    "cloudflare": "Cloudflare", "fastly": "Fastly"}
 CDN_SERVICES = {("aws", "CLOUDFRONT")}
 CDN_PROVIDERS = {"cloudflare", "fastly"}
@@ -129,7 +129,62 @@ def _fetch_fastly():
     return _parse_fastly(_get_json("https://api.fastly.com/public-ip-list"))
 
 
-SOURCES = {"aws": _fetch_aws, "gcp": _fetch_gcp, "oracle": _fetch_oracle,
+# Azure publishes its ranges as a weekly "Service Tags" file whose name carries the publication date
+# (ServiceTags_Public_YYYYMMDD.json, a Monday so far) in a fixed folder; the download page that links
+# it refuses scripts.  Older files stay up, so the newest is found by checking back week by week.
+AZURE_URL = ("https://download.microsoft.com/download/7/1/D/71D86715-5596-4529-9B13-DA13A5DE5B63/"
+             "ServiceTags_Public_{date}.json")
+AZURE_WEEKS_BACK = 9
+AZURE_CDN_TAGS = {"AzureFrontDoor.Frontend", "AzureFrontDoor.FirstParty"}
+
+
+def _azure_candidates(today: Any = None) -> list[str]:
+    """Dates to try, newest first: the last AZURE_WEEKS_BACK Mondays, then the other days of the
+    last three weeks (in case Microsoft moves publication to another weekday)."""
+    import datetime
+    day = today or datetime.datetime.now(datetime.timezone.utc).date()
+    monday = day - datetime.timedelta(days=day.weekday())
+    dates = [monday - datetime.timedelta(weeks=i) for i in range(AZURE_WEEKS_BACK)]
+    others = [day - datetime.timedelta(days=i) for i in range(21)]
+    out = [d.strftime("%Y%m%d") for d in dates]
+    out += [d.strftime("%Y%m%d") for d in others if d.strftime("%Y%m%d") not in out]
+    return out
+
+
+def _azure_newest_url() -> str:
+    for date in _azure_candidates():
+        url = AZURE_URL.format(date=date)
+        try:
+            if requests.head(url, timeout=FETCH_TIMEOUT, allow_redirects=True).status_code == 200:
+                return url
+        except requests.RequestException:
+            continue
+    raise ValueError(f"no Azure Service Tags file found in the last {AZURE_WEEKS_BACK} weeks")
+
+
+def _parse_azure(data: Any) -> list[tuple[str, str, str]]:
+    """Service tag -> (prefix, region, tag).  Regional tags are 'Name.Region'; the tag name keeps the
+    service (AzureCloud = any Azure address, dropped when a specific service shares the prefix)."""
+    out = []
+    for tag in (data or {}).get("values") or []:
+        if not isinstance(tag, dict):
+            continue
+        name = str(tag.get("name") or "")
+        props = tag.get("properties") if isinstance(tag.get("properties"), dict) else {}
+        region = str(props.get("region") or "")
+        service = name
+        if region and "." in name and name.rsplit(".", 1)[1].lower() == region.lower():
+            service = name.rsplit(".", 1)[0]
+        for cidr in props.get("addressPrefixes") or []:
+            out.append((str(cidr), region, service))
+    return out
+
+
+def _fetch_azure():
+    return _parse_azure(_get_json(_azure_newest_url()))
+
+
+SOURCES = {"aws": _fetch_aws, "gcp": _fetch_gcp, "oracle": _fetch_oracle, "azure": _fetch_azure,
            "cloudflare": _fetch_cloudflare, "fastly": _fetch_fastly}
 
 
@@ -324,6 +379,9 @@ def _describe_entry(ip: str, entry: dict[str, Any]) -> dict[str, Any]:
         labels = [AWS_SERVICE_LABELS.get(s, s.replace("_", " ").title()) for s in services]
     elif provider == "oracle":
         labels = [t for s in services for t in s.split(",") if t]
+    elif provider == "azure":
+        specific = [s for s in services if s != "AzureCloud"]
+        labels = specific or []
     else:
         labels = [s for s in services if s and s != "Google Cloud"]
     out: dict[str, Any] = {"ip": ip, "provider": PROVIDER_LABELS.get(provider, provider), "prefix": entry["prefix"]}
@@ -331,7 +389,8 @@ def _describe_entry(ip: str, entry: dict[str, Any]) -> dict[str, Any]:
         out["service"] = ", ".join(labels)
     if entry.get("region") and entry["region"] not in ("GLOBAL", "global"):
         out["region"] = entry["region"]
-    if provider in CDN_PROVIDERS or any((provider, s) in CDN_SERVICES for s in services):
+    if (provider in CDN_PROVIDERS or any((provider, s) in CDN_SERVICES for s in services)
+            or (provider == "azure" and any(s in AZURE_CDN_TAGS for s in services))):
         out["cdn"] = True
     return out
 

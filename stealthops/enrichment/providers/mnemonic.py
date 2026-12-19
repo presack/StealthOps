@@ -89,6 +89,10 @@ def run(target: str, key: str = "") -> dict[str, Any]:
     total = int(body.get("count") or len(rows))
     out.update(records=rows, record_count=total, returned=len(rows),
                link=f"https://passivedns.mnemonic.no/search/{quote(normalized)}/")
+    if total == 0:
+        out["not_seen"] = True
+        out["note"] = ("not seen by Mnemonic's sensors. Its coverage is much smaller than DNSDB's (mostly its "
+                       "customers' networks) and it answers for this exact name only, so absence means little")
     if total > len(rows):
         out["limit_hit"] = True
         out["note"] = (f"{total} records, newest {len(rows)} by last seen returned (MNEMONIC_LIMIT, up to 1000)")
@@ -100,4 +104,6 @@ def run(target: str, key: str = "") -> dict[str, Any]:
 def summary(payload: dict[str, Any]) -> str:
     if payload.get("error"):
         return str(payload["error"])
+    if payload.get("not_seen"):
+        return "Mnemonic pDNS: not seen (small sensor coverage: absence means little)"
     return f"Mnemonic pDNS: {payload.get('record_count', 0)} records"
