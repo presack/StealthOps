@@ -2,6 +2,10 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
+## Unreleased
+
+- README: a graphic of the services StealthOps works with (each company's own icon where its rules allow, names otherwise), built from the provider list by `scripts/integrations_graphic.py`; icon sources and the reasons for name-only entries in `assets/logos/SOURCES.md`.
+
 ## v1.1.70
 
 - **Mail authentication** in every domain lookup, read as investigation leads: DMARC and TLS-RPT reporting mailboxes, SPF includes and `ip4:`/`ip6:` ranges, MTA-STS, BIMI logo URL (never fetched), a one-line spoofing posture, and an exact-record search suggestion when a DMARC or SPF record carries the operator's own values; big mail and DMARC-reporting services are tagged as noise. A subdomain without its own DMARC record shows its organizational domain's. New `email_auth` MCP tool / console `mailauth <domain> [dkim=selector,...]` adds DKIM keys for named selectors (type, size, key SHA-256). DNSSEC status (signed / validated) in the DNS section. The entities go into an open case.

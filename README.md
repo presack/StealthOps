@@ -15,6 +15,9 @@ Privacy-first infrastructure investigation for threat intelligence and incident 
 
 **What it covers** *(free = no key needed)*
 
+<p align="center"><img src="assets/integrations.svg" width="880" alt="Services StealthOps works with: API-key providers and free sources"></p>
+<p align="center"><sub>Logos are trademarks of their respective owners and are shown solely to indicate supported integrations.</sub></p>
+
 - **Passive DNS and DNS history:** DNSDB, Mnemonic *(free)*, SecurityTrails, VirusTotal, DNSDumpster, Validin
 - **Registration and WHOIS history:** RDAP and WHOIS *(free)*, VirusTotal WHOIS history, ViewDNS reverse WHOIS, SecurityTrails
 - **Organization and mail signals:** Microsoft 365 / Entra and Google Workspace tenants, AWS DNS signals, DMARC / SPF / MTA-STS / BIMI / DKIM, DNSSEC, Tranco popularity *(all free)*; MXToolbox
