@@ -239,12 +239,18 @@ def format_cli_report(result: dict, full: bool = False) -> str:
     lines.append(f"domain: {dns_data.get('domain', '-')}")
     lines.append(f"A: {', '.join(dns_data.get('a', [])) or '-'}")
     lines.append(f"AAAA: {', '.join(dns_data.get('aaaa', [])) or '-'}")
+    dnssec = result.get("dnssec")
+    if isinstance(dnssec, dict):
+        lines.append(f"DNSSEC: {dnssec.get('status') or dnssec.get('error') or '-'}"
+                     + (f" ({dnssec['zone']})" if dnssec.get("zone") and dnssec.get("zone") != dns_data.get("domain") else ""))
 
     lines.append("")
     lines.append("=== MX RECORDS ===  [source: dns query MX]")
     lines.append(f"Domain: {mx_data.get('domain', '-')}")
     mx_records = mx_data.get("mx", [])
-    if mx_records:
+    if mx_data.get("null_mx"):
+        lines.append("- null MX (RFC 7505): the domain accepts no mail")
+    elif mx_records:
         for entry in mx_records:
             lines.append(f"- {entry.get('priority', '-')}: {entry.get('host', '-')}")
     else:
@@ -260,6 +266,16 @@ def format_cli_report(result: dict, full: bool = False) -> str:
         lines.append("")
         lines.append("=== CLOUD TENANT ===  [source: login.microsoftonline.com + DNS]")
         lines.extend(_tenant_lines(tenant_data))
+
+    mail_auth = result.get("email_auth")
+    if isinstance(mail_auth, dict):
+        lines.append("")
+        lines.append("=== MAIL AUTHENTICATION ===  [source: DNS TXT: SPF, _dmarc, _smtp._tls, _mta-sts, default._bimi]")
+        if mail_auth.get("skipped"):
+            lines.append(f"skipped: {mail_auth['skipped']}")
+        else:
+            from stealthops.email_auth import format_lines as _mail_lines
+            lines.extend(_mail_lines(mail_auth, full=full))
 
     cloud_data = result.get("cloud_hosting")
     if isinstance(cloud_data, dict) and cloud_data.get("checked"):
@@ -868,6 +884,12 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
             lines.extend(_otx_pulse_lines(entry["data"], full))
         elif tool == "whois_history" and isinstance(entry.get("data"), dict) and entry["data"].get("summary"):
             lines.extend(_whois_history_lines(entry["data"], full))
+        elif tool == "email_auth" and isinstance(entry.get("data"), dict) and entry.get("ok"):
+            from stealthops.email_auth import format_lines as _mail_lines
+            data = entry["data"]
+            dnssec = data.get("dnssec") or {}
+            lines.append(f"  DNSSEC: {dnssec.get('status') or dnssec.get('error') or '-'}")
+            lines.extend("  " + line for line in _mail_lines(data, full))
         elif tool in ("wayback_versions", "wayback_snapshot") and entry.get("ok"):
             lines.extend(_wayback_lines(tool, entry.get("data") or {}, full))
         else:

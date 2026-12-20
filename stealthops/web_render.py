@@ -323,6 +323,16 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                 "<td class='py-1 pl-3 align-top text-slate-400 whitespace-nowrap'>-</td>"
                 "</tr>"
             )
+    if mx_data.get("null_mx"):
+        dns_rows.append(
+            "<tr>"
+            f"<td class='py-1 pr-3 align-top whitespace-nowrap'>{html.escape(str(mx_data.get('domain') or ''))}</td>"
+            "<td class='py-1 pr-3 align-top whitespace-nowrap'>IN</td>"
+            "<td class='py-1 pr-3 align-top whitespace-nowrap'>MX</td>"
+            "<td class='py-1 align-top break-all'>0 . (null MX, RFC 7505: accepts no mail)</td>"
+            "<td class='py-1 pl-3 align-top text-slate-400 whitespace-nowrap'>-</td>"
+            "</tr>"
+        )
     for mx in mx_data.get("mx", []):
         priority = mx.get("priority")
         host = mx.get("host", "-")
@@ -409,6 +419,25 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
             f"<table class='text-sm w-full'><tbody>{t_body}</tbody></table>"
             "</section>"
         )
+
+    mail_section_html = ""
+    mail_data = results.get("email_auth")
+    dnssec_data = results.get("dnssec")
+    if isinstance(mail_data, dict) or isinstance(dnssec_data, dict):
+        from stealthops.email_auth import format_lines as _mail_lines
+        m_lines = []
+        if isinstance(dnssec_data, dict):
+            m_lines.append(f"DNSSEC: {dnssec_data.get('status') or dnssec_data.get('error') or '-'}")
+        if isinstance(mail_data, dict):
+            m_lines.extend([f"skipped: {mail_data['skipped']}"] if mail_data.get("skipped") else _mail_lines(mail_data, full=True))
+        m_body = "".join(
+            f"<div class='{'text-slate-400 pl-4' if line.startswith('  ') else ''} break-all'>{html.escape(line.strip())}</div>"
+            for line in m_lines)
+        mail_section_html = (
+            "<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>"
+            "<h3 class='font-semibold mb-2' title='DNS TXT: SPF, _dmarc, _smtp._tls, _mta-sts, default._bimi; DNSSEC from the resolver'>"
+            "Mail authentication &amp; DNSSEC</h3>"
+            f"<div class='text-sm font-mono space-y-0.5'>{m_body}</div></section>")
 
     cloud_section_html = ""
     cloud_data = results.get("cloud_hosting")
@@ -962,6 +991,7 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
   </table>
 </section>
 {tenant_section_html}
+{mail_section_html}
 {cloud_section_html}
 <section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>
   <h3 class='font-semibold mb-2' title='{http_cmd}'>HTTP Headers</h3>
@@ -1564,7 +1594,7 @@ def _render_settings_page(
                         f"<code class='text-sm font-mono text-slate-400'>{html.escape(cfg_value)}</code>"
                         f"<span class='text-xs px-1.5 py-0.5 rounded bg-slate-700 text-slate-400 border border-slate-600'>env</span>"
                         f"</div>"
-                        f"<div class='text-xs text-slate-500 mt-1'>Set via environment variable — add to keys file to make editable here</div>"
+                        f"<div class='text-xs text-slate-500 mt-1'>From the environment (keys.env has no value for it; a value saved here would take precedence)</div>"
                         f"</td></tr>"
                     )
                 else:
@@ -1595,14 +1625,14 @@ def _render_settings_page(
                     )
         for provider in _SETTINGS_PROVIDER_ORDER:
             spec = PROVIDER_SPECS.get(provider)
-            if not spec or not spec.env_vars:
-                continue
             info = all_keys.get(provider, {})
+            if not spec or not info.get("env_var"):
+                continue
             source = info.get("source")
             current = info.get("value", "")
             masked_val = info.get("masked", "")
             display = spec.display_name
-            tgt = _settings_target_label(provider)
+            tgt = f"{_settings_target_label(provider)} · {info.get('env_var')}" + (" · optional" if info.get("optional") else "")
             input_id = f"ki_{provider}"
 
             if source == "env":
@@ -1620,7 +1650,8 @@ def _render_settings_page(
                     f"class='text-slate-600 px-2 py-1.5 rounded "
                     f"border border-slate-700/40 shrink-0 cursor-not-allowed opacity-40'>{_copy_icon}</button>"
                     f"</div>"
-                    f"<div class='text-xs text-slate-500 mt-1'>Set via environment variable — add to keys file to make editable here</div>"
+                    f"<div class='text-xs text-slate-500 mt-1'>From the {html.escape(str(info.get('env_var') or ''))} environment variable "
+                    f"(keys.env has no value for it; a key saved to keys.env would take precedence)</div>"
                     f"</td></tr>"
                 )
             else:

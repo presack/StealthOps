@@ -1,9 +1,11 @@
 """Personal-mode API key storage in a user-writable keys.env file.
 
 Keys are stored as ENV_VAR=value pairs. load_into_environ() is called at startup
-to inject file keys into os.environ (existing env vars take precedence).
+to inject file keys into os.environ. keys.env wins over environment variables everywhere
+(console, CLI, web, MCP server); the environment value it overrode is remembered, so removing
+a key from keys.env falls back to the environment variable again.
 
-NOTE: WIZARD_ORDER and the order used in web_ui.py's _SETTINGS_PROVIDER_ORDER must stay in sync.
+WIZARD_ORDER is also the web settings page's order (web_ui imports it).
 CONFIG_ENTRIES applies to all interfaces (wizard, console set-key, web UI).
 """
 
@@ -31,7 +33,14 @@ WIZARD_ORDER = [
     "otx",
     "dnsdumpster",
     "securitytrails",
+    "abusech",
+    "hybridanalysis",
+    "triage",
     "validin",
+    # Optional keys: the free tier works without them (higher limits with one).
+    "ipinfo",
+    "peeringdb",
+    "mnemonic",
 ]
 
 # Non-key configuration values shown inline with provider key rows in all UIs.
@@ -132,7 +141,72 @@ def _write_file(data: dict[str, str]) -> None:
 
 def _primary_env_var(provider: str) -> str | None:
     spec = PROVIDER_SPECS.get(provider)
-    return spec.env_vars[0] if spec and spec.env_vars else None
+    if spec and spec.env_vars:
+        return spec.env_vars[0]
+    return OPTIONAL_KEY_ENV.get(provider)
+
+
+def is_optional_key(provider: str) -> bool:
+    spec = PROVIDER_SPECS.get(provider)
+    return bool(provider in OPTIONAL_KEY_ENV and not (spec and spec.env_vars))
+
+
+# keys.env wins over the environment.  The environment value a file value replaced is kept,
+# so a key removed from keys.env (here or in another process) falls back to it.
+_ENV_BEFORE_FILE: dict[str, str | None] = {}
+_FROM_FILE: set[str] = set()
+
+
+def _apply_file_value(env_var: str, value: str) -> None:
+    if env_var not in _FROM_FILE:
+        _ENV_BEFORE_FILE[env_var] = os.environ.get(env_var)
+        _FROM_FILE.add(env_var)
+    os.environ[env_var] = value
+
+
+def _release_file_value(env_var: str) -> None:
+    """keys.env no longer has a value: the environment variable it overrode (if any) is used again."""
+    if env_var not in _FROM_FILE:
+        return
+    _FROM_FILE.discard(env_var)
+    before = _ENV_BEFORE_FILE.pop(env_var, None)
+    if before:
+        os.environ[env_var] = before
+    else:
+        os.environ.pop(env_var, None)
+
+
+def key_source(env_var: str) -> str | None:
+    """Where the value in use comes from: 'keys.env', 'Windows env (WSL)', 'environment' or None."""
+    if _read_file().get(env_var):
+        return "keys.env"
+    if not os.environ.get(env_var):
+        return None
+    return "Windows env (WSL)" if env_var in FROM_WINDOWS else "environment"
+
+
+def precedence_lines(width: int = 100, indent: str = "  ") -> list[str]:
+    """How keys.env and environment variables relate; shown by `providers` and the set-key wizard."""
+    import textwrap
+    if sys.platform == "win32":
+        env_how = ('Windows: setx VIRUSTOTAL_API_KEY "<key>" (new windows see it) or System Properties > '
+                   "Environment Variables; WSL reads them too")
+    elif in_wsl():
+        env_how = "export them in your shell profile; Windows user variables are read too"
+    else:
+        env_how = "export them in your shell profile or service unit"
+    paras = [
+        f"set-key saves to {_keys_file()}: the console, CLI, web dashboard and MCP server all read it, "
+        "and it wins over environment variables.",
+        f"Environment variables ({env_how}) suit keys shared with other tools; one is used when keys.env "
+        "has no value for that provider.",
+        "Several keys for one provider: comma-separated (key1,key2), in either place.",
+    ]
+    out: list[str] = []
+    for para in paras:
+        out.extend(textwrap.wrap(para, width=max(40, width - len(indent)), initial_indent=indent,
+                                 subsequent_indent=indent + "  "))
+    return out
 
 
 # ---------------------------------------------------------------- WSL: Windows user env
@@ -220,8 +294,8 @@ def load_into_environ() -> None:
     Inside WSL, keys still missing are then taken from the Windows user environment
     (precedence: process environment > keys.env > Windows user environment)."""
     for env_var, value in _read_file().items():
-        if env_var not in os.environ and value:
-            os.environ[env_var] = value
+        if value:
+            _apply_file_value(env_var, value)
     for env_var, value in windows_user_env().items():
         if env_var not in os.environ:
             os.environ[env_var] = value
@@ -235,11 +309,13 @@ def sync_into_environ() -> None:
     changed externally (web UI in another process, another terminal) are
     picked up immediately. Called on each console REPL iteration.
     """
-    for env_var, value in _read_file().items():
+    data = _read_file()
+    for env_var, value in data.items():
         if value:
-            os.environ[env_var] = value
-        else:
-            os.environ.pop(env_var, None)
+            _apply_file_value(env_var, value)
+    for env_var in list(_FROM_FILE):
+        if not data.get(env_var):
+            _release_file_value(env_var)
 
 
 def set_key(provider: str, key: str) -> bool:
@@ -250,10 +326,10 @@ def set_key(provider: str, key: str) -> bool:
     data = _read_file()
     if key:
         data[env_var] = key
-        os.environ[env_var] = key
+        _apply_file_value(env_var, key)
     else:
         data.pop(env_var, None)
-        os.environ.pop(env_var, None)
+        _release_file_value(env_var)
     _write_file(data)
     return True
 
@@ -275,10 +351,10 @@ def set_config(name: str, value: str) -> bool:
     data = _read_file()
     if value:
         data[env_var] = value
-        os.environ[env_var] = value
+        _apply_file_value(env_var, value)
     else:
         data.pop(env_var, None)
-        os.environ.pop(env_var, None)
+        _release_file_value(env_var)
     _write_file(data)
     return True
 
@@ -328,9 +404,9 @@ def get_all() -> dict[str, dict]:
     result: dict[str, dict] = {}
     for provider in WIZARD_ORDER:
         spec = PROVIDER_SPECS.get(provider)
-        if not spec or not spec.env_vars:
+        env_var = _primary_env_var(provider)
+        if not spec or not env_var:
             continue
-        env_var = spec.env_vars[0]
         file_value = file_data.get(env_var, "")
         env_value = os.environ.get(env_var, "")
 
@@ -350,6 +426,10 @@ def get_all() -> dict[str, dict]:
             "masked": mask(value),
             "display_name": spec.display_name,
             "env_var": env_var,
+            "source_label": ("keys.env" if source == "file"
+                             else "Windows env (WSL)" if source == "env" and env_var in FROM_WINDOWS
+                             else "environment" if source == "env" else None),
+            "optional": is_optional_key(provider),
             "target_label": _target_label(provider),
         }
     return result
@@ -361,7 +441,11 @@ def run_setup_wizard() -> None:
     print("")
     print("  StealthOps API Key Setup")
     print("  " + "─" * 38)
-    print("  Press Enter to keep an existing value.")
+    import shutil
+    for line in precedence_lines(shutil.get_terminal_size((100, 24)).columns):
+        print(line)
+    print("")
+    print("  Press Enter to keep an existing value; a value typed here is saved to keys.env.")
     print("  Type 'done' to finish early, Ctrl+C to stop and keep saved keys.")
     print("")
 
@@ -376,10 +460,10 @@ def run_setup_wizard() -> None:
             cfg_current = cfg_info.get("value", "")
             cfg_display = cfg["display_name"]
             if cfg_source == "env":
-                print(f"  {cfg_display:<22} {cfg_current!r}  [env — skipping]")
-                continue
-            suffix = f" [{cfg_current!r}]" if cfg_current else " [not set — blank uses default]"
-            prompt = f"  {cfg_display}{suffix}: "
+                suffix = f" [{cfg_current!r} from the environment]"
+            else:
+                suffix = f" [{cfg_current!r}]" if cfg_current else " [not set — blank uses default]"
+            prompt = f"  {cfg_display} ({cfg['env_var']}){suffix}: "
             try:
                 new_val = input(prompt).strip()
             except (EOFError, KeyboardInterrupt):
@@ -405,11 +489,11 @@ def run_setup_wizard() -> None:
         label = info["target_label"]
 
         if source == "env":
-            print(f"  {display:<22} {mask(current)}  [env — skipping]")
-            continue
-
-        suffix = f" [{mask(current)}]" if current else " [not set]"
-        prompt = f"  {display} ({label}){suffix}: "
+            suffix = f" [{mask(current)} from the environment]"
+        else:
+            suffix = f" [{mask(current)}]" if current else (" [not set — optional]" if info.get("optional")
+                                                            else " [not set]")
+        prompt = f"  {display} ({info['env_var']}; {label}){suffix}: "
 
         try:
             new_val = input(prompt).strip()

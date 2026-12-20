@@ -221,6 +221,11 @@ def export_dir() -> Path:
 
 
 def render(rows: list[dict[str, Any]], fmt: str, meta: dict[str, Any]) -> str:
+    if fmt == "stix":
+        from stealthops import stix
+        doc, stats = stix.bundle(rows, meta)
+        meta["stix"] = stats
+        return json.dumps(doc, indent=2, ensure_ascii=False)
     if fmt == "json":
         return json.dumps({**meta, "entities": rows}, indent=2, ensure_ascii=False)
     buf = io.StringIO()
@@ -255,6 +260,6 @@ def export(name: str, fmt: str = "json", tiers: Iterable[str] | None = None, inc
     folder.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^\w.-]+", "-", name).strip("-")[:50] or "case"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")  # UTC, like exported_at
-    path = folder / f"stealthops-case-{slug}-{stamp}.{fmt}"
+    path = folder / f"stealthops-case-{slug}-{stamp}.{'stix.json' if fmt == 'stix' else fmt}"
     path.write_text(rendered, encoding="utf-8", newline="")  # no BOM: report scripts read it
     return {**meta, "path": str(path), "bytes": path.stat().st_size}

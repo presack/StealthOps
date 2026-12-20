@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.69).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.70).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -70,7 +70,8 @@ puts it in the conversation transcript. Ask the user to set keys themselves, in 
 
 - `stealthops --configure-keys`: a setup wizard that asks for each key.
 - `stealthops --set-key <provider> <key>` for one key, e.g. `stealthops --set-key virustotal <key>`.
-- Or an environment variable (names below). Several keys for one provider go comma-separated.
+- Or an environment variable (names below; `stealthops --providers` lists the one for each provider without a key).
+  `keys.env` wins when both are set. Several keys for one provider go comma-separated.
 
 Keys are stored in `keys.env` (Windows `%LOCALAPPDATA%\StealthOps\`, Linux `~/.config/stealthops/`). The MCP server
 re-reads that file on every call, so **a key set with `--set-key` or the wizard works at once**, without a restart.
@@ -160,6 +161,7 @@ closed last time.
 | **Registration history** | `whois_history` (one domain), `whois_history_bulk` → `bulk_status` (many). `ns_filter=` gives the registrar(s) while on given name servers | VirusTotal (1 call per 40 snapshots) |
 | **Registration batches** | `registration_batches(domains, known=[...])` → `bulk_status`: graded batch / DNS-timing batch / same registrar / pair only per domain, `batches`, `pair_small` (how widely the NS pair is shared) | VirusTotal + passive DNS |
 | Current DNS | `ns_lookup` (DoH **through Tor**; also AWS signals, verification tokens, cloud hosting of the answers) | Tor, no key |
+| Mail authentication | `email_auth` (DMARC / TLS-RPT report mailboxes, SPF includes and ranges, MTA-STS, BIMI, DKIM keys for `dkim_selectors`, DNSSEC; `leads` = values that aren't a shared mail service, `record_searches` = exact records worth a `record_search`) | Tor, no key |
 | Historical DNS | `dns_history` (`scope` name/subdomains/both) | DNSDB / Validin; Mnemonic (free) without DNSDB |
 | Reverse NS/MX/WHOIS | `reverse_lookup` | DNSDB, ViewDNS, SecurityTrails |
 | Shared TXT tokens | `record_search` | passive DNS |
@@ -176,7 +178,7 @@ closed last time.
 | Threat-intel pulses | `otx_pulse` | OTX |
 | Archived pages | `wayback_versions`, `wayback_snapshot` | Wayback, no key |
 | Is a recurring name noise? | `baseline_check` | DNSDB, RIPEstat |
-| Case store / export | `case_*`, `export` (defanged by default) | local |
+| Case store / export | `case_*`, `export` (JSON/CSV defanged by default; `format="stix"` = STIX 2.1 bundle for MISP / OpenCTI, raw values) | local |
 | Evidence store | `evidence_list`, `evidence_get` | local |
 | Tor | `tor_status`, `tor_new_circuit` | Tor |
 | **Active** page / asset | `active_fetch`, `asset_hash` (`new_circuit=true` for another exit) | **the target, via Tor only** |
@@ -286,7 +288,7 @@ DNS to the target's own nameservers.
 
 | Type | Baseline |
 |---|---|
-| Domain | `lookup` (all providers), `rdap_domain`, `whois_history`, `ns_lookup`, `dns_history` (name + subdomains), `ct_search`, `urlscan_search domain:`, `malware_contacts`, `vt_relations` |
+| Domain | `lookup` (all providers; includes mail authentication and DNSSEC), `rdap_domain`, `whois_history`, `ns_lookup`, `email_auth` (with DKIM selectors from any sample e-mail), `dns_history` (name + subdomains), `ct_search`, `urlscan_search domain:`, `malware_contacts`, `vt_relations` |
 | IP | `lookup` (VirusTotal, AbuseIPDB, GreyNoise, abuse.ch, Hybrid Analysis, Spamhaus, ipinfo, RIPEstat, Tor relays, Censys; `cloud` says which cloud range holds it), `shodan_history`, `urlscan_search page.ip:`, `dns_history` (reverse), `malware_contacts`, `vt_relations` |
 | URL | the domain and IP steps, plus `urlscan_search` on the exact URL, the path pattern and the page hashes |
 | File hash | `file_lookup` (every malware source at once), then its `pivot_queries` through `similar_samples`, `vt_relations` (`itw_urls`, `contacted_*`), `vt_file` with `behaviour=` for RMM tools |
@@ -375,7 +377,7 @@ values such as registrar names before diffing.
   recipient for a records request. `cdn: true` space is shared edge, never a link. `basis: "asn"` (Tencent, Alibaba,
   DigitalOcean, Hetzner, OVH, ...: no published list) means the cloud was inferred from the announcing AS; check
   RIPEstat's `possible_leased_space` before naming it in a report. `shared_platform: true` (WordPress.com / VIP,
-  Squarespace, Wix, GitHub Pages, GoDaddy, Bluehost) is like CDN space: co-hosted names are unrelated sites.
+  Squarespace, Wix, GitHub, GoDaddy, Bluehost; GitHub Pages sites show as Fastly CDN) is like CDN space: co-hosted names are unrelated sites.
 - **AWS and SaaS accounts.** The `_amazonses` token and service verification TXT values (Meta, Apple, Atlassian,
   DocuSign, ...) identify one account each: the same value on two domains is a strong link (`record_search`).
 - **Reverse IP on cloud hosting is thin.** Passive DNS (`dns_history`) is the main source; the others cross-check.

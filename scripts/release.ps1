@@ -1,6 +1,9 @@
 # release.ps1 — build both binaries, tag, and publish a GitHub release
 # Usage:  .\scripts\release.ps1 v1.2.3 ["Release notes here"]
 #
+# Release notes: the given text, else the version's section of CHANGELOG.md. A "## Unreleased"
+# heading there is renamed to the version in the bump commit.
+#
 # Requires: gh CLI authenticated, WSL2 with build-linux.sh dependencies available
 
 param(
@@ -68,6 +71,16 @@ if ((Get-Content $VersionFile -Raw).Trim() -eq $Stamp) {
 } else {
     Set-Content $VersionFile "$Stamp`n"
     git add "stealthops/_version.py"
+    $ChangelogFile = Join-Path $ProjectRoot "CHANGELOG.md"
+    if (Test-Path $ChangelogFile) {
+        $Log = Get-Content $ChangelogFile -Raw
+        $Heading = '(?m)^## ' + [regex]::Escape($Version) + '[ \t]*\r?$'
+        if ($Log -notmatch $Heading -and $Log -match '(?m)^## Unreleased[ \t]*\r?$') {
+            $Log = ([regex]'(?m)^## Unreleased[ \t]*(?=\r?$)').Replace($Log, "## $Version", 1)
+            [System.IO.File]::WriteAllText($ChangelogFile, $Log)
+            git add "CHANGELOG.md"
+        }
+    }
     git commit -m "Bump version to $Version"
     git push
 }
@@ -123,11 +136,19 @@ git push origin $Version
 
 $InstallLine      = "irm https://github.com/presack/StealthOps/releases/latest/download/install.ps1 | iex"
 $LinuxInstallLine = "curl -fsSL https://github.com/presack/StealthOps/releases/latest/download/install.sh | bash"
-$ReleaseNotes = if ($Notes) { $Notes } else {
-@"
-StealthOps $Version
-
-Privacy-hardened OSINT/reconnaissance utility.
+# Notes: the given text, else this version's CHANGELOG.md section (up to the next "## " heading).
+if (-not $Notes) {
+    $ChangelogFile = Join-Path $ProjectRoot "CHANGELOG.md"
+    if (Test-Path $ChangelogFile) {
+        $Pattern = '(?ms)^## ' + [regex]::Escape($Version) + '[ \t]*\r?\n(.*?)(?=^## |\z)'
+        $Match = [regex]::Match((Get-Content $ChangelogFile -Raw), $Pattern)
+        if ($Match.Success) { $Notes = $Match.Groups[1].Value.Trim() }
+    }
+}
+$Summary = if ($Notes) { "$Notes`n`n---`n" } else { "" }
+$ReleaseNotes = @"
+$Summary
+StealthOps ${Version}: privacy-first infrastructure investigation for threat intel and incident response. Tor wherever the target could see you.
 
 **Install (Windows — no admin required)**
 
@@ -143,12 +164,19 @@ $InstallLine
 $LinuxInstallLine
 ``````
 
+**Install (any platform with Python 3.12+)**
+
+``````bash
+pipx install git+https://github.com/presack/StealthOps
+``````
+
 **Downloads**
 - ``stealthops-windows-x64.exe`` — Windows x64
 - ``stealthops-linux-x64`` — Linux x64 (glibc)
 - ``CLAUDE.md`` — investigation template for Claude Code (``stealthops new-case <folder>`` writes the same file)
+
+Full changelog: [CHANGELOG.md](https://github.com/presack/StealthOps/blob/main/CHANGELOG.md)
 "@
-}
 
 $InstallPs1 = Join-Path $ProjectRoot "scripts\install.ps1"
 $InstallSh  = Join-Path $ProjectRoot "scripts\install.sh"

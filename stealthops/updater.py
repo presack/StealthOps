@@ -105,6 +105,16 @@ def check_for_update_background() -> None:
     atexit.register(lambda: t.join(timeout=4))
 
 
+PIPX_UPGRADE = "pipx upgrade stealthops"
+
+
+def install_kind() -> str:
+    """'binary' (release build), 'source' (a checkout with main.py) or 'package' (pip / pipx)."""
+    if getattr(sys, "frozen", False):
+        return "binary"
+    return "source" if (Path(__file__).resolve().parent.parent / "main.py").is_file() else "package"
+
+
 def get_update_notice(use_color: bool = True) -> str | None:
     """Return a formatted one-liner if a newer version is cached, else None."""
     state = _read_state()
@@ -112,7 +122,9 @@ def get_update_notice(use_color: bool = True) -> str | None:
     if not latest or _version_tuple(latest) <= _version_tuple(__version__):
         return None
     tag = state.get("latest_tag", f"v{latest}")
-    hint = "type 'update'" if getattr(sys, "frozen", False) else f"github.com/{_REPO}/releases"
+    kind = install_kind()
+    hint = ("type 'update'" if kind == "binary" else PIPX_UPGRADE if kind == "package"
+            else f"github.com/{_REPO}/releases")
     from stealthops.formatter import _c
     if use_color:
         return (
@@ -170,8 +182,12 @@ def cleanup_old_binary() -> None:
 def do_update(use_color: bool = True) -> str | None:
     """Interactive update: fetch latest GitHub release and replace the running binary."""
     if not getattr(sys, "frozen", False):
-        print("Source install — download the latest release from:")
-        print(f"  https://github.com/{_REPO}/releases")
+        if install_kind() == "package":
+            print(f"Installed with pip / pipx — upgrade with:  {PIPX_UPGRADE}")
+            print("  (pip: pip install --upgrade git+https://github.com/" + _REPO + ")")
+        else:
+            print("Source install — git pull, or download the latest release from:")
+            print(f"  https://github.com/{_REPO}/releases")
         print("")
         return
 

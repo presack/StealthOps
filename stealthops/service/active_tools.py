@@ -324,6 +324,52 @@ class ActiveToolsMixin:
                                   cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP)
         return self._safe("ns_lookup", domain, run)
 
+    def email_auth(self, domain: str, dkim_selectors: list[str] | str | None = None,
+                   mode: str | None = None) -> dict[str, Any]:
+        """Mail authentication records of a domain as leads: DMARC / TLS-RPT reporting mailboxes,
+        SPF includes and address ranges, MTA-STS, BIMI logo URL, DKIM keys for the selectors asked
+        (never guessed), plus DNSSEC.  Live DNS through Cloudflare DoH: via Tor unless `mode`
+        routes DNS direct (the console passes its own mode); refused in passive-only mode."""
+        def run() -> dict[str, Any]:
+            from stealthops import email_auth as mail
+            clean = _host(refang(str(domain or "").strip()))
+            if not clean or classify_target(clean)[0] != "domain":
+                return self._envelope("email_auth", domain, error="not_a_domain")
+            if self.passive_only:
+                return self._envelope("email_auth", clean, error="passive_only",
+                                      warnings=["live DNS reaches the domain's own nameservers; "
+                                                "use dns_history for stored TXT records"])
+            route_mode = mode or "strict"
+            engine = self._engine(passive=False, mode=route_mode)
+            if engine.uses_tor("dns") and not self._tor_ready():
+                return self._tor_unavailable("email_auth", clean)
+            selectors = (str(dkim_selectors).split(",") if isinstance(dkim_selectors, str)
+                         else list(dkim_selectors or []))
+            raw = engine.email_auth_probe(clean, selectors)
+            try:
+                apex_txt = engine._dns(clean, "TXT")[0]
+            except Exception as exc:
+                apex_txt = []
+                raw.setdefault("errors", {})["spf"] = str(exc)[:200]
+            data = mail.build(clean, apex_txt, raw)
+            try:
+                data["dnssec"] = engine.dnssec_status(clean)
+            except Exception as exc:
+                data["dnssec"] = {"error": str(exc)[:200]}
+            warnings = [f"{k}: {v}" for k, v in (data.get("errors") or {}).items()]
+            if data.get("record_searches"):
+                warnings.append("this domain's DMARC/SPF record carries its own values: record_search with the exact "
+                                "text (record_searches) finds other domains publishing the same record")
+            entry = {"ok": True, "class": "resolver", "cached_at": None, "data": data, "error": None}
+            via_tor = engine.uses_tor("dns")
+            return self._envelope("email_auth", clean, target_type="domain", results={"email_auth": entry},
+                                  entities=ent.dedupe(mail.entities(data, clean)), warnings=warnings,
+                                  route={"mode": "tor-only" if via_tor else route_mode, "passive_only": False,
+                                         "tor_verified": via_tor, "fallback_used": False,
+                                         "via": "Cloudflare DoH" + (" over Tor" if via_tor else "")},
+                                  cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP)
+        return self._safe("email_auth", domain, run)
+
     def _tor_fetch(self, url: str, max_bytes: int, follow_redirects: bool = True,
                    verify_tls: bool = True, headers: dict[str, str] | None = None,
                    circuit_key: str | None = None, timeout: Any = FETCH_TIMEOUT) -> dict[str, Any]:

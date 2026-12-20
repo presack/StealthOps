@@ -298,10 +298,13 @@ class TestGeoliteRegion:
         m = section["matches"]
         assert m[0]["region"] == "US Santa Clara" and m[0]["region_basis"] == "geolite"
         assert m[1]["region"] == "DE Frankfurt am Main" and "region" not in m[2]   # published lists keep their own
-        assert "sourceapp=stealthops" in netjail.calls[0].url and netjail.calls[0].proxies is None  # stealth: direct
-        before = len(netjail.calls)
+        # Only this test's GeoLite calls: a range-list refresh thread left by another test may also land here.
+        def geo_calls() -> list:
+            return [c for c in netjail.calls if "maxmind-geo-lite" in c.url]
+        assert "sourceapp=stealthops" in geo_calls()[0].url and geo_calls()[0].proxies is None  # stealth: direct
+        before = len(geo_calls())
         assert eng.geolite_location("203.0.113.0/24", "203.0.113.200") == {"country": "SG", "city": None}
-        assert len(netjail.calls) == before                                          # cached per prefix
+        assert len(geo_calls()) == before                                            # cached per prefix
 
     def test_strict_without_tor_sends_nothing(self, netjail, isolated_env):  # noqa: ANN001
         eng = self._engine(mode="strict", up=False)

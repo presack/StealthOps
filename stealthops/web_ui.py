@@ -976,12 +976,8 @@ def build_app(
             )
         )
 
-    # Matches keystore.WIZARD_ORDER — keep in sync.
-    _SETTINGS_PROVIDER_ORDER = [
-        "virustotal", "viewdns", "mxtoolbox", "dnsdb", "urlscan",
-        "shodan", "censys", "spur", "abuseipdb", "greynoise", "otx",
-        "dnsdumpster", "securitytrails", "validin",
-    ]
+    from stealthops.keystore import WIZARD_ORDER as _WIZARD_ORDER
+    _SETTINGS_PROVIDER_ORDER = list(_WIZARD_ORDER)
     # Single-user-licensed providers (e.g. Validin) are hidden on shared deployments.
     if server_mode or training_mode:
         _SETTINGS_PROVIDER_ORDER = [
@@ -1028,9 +1024,10 @@ def build_app(
                     _ks_set_cfg(cfg_entry["name"], value)
                     changes += 1
 
+        from stealthops.keystore import is_optional_key as _optional_key
         for provider in _SETTINGS_PROVIDER_ORDER:
             spec = PROVIDER_SPECS.get(provider)
-            if not spec or not spec.env_vars:
+            if not spec or not (spec.env_vars or (_optional_key(provider) and not server_mode)):
                 continue
             if str(form_data.get(f"clear_{provider}", "")).strip():
                 if server_mode and username:

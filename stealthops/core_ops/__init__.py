@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 import requests.adapters
 
-from stealthops import cloud_ranges, cloud_tenant
+from stealthops import cloud_ranges, cloud_tenant, email_auth
 from stealthops.tor_engine import TorEngine
 
 from stealthops.core_ops._common import (
@@ -488,8 +488,11 @@ class StealthQueryEngine(
         emit({"address": address_data} if address_data else {})
 
         cloud_ranges.ensure_loading()  # background; the lists are matched locally at the end
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=9) as pool:
             live = not passive
+            # Mail authentication records (DMARC / TLS-RPT / MTA-STS / BIMI) and DNSSEC: domains, live DNS.
+            mail_future = pool.submit(self.email_auth_probe, lookup_target) if live and not is_ip else None
+            dnssec_future = pool.submit(self.dnssec_status, lookup_target) if live and not is_ip else None
             dns_future = pool.submit(self.dns_lookup, dns_target) if live and not self._is_ip(dns_target) else None
             # Cloud tenant (M365 / Google) — domain targets only; free + keyless.
             tenant_future = pool.submit(self.tenant_probe, lookup_target) if not is_ip else None
@@ -538,6 +541,10 @@ class StealthQueryEngine(
                 future_map[tenant_future] = "tenant_raw"
             if popularity_future:
                 future_map[popularity_future] = "popularity"
+            if mail_future:
+                future_map[mail_future] = "email_auth_raw"
+            if dnssec_future:
+                future_map[dnssec_future] = "dnssec"
 
             if not header_future:
                 out["headers"] = {"url": target, "skipped": True}
@@ -579,6 +586,10 @@ class StealthQueryEngine(
                         out[key] = {"ip": network_ip, "network_whois_error": self._short_error(exc)}
                     elif key == "tenant_raw":
                         out[key] = {"domain": lookup_target, "openid": {"error": self._short_error(exc)}, "realm": {}}
+                    elif key == "email_auth_raw":
+                        out[key] = {"errors": {"lookup": self._short_error(exc)}}
+                    elif key == "dnssec":
+                        out[key] = {"error": self._short_error(exc)}
                     elif key == "address":
                         out[key] = {
                             "query": lookup_target,
@@ -590,7 +601,7 @@ class StealthQueryEngine(
                     else:
                         out[key] = self._empty_dns_payload(dns_target)
                         out[key]["dns_error"] = self._short_error(exc)
-                if key != "tenant_raw":
+                if key not in ("tenant_raw", "email_auth_raw"):
                     emit(out)
 
         dns_data = out.get("dns", self._empty_dns_payload(dns_target))
@@ -674,6 +685,13 @@ class StealthQueryEngine(
                 final["tenant"]["dns_skipped"] = True
         if isinstance(out.get("popularity"), dict):
             final["popularity"] = out["popularity"]
+        mail_raw = out.pop("email_auth_raw", None)
+        if isinstance(mail_raw, dict):
+            final["email_auth"] = email_auth.build(lookup_target, dns_data.get("txt", []), mail_raw)
+        elif passive and not is_ip:
+            final["email_auth"] = {"domain": lookup_target, "skipped": PASSIVE_SKIP_NOTE}
+        if isinstance(out.get("dnssec"), dict):
+            final["dnssec"] = out["dnssec"]
         cloud_ips = [lookup_target] if is_ip else list((address_data or {}).get("addresses") or [])
         cloud = cloud_ranges.describe(cloud_ips)
         if cloud.get("checked"):

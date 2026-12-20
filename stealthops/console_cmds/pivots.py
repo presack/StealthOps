@@ -18,6 +18,7 @@ from stealthops.console_parse import (
 
 
 _ACTIVITY = {
+    "email_auth": "Reading mail authentication records",
     "file_lookup": "Asking the malware sources (VirusTotal, MalwareBazaar, Hybrid Analysis, Triage)",
     "malware_contacts": "Collecting samples (VirusTotal, Hybrid Analysis, Triage, abuse.ch)",
     "similar_samples": "Searching for similar samples",
@@ -48,6 +49,8 @@ class PivotCommandsMixin:
             from stealthops.formatter import format_envelope
             svc = self._service()
             method, kwargs = pivot
+            if method == "email_auth":   # live DNS: routed like the console's own lookups
+                kwargs = dict(kwargs, mode=self.route_mode)
             from stealthops.runner import run_with_activity
             label = _ACTIVITY.get(method, method.replace("_", " "))
             try:

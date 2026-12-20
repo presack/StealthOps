@@ -113,7 +113,7 @@ def flatten_result(target: str, result: dict) -> dict[str, str]:
         row["Nameservers"] = _join(ns, 2)
         mx_list = mx_data.get("mx") or []
         hosts = [str(m.get("host", "")) for m in mx_list if isinstance(m, dict)]
-        row["MX Hosts"] = _join(hosts, 2)
+        row["MX Hosts"] = "null MX (no mail)" if mx_data.get("null_mx") else _join(hosts, 2)
         ms = (result.get("tenant") or {}).get("microsoft") or {}
         if ms.get("found"):
             row["M365 Tenant"] = _safe(ms.get("tenant_id")) or "yes (no tenant ID)"

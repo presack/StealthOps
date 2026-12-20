@@ -59,7 +59,8 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
   *not* evidence the site is benign.
 - **`ns_lookup` is resolver-class.** It asks Cloudflare's resolver through Tor, but the
   target's authoritative nameservers still see a query (from Cloudflare). For a freshly
-  registered attacker domain prefer `dns_history`.
+  registered attacker domain prefer `dns_history`. `email_auth` is resolver-class the same
+  way (it asks `_dmarc`, `_smtp._tls`, `_mta-sts`, `default._bimi` and DKIM selector names).
 - **Quotas are finite.** Each result carries a `quota` block; `budget_exhausted` means
   stop using that provider until `resets_at`. Validin allows 10 lookups a day: name it
   only when it adds something DNSDB doesn't.
@@ -133,6 +134,7 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 | Panel / kit fingerprint | `fingerprint_search` / `shodan_search` on `http.title_hash`, `http.favicon.hash`, `http.html_hash`, `ssl.jarm`, a cert fingerprint, or `http.html:"<bundle>.js"`; hashes come ready-made from `shodan_history` (`pivot_queries`), `active_fetch` (`fingerprints`) and `asset_hash` (`favicon_hash`) | strong for a custom title/favicon/bundle name; **weak** for stock software (default nginx/IIS pages, common frameworks) and JARM alone (shared by every host on the same TLS stack) |
 | Registrant value | `reverse_lookup(kind="whois", query=<e-mail / name / org>)` (ViewDNS; SecurityTrails if named) | strong for a real, specific e-mail; weak for common names; refused for privacy-service values |
 | Google site-verification token | TXT `google-site-verification=` (`ns_lookup`) | strong: one token is one Search Console property |
+| Mail authentication | `email_auth` (also in every domain `lookup` as `email_auth`): DMARC `rua`/`ruf` and TLS-RPT mailboxes, SPF includes and `ip4:`/`ip6:` ranges, BIMI logo URL; `leads` lists the values that are not a shared mail service, `record_searches` the exact DMARC/SPF records worth a `record_search(type="txt", value=...)` | strong for an operator-owned report mailbox, SPF include host or a DKIM key hash (`dkim_selectors=[...]`, selector from a message's `s=` tag) seen on another domain; **noise** for Google, Microsoft, SendGrid, DMARC services (tagged `mail_service`) |
 | Microsoft tenant | `lookup`/core tenant ID, `MS=ms…` TXT | strong for org attribution; consumer domains excluded |
 | urlscan resource hashes | identical JS/CSS/favicon SHA256 across scans | strong for kit reuse |
 | Page title / HTML hash | same `http.title` or body hash on other hosts | medium; generic titles are noise |
@@ -180,7 +182,10 @@ look) and **context** (shared infrastructure, known noise, ASNs, OTX pulses). Ti
 suggested automatically; set yours with `case_tag(value, tier, note=why)` and it is kept
 when the value is seen again. `case_add` records indicators found while reasoning.
 `export(format="json"|"csv", tiers=[...])` writes the case for report scripts, defanged by
-default and without noise-tagged entities unless `include_noise=true`. Cases are stored
+default and without noise-tagged entities unless `include_noise=true`. `format="stix"` writes a
+STIX 2.1 bundle for MISP / OpenCTI (raw values: STIX patterns can't be defanged): observables,
+indicators for pivot- and detect-tier entities, relationships from each queried target and
+your notes; ids stay the same across re-exports. Cases are stored
 locally and survive restarts.
 
 **Is a recurring name noise?** When the same name keeps appearing across unrelated IPs (a
@@ -350,7 +355,7 @@ records request. Clouds without a published list (Tencent, Alibaba, Huawei, Digi
 Linode, Hetzner, OVH, Contabo, Scaleway, Gcore, M247, Hostinger, ...) are matched by the origin AS
 of the announced prefix: `basis: "asn"` (vs `"published list"`, which always wins), `asn`, and a
 GeoLite country/city as region (`region_basis: "geolite"`). The same table marks Akamai, Imperva and
-CDN77 `cdn: true` and website platforms (WordPress.com / VIP, Squarespace, Wix, GitHub Pages,
+CDN77 `cdn: true` and website platforms (WordPress.com / VIP, Squarespace, Wix, GitHub,
 GoDaddy, Bluehost) `shared_platform: true`: in both, co-hosted names are unrelated sites and the
 noise tags treat the IP as shared infrastructure. An AS can announce space leased to
 other companies, so an AS-based answer is weaker: run `lookup` with provider `ripestat` and check

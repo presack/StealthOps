@@ -241,7 +241,7 @@ SHODAN_API_INFO_TTL = 3600  # plan / query credits per key
 CENSYS_CREDITS_TTL = 600    # Censys organization credit balance
 CENSYS_LOW_CREDITS = 1000
 STABLE_METHODS = (
-    "lookup", "dns_history", "rdap_domain", "list_providers", "ns_lookup", "tor_status",
+    "lookup", "dns_history", "rdap_domain", "list_providers", "ns_lookup", "email_auth", "tor_status",
     "urlscan_search", "urlscan_result", "vt_relations", "reverse_lookup", "record_search", "ct_search",
     "shodan_search", "shodan_history", "censys_search", "censys_history", "censys_credits", "fingerprint_search", "bulk_lookup", "bulk_status", "baseline_check",
     "case_open", "case_close", "case_list", "case_show", "case_tag", "case_add", "export",

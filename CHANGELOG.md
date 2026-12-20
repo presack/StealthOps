@@ -1,0 +1,185 @@
+# Changelog
+
+Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
+
+## Unreleased
+
+- **Mail authentication** in every domain lookup, read as investigation leads: DMARC and TLS-RPT reporting mailboxes, SPF includes and `ip4:`/`ip6:` ranges, MTA-STS, BIMI logo URL (never fetched), a one-line spoofing posture, and an exact-record search suggestion when a DMARC or SPF record carries the operator's own values; big mail and DMARC-reporting services are tagged as noise. A subdomain without its own DMARC record shows its organizational domain's. New `email_auth` MCP tool / console `mailauth <domain> [dkim=selector,...]` adds DKIM keys for named selectors (type, size, key SHA-256). DNSSEC status (signed / validated) in the DNS section. The entities go into an open case.
+- **STIX 2.1 export** of a case (`export stix`, MCP `export(format="stix")`) for MISP / OpenCTI: observables with deterministic ids, indicators for pivot- and detect-tier entities, relationships from each queried target, analyst notes; checked with the OASIS STIX validator.
+- **pipx install** on any platform with Python 3.12+: `pipx install git+https://github.com/presack/StealthOps`; `update` and the update notice say `pipx upgrade stealthops` for such installs.
+- **Keys:** `keys.env` now wins over environment variables in every interface (before, a variable won at startup and `keys.env` from the first prompt on); removing a key from `keys.env` falls back to the variable. `providers` shows each key's source and the variable to set for providers without one; the `set-key` wizard names the variable in every prompt and no longer skips keys that come from the environment; abuse.ch, Hybrid Analysis, Triage and the optional ipinfo / PeeringDB / Mnemonic keys can be set with `set-key` and on the web settings page.
+- Null MX records (RFC 7505) show as "accepts no mail" instead of a host. Fastly-announced space outside Fastly's published list (GitHub Pages sites) is attributed as `Fastly [CDN]`; GitHub's own AS is labeled GitHub (it was "GitHub Pages", which it doesn't serve).
+- `providers` lists the sources grouped by kind of intelligence (passive DNS, registration, mail, network, scanning, certificates and web history, reputation, malware, anonymity); the OTX alias `otx` is shown and abuse.ch no longer gets cut off.
+- README: "What it covers" overview by kind of intelligence, provider table grouped the same way, no-key quick start, changelog moved here, intended-use note, `SECURITY.md`.
+
+## v1.1.69
+
+`vt_search` (console `vts`): VirusTotal Intelligence search by file content, sandbox behaviour, network contacts or imphash, with query helpers for ScreenConnect instance thumbprints and relays; `vt_file` suggests the searches for remote-access configs it finds; needs a key whose account has Intelligence search quota (refused without sending anything otherwise), with its own monthly search budget. Cloud hosting marks Akamai, Imperva and CDN77 as CDN and WordPress.com / VIP, Squarespace, Wix, GitHub Pages, GoDaddy and Bluehost as shared website platforms (co-hosted names are unrelated and noise-tagged), and adds Yandex Cloud. The web dashboard accepts a file hash and shows the side-by-side malware report.
+
+## v1.1.68
+
+Cloud hosting now names clouds without a published range list (Tencent, Alibaba, Huawei, DigitalOcean, Vultr, Linode, Hetzner, OVH, Contabo and more) from the AS that announces the prefix, with a GeoLite region and a leased-space caveat. `registration_batches` (console `batches`) grades which domains were registered together from the NS pair, the registrar while on it, creation and first-DNS dates and how widely the pair is shared. `vt_relations_sweep` (console `vtsweep`) keeps a relation such as `itw_urls` on disk and reports only what is new, for 1 call when nothing changed. Malware pivots tag files no source flags (`benign_common_file`, `no_detections`), list them last and keep them out of family counts; `file_lookup` says when a file looks benign; placeholder values ("Unknown", all zeros) are never suggested as pivots. `list_providers` and `tor_status` report the running and installed versions and warn when the MCP server needs a restart. Job planners read each VirusTotal key's own quota before planning (a plan could refuse on the 500/day default). The console renders lists of rows in a result one row per line.
+
+## v1.1.67
+
+Every query checks its IPs against the Tor Project exit and relay lists already on disk (new TOR section; no request of its own, and MCP `lookup` gains `tor`); the `tr` provider output is compact. Console: service-backed commands (a file hash, `samples`, `similar`, `reverse`, ...) show the progress spinner, hashes and URLs are never cut, results are no longer shrunk for an AI context, `full` re-shows the last such result in full, and suggested pivots print as console commands. `file_lookup` summary: VirusTotal verdict matches its own block, CVE labels listed as exploits, Hybrid Analysis environments counted; MalwareBazaar report links are no longer entities.
+
+## v1.1.66
+
+Malware samples ↔ infrastructure: `malware_contacts` (console `samples <target>`) lists the samples that contacted a domain, IP or URL across VirusTotal, Hybrid Analysis, Triage, ThreatFox and URLhaus; `similar_samples` (console `similar <kind> <value>`) finds siblings by imphash, icon hash, signing certificate, YARA rule, Hybrid Analysis similarity and more; `file_lookup` suggests those pivots, MalwareBazaar reports add ThreatFox C2 IOCs and URLhaus download URLs for the file, and VirusTotal file reports add IDS alerts (with destinations) and Sigma rules from its sandboxes. Azure IP ranges join the cloud hosting attribution (weekly Service Tags; Front Door marked as CDN). A file hash typed at the console (or `file <hash>`, or a hash as MCP `lookup` target) gets every malware source with a key side by side: VirusTotal, MalwareBazaar + YARAify, Hybrid Analysis and the new Triage (tria.ge) provider (`tg`, `TRIAGE_API_KEY`: samples that contacted a domain or IP; `tg <hash>` / `triage_file` with the extracted malware config). The VirusTotal budget follows each key's own quota, and the key with the most quota left is tried first. A key list inherited from a shell opened before a key was added is replaced by the fuller Windows user variable. DNSDB folds rotating HTTPS/SVCB records (ECH key changes) into one row per name; Mnemonic explains an empty answer.
+
+## v1.1.65
+
+Reference lists (cloud ranges, Tor exits and relays, SSL Blacklist, Feodo Tracker, Spamhaus DROP) load and refresh in the background when the console, web dashboard or MCP server starts, and are kept on disk, so a new process (including a one-shot CLI lookup) no longer downloads them again; a lookup waits only when a list has never been downloaded.
+
+## v1.1.64
+
+Cloud hosting for every IP: which AWS (service and region), Google Cloud, Oracle Cloud, Cloudflare or Fastly range holds it, from the providers' published lists (downloaded daily, matched locally). AWS signals for domains from DNS (SES verification token, SES mail, Route 53, AWS services behind CNAMEs with region) and an inventory of service verification tokens (Meta, Apple, Atlassian, DocuSign, ...), also in `ns_lookup`. New providers: Hybrid Analysis (`ha`, `HYBRIDANALYSIS_API_KEY`: sandbox samples that contacted a domain or IP; `ha <hash>` / `ha_file` for a sample's sandbox report), Mnemonic passive DNS (`mn`, free: used when DNSDB has no key or fails), Tor relays (`tr`, free: Tor exit and relay check). `bazaar_file` adds YARAify rule matches; server certificates in Shodan results and active fetches are checked against the abuse.ch SSL Blacklist. `stealthops new-case <folder>` starts an investigation folder with a `CLAUDE.md` for Claude Code (also a release download). `whois_history` bulk with `ns_filter` lists domains without history or with failed lookups; onion `advertised_on` prefers the exact page; ViewDNS WHOIS retries a slow answer once.
+
+## v1.1.63
+
+New providers: abuse.ch (`ach`: ThreatFox IOCs, URLhaus URLs and payloads, Feodo C2 list; `ABUSECH_API_KEY`), PeeringDB (`pdb`, ASN profile: network type, exchanges, data centres, organisation; optional `PEERINGDB_API_KEY`), Spamhaus DROP for IPs (was ASN only). `bazaar_file` / console `mb <hash>`: MalwareBazaar sample report. RIPEstat: RIR transfers, RPKI status, RIPE object history for IPs; upstream/downstream neighbours and transfers for ASNs. ViewDNS parsing fixes (spam blacklists, registrant, reverse-IP dates and totals); `whois_history(ns_filter=)` shows which registrar held a domain while it used given name servers. The MCP server and library now pick up a key set as a Windows user variable even when the process started before it existed.
+
+## v1.1.62
+
+`active_fetch` reaches v3 onion services over Tor (checksum-checked addresses, longer timeouts, one retry on a new circuit; `advertised_on` checks a saved clearnet page for the onion address); every fetched page lists the onion addresses it mentions. `whois_history` knows more privacy services and flags a registrar's own proxy address.
+
+## v1.1.61
+
+`whois_history` keeps the raw VirusTotal pages across upgrades (re-parsed on every read, so an upgrade never re-buys a bulk run), seeds known privacy-service values, reports `privacy_shared_values` in bulk results, and treats free-mail domains as weak.
+
+## v1.1.60
+
+`whois_history`: privacy-service values learned from records where the service is visible, a possible-privacy hint for unknown services, and canonical registrar names from the IANA registrar list.
+
+## v1.1.59
+
+`whois_history` (console `whois history`): dated WHOIS snapshots from VirusTotal collapsed into periods, with registrar transfers, re-registrations, name-server and registrant-contact changes, privacy services and the registrar at creation; `whois_history_bulk` runs it for many domains as a job and flags contact values they share.
+
+## v1.1.58
+
+Wayback version paging fixed (the cursor was lost at the page limit); archived challenge pages (Cloudflare, DDoS-Guard, ...) are flagged; `otx_pulse` (console `otx pulse <id>`) reads one OTX pulse and its indicators; Shodan counts appear in the result like searches.
+
+## v1.1.57
+
+`wayback_versions` / `wayback_snapshot` (console `wb versions|snap`): archived versions of one URL with the points where its content changed, and one capture saved to the evidence store, analysed like a live fetch and diffed against another capture; archive.org only, never the site. Remote-access configs: ScreenConnect instance keys hashed from their decoded bytes, records merged by thumbprint, with the evidence lines.
+
+## v1.1.56
+
+`vt_file` falls back to per-sandbox reports when the merged behaviour summary lacks a remote-access config, infers the server of MeshCentral agents, and tags sandbox background traffic as noise.
+
+## v1.1.55
+
+`vt_file(behaviour=true)` (console `vtfile <hash> behaviour`): the sandbox behaviour summary plus remote-access agent configuration (ScreenConnect, MeshCentral, TacticalRMM; enrollment secrets hashed).
+
+## v1.1.54
+
+VirusTotal passive DNS (`resolutions`, `subdomains`) in `vt_relations`, and `vt_file` (console `vtfile`): a file report with detections, names, signer, PE and installer metadata and the hosts named in it.
+
+## v1.1.53
+
+Wayback returns the archived URL list (address, first capture, HTTP status, type), not only the count: at most 200 URLs by default (`WAYBACK_URL_LIMIT`, up to 1000), with a 2 MB read cap and a 35 s deadline; a cut list is marked partial, and an Internet Archive outage page gives a short message. Failed or partial Wayback results are no longer cached, so a retry fetches again. Internal refactor with no behaviour change: the service, query engine, console and web dashboard are split into smaller modules; heavy libraries load on first use, so start-up is faster; a lint test catches missing imports. The Linux build runs on the WSL file system (builds on `/mnt/c` could hang), and a release stops if a built binary reports the wrong version.
+
+## v1.1.52
+
+WSL picks up Windows keys: inside WSL the Linux binary reads API keys kept as Windows user environment variables (through `reg.exe`), so every distro sees them without copies in `~/.bashrc`. Order: shell environment, then `keys.env`, then Windows; only StealthOps' own variable names are read; long-running processes (MCP server) see Windows changes within 30 s; `providers` labels the source; `STEALTHOPS_WINDOWS_KEYS=off` disables it. The Windows installer now links `stealthops` in every WSL distro, not only the default one.
+
+## v1.1.51
+
+Tor circuits per process: every StealthOps process (console, MCP server, CLI run, web) sends its own random SOCKS username, so Tor gives it circuits of its own and it shares exits with nothing else. Console `tor new` (new circuits for this console, old -> new exit) and `tor new all` (Tor NEWNYM via the local control port, for every program on that Tor). MCP `tor_new_circuit` and `new_circuit: true` on `active_fetch` / `asset_hash` (a one-off circuit for that call); active results report `exit_ip` and `exit_checked_at`, and a timeout suggests retrying on another exit. Library: `tor_new_circuit()`, `tor_new_identity()`; `TorEngine.new_circuit()`, `newnym()` / `new_identity()`, `proxy_url_for(key)`.
+
+## v1.1.50
+
+Shodan on-demand scans: `shodan scan <ip|domain> [wait]` in the console (shows the IPs, the scan credits it costs and what the account has left, then asks), `shodan_scan` / `shodan_scan_status` MCP tools behind the new `--allow-scans` flag (also offered by `mcp setup`; dry run by default), and `StealthService(allow_scans=True)` for scripts. Shodan's scanners contact the target, never this machine; the results become public in Shodan. One public IP, or a domain's A records (at most 4 by default, `STEALTHOPS_SHODAN_SCAN_MAX_IPS`; CDN edges skipped); private, reserved and documentation addresses, CIDR ranges and lists are refused before anything is sent. Refused in passive-only mode. New `shodan_scan` budget that follows the account's scan credits; the key with the most scan credits goes first, the next key on a refusal. Results show the services Shodan now reports (ports, products, titles, certificates, CVEs), marking banners collected by this scan, and feed an open case. `providers` shows each Shodan key's plan, query and scan credits. README changelog order fixed.
+
+## v1.1.49
+
+Console: Enter on an empty prompt shows `status`; Ctrl-L clears the screen in Windows consoles too; the status shows the Tor exit IP and how many enrichment providers are ready; `providers` explains how to add keys (set-key, keys.env path, environment variable names). RIPEstat now covers IPs: registered networks, abuse contact, route objects with dates, origin-AS history, GeoLite country, and a possible-leased-space flag with its reasons. Censys: `fields=[...]` values are returned with each search hit (v1.1.48 dropped them); SSH host key and HASSH in host and search results, and a host-key change splits history spans.
+
+## v1.1.48
+
+Web: **All applicable providers** is the default (the provider boxes gray out until you untick it); free providers always run; the box reads "Domain, URL, IP, or ASN"; ASN results show the RDAP autnum record; failed header fetches get a **Retry** link; provider report pages are links. crt.sh is now an enrichment provider (`crt`), so it runs with the other free providers. Enrichment providers run in parallel (a domain with every provider is several times faster). BGPView shut down and was removed; RIPEstat supplies the bulk `IPv4 Prefixes` column and waits longer for large networks. Censys: search hits carry matched-service detail (title, body hash, asset URLs, resource hashes), `fields` passthrough, history spans split on changed asset URLs and count distinct bodies, `censys_credits()`. Domain WHOIS summary aligns the registrar under the domain. Fixed: restarting after `update` in the console crashed the Windows build.
+
+## v1.1.47
+
+Censys rebuilt on the Platform API. Your organization ID is a setting (`set-key censys_org <uuid>`, wizard, web settings, CLI `--set-key`, or `CENSYS_ORGANIZATION_ID`; validated as a UUID): without it Censys treats a paid token as free. IP lookups now show software, titles, server, certificate and favicon hash per service, hostnames resolving to the IP, and CVEs with KEV/EPSS; domains and URLs are supported (web properties, certificates and hosts carrying the name, subdomains, look-alike hostnames kept apart). New `censys history <ip> [days=N] [pages=N]` (per-port spans, forward/reverse DNS over time, changes) and `censys search|count <query> [by=<field>]` in the console, as MCP tools and library methods. The org credit balance caps the Censys budget (`providers` / `list_providers` show it); up to 3 Censys requests run at once with retries on "too many active requests" and timeouts. History tables (Censys and Shodan per-port spans) now render in the console.
+
+## v1.1.46
+
+Shodan works on domains: one search credit per lookup (counted against the Shodan search budget; free counts only once it is spent) lists the hosts for `hostname:<domain>` grouped by IP, possible origin servers first and CDN edges last (including Akamai edge servers in ISP address space, recognized from the banner), with ports, titles, software, CVEs, non-web services and subdomains, plus a free count of hosts serving the domain's certificate under another name. Console `mcp` / `mcp setup` / `mcp test` / `mcp remove` for MCP registration. The banner's new "Target Contact" line shows passive and header state together. No more python-whois socket errors printed over the spinner (TLDs such as .dev have no port-43 server), and no cache-migration notice.
+
+## v1.1.45
+
+library scripts can no longer contact a target by accident: `active_fetch` / `asset_hash` need `StealthService(allow_active=True)` (the MCP server passes `--allow-active`). UTF-8 pages served without a charset are no longer garbled (charset from header, `<meta>`, UTF-8 check or detection; `encoding` reported; urlscan bodies too). `dns_history(subdomain_limit=)` with `subdomain_limit_hit`; DNSDB timeouts retried once (including read timeouts during the download, which `requests` reports as connection errors), then a top-level partial warning. `asset_hash(copy_to=)` read-only copies; `user_agent` per call; `evidence_list(tag_prefix=)`.
+
+## v1.1.44
+
+`dns_history` no longer loses records near the domain itself: SOA churn (often most of a domain's rrsets) used to fill the 25-row limit before being dropped, hiding NS/MX/TXT/AAAA history; now it is dropped first and counted in `dropped`, with `scope`, `rrset_limit` and `rrtype` (a real typed query) and a warning when rows were cut. Passive DNS `rdata` is a list (multi-address rows now give an entity per address). Every DNSDB HTTP query is counted, not one per lookup. Library mode: no automatic summary of large `lookup`/`dns_history` results; bulk rows list their own entities and shared entities keep every target. `active_fetch`: `follow_redirects`, `verify_tls` with the certificate as evidence, `error_class`, `evidence_tag`; Shodan history spans carry `port`/`transport`.
+
+## v1.1.43
+
+Strict mode no longer reports Tor as unavailable while it works: one slow or refused request through Tor used to mark Tor down for every lookup running alongside it (DNS, RDAP, tenant, Tranco). The circuit check now runs once for all of them and is retried before Tor counts as down; a failed request stays that request's own error; the message says why. Library use: `from stealthops import StealthService`, `max_result_bytes=None` for whole results, `STABLE_METHODS`; Shodan matches and history spans carry `html_assets` (search banners are requested unminified so the page HTML is there), `include_html`; Shodan keys ordered by query credits with 403 fallback, plans per key in `list_providers`, the search budget follows the account; key sources shown and Windows user-level keys picked up while running; urlscan pages cut to whole rows with a cursor that reaches the rest (bulk rows likewise); `urlscan_result(body=False, requests_limit=..)` and every response hash in `hashes`; one cache file for every entry point.
+
+## v1.1.42
+
+the console prompt shows the routing mode (color-coded, plus passive and the open case); the banner's "Block Non-TOR" line became "If Tor Fails", which says what happens in the current mode; console lookups take enrichment from the per-provider cache (a provider error is never replayed from cache; cached results follow the current `enrich` setting); `mode strict` (and `--mode strict`) now blocks the direct fallback when Tor is down (`block off` / `--no-block-non-tor` re-allow it); `fp` console command for fingerprint searches; `--providers` output can be piped or redirected on Windows.
+
+## v1.1.41
+
+internal refactor, no behaviour change: the code now lives in the `stealthops/` package (`python main.py` still works, `python -m stealthops` too) and the tests are grouped by feature.
+
+## v1.1.40
+
+README rewrite (overview, budgets and caching, current Tor behaviour) and new screenshots (`scripts/screenshots.py` regenerates them); certificate e-mail SANs are e-mail entities; the enrichment consensus says "unknown" when nothing could be scored; `--web --mode` is honoured.
+
+## v1.1.39
+
+console case store (`case open|show|tag|add|list|close`, `export`) that records every lookup and pivot while a case is open, and `baseline`; web UI **Passive only** switch and a Context panel (Tranco popularity, noise checks).
+
+## v1.1.38
+
+console pivot commands (`reverse`, `record`, `ct`, `shodan history|count|search`, `urlscan search|result`, `more`) on the same service layer as MCP; a CONTEXT section in the report (Tranco popularity, known noise, CDN/shared infrastructure, wildcard DNS, benign scanners); Tranco popularity is now part of every domain lookup (free, routed like the tenant lookups).
+
+## v1.1.37
+
+provider budgets enforced in every mode (console, CLI, web, bulk), shown under `providers`; the CLI reuses the 6-hour result cache (`--no-cache`); `stealthops --bulk FILE`; clean `--json` output.
+
+## v1.1.36
+
+the console opens at once while Tor downloads or starts in the background (the banner shows the progress and a notice says when it's ready); `headers on` reports whether Tor is up, and `headers` fetches the last target's headers on demand; header fetches in stealth/strict never fall back to a direct connection (the request isn't sent if Tor is down). MCP fixes from the research-instance retest: favicon hashes only from real images, shared-host and mass-issued-certificate results tagged as noise, `first_seen_after` and a `complete` flag for busy NS pairs, a query count and cap for `baseline_check`, oversized results shrunk to about 40 KB, a repeating-key XOR decoder, cleaner bulk ASN/country values, Shodan span and generic-title fixes, a known-noise list that reloads when edited, and export defanging in relations and notes.
+
+## v1.1.35
+
+local case store with tiers and `export` (JSON/CSV), `baseline_check`, `ct_search` (crt.sh), Tranco popularity in domain lookups; IP ASN via RIPEstat before port-43 WHOIS (faster, fills gaps); the web home page no longer fetches the Tor download index on every load.
+
+## v1.1.34
+
+`urlscan_result` MCP tool with a safe static decoder (`decode.py`: base64/atob, fromCharCode, escape runs, XOR arrays, single-byte XOR); decoded indicators are marked `extracted_from: decoded_inline_payload`.
+
+## v1.1.33
+
+`bulk_lookup` / `bulk_status` MCP tools: bulk triage with an up-front budget plan, background jobs, per-target rows, shared networks and cross-target entities.
+
+## v1.1.32
+
+`shodan_search`, `shodan_history`, `fingerprint_search` MCP tools; Shodan-compatible favicon/title/HTML hashes in `active_fetch` and `asset_hash` results; Shodan search credits budgeted (default 100/month).
+
+## v1.1.31
+
+`reverse_lookup` (NS/NS-pair, MX, WHOIS) and `record_search` (TXT verification tokens, exact and variants) MCP tools, with noise warnings for shared hosts and refusal of per-domain privacy values.
+
+## v1.1.30
+
+known-noise list (`noise: known_junk_domain`, bundled + your own `known_noise.txt`); `evidence_list` / `evidence_get` MCP tools; `route.registry_via_tor` (accurate for cached results); `urlscan_search(distinct=...)` groups repeat scans.
+
+## v1.1.29
+
+`vt_relations` (VirusTotal file/infrastructure relationships) and opt-in `vt_download` (`--allow-downloads`) into the evidence store; console `vtrel` / `vtdl`.
+
+## v1.1.28
+
+AbuseIPDB comment grouping fixes (timestamps, schemeless reporter-tool URLs, UFW host names); privacy services named in `rdap_domain` (Porkbun, Domains By Proxy, Tucows, NameSilo, Dynadot, ...) with `contact_forms` and `redacted_for_privacy`; wildcard flag is `null` when no subdomain/passive-DNS provider ran; urlscan zero-hit tracker guidance and 10,000 count-ceiling warning.
+
+## v1.1.27
+
+OTX overhaul (50-pulse cap, curated vs aggregator pulses, pulse entities, `otx_*` geo); urlscan tracker-ID search via `filename:`.

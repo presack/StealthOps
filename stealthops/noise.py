@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 CDN_ASNS: dict[int, str] = {
     13335: "Cloudflare", 209242: "Cloudflare (Spectrum)", 20940: "Akamai", 16625: "Akamai", 32787: "Akamai (Prolexic)",
     54113: "Fastly", 19551: "Imperva Incapsula", 30148: "Sucuri", 200325: "BunnyCDN", 60068: "CDN77/DataCamp",
-    20446: "StackPath/Highwinds", 33438: "StackPath", 36459: "GitHub Pages", 15133: "Edgecast/Edgio",
+    20446: "StackPath/Highwinds", 33438: "StackPath", 36459: "GitHub", 15133: "Edgecast/Edgio",
     22822: "Limelight/Edgio",
 }
 # Deliberately NOT listed: cloud/VPS providers (AWS, Google Cloud, Azure, Hetzner,

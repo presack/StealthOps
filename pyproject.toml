@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stealthops"
+dynamic = ["version"]
+description = "Privacy-first infrastructure investigation for threat intel and incident response: 25 intel sources, pivots, cases and an MCP server for AI agents. Tor wherever the target could see you."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+keywords = ["osint", "threat-intelligence", "incident-response", "dns", "whois", "rdap", "tor", "mcp", "infrastructure"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Topic :: Security",
+    "Topic :: Internet :: Name Service (DNS)",
+]
+# Same as requirements.txt (the binaries are built from that file).
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "dnspython",
+    "python-whois",
+    "requests[socks]",
+    "stem",
+    "pysocks",
+    "python-multipart",
+    "colorama",
+    "fpdf2>=2.7.6",
+    "bcrypt",
+    "cryptography",
+    "mcp>=2.3,<3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pyflakes>=3"]
+
+[project.scripts]
+stealthops = "stealthops.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/presack/StealthOps"
+Releases = "https://github.com/presack/StealthOps/releases"
+
+[tool.setuptools.dynamic]
+version = { attr = "stealthops._version.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["stealthops*"]
+
+[tool.setuptools.package-data]
+stealthops = ["resources/*", "resources/investigation/*"]

@@ -723,10 +723,14 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
     @server.tool(annotations=local_write)
     async def export(name: str | None = None, format: str = "json", tiers: list[str] | None = None,
                      include_noise: bool = False, defang: bool = True) -> dict[str, Any]:
-        """Write a case's entities to a JSON or CSV file for report scripts (in the Downloads folder,
-        or STEALTHOPS_EXPORT_DIR). Each row: tier, type, value, sources, relations, first/last
-        seen, link, noise, extracted_from, note. Values are defanged by default; noise-tagged
-        entities are left out unless include_noise=true. Returns the file path."""
+        """Write a case's entities to a JSON or CSV file for report scripts, or a STIX 2.1 bundle
+        (format="stix") for MISP / OpenCTI (in the Downloads folder, or STEALTHOPS_EXPORT_DIR). JSON/CSV
+        rows: tier, type, value, sources, relations, first/last seen, link, noise, extracted_from, note;
+        values defanged by default. STIX: one observable per IP / domain / URL / e-mail / file hash /
+        ASN (deterministic ids), an indicator for pivot- and detect-tier entities, related-to
+        relationships from each queried target, analyst notes as note objects, the case as a grouping;
+        values are never defanged there. Noise-tagged entities are left out unless include_noise=true.
+        Returns the file path."""
         return await call(service.export, name=name, format=format, tiers=tiers, include_noise=include_noise,
                           defang=defang)
 
@@ -778,6 +782,22 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         A/AAAA answers (published cloud/CDN ranges). Resolver class: the domain's own nameservers still receive a query
         (from Cloudflare), so prefer dns_history for very fresh attacker domains."""
         return await call(service.ns_lookup, domain, types)
+
+    @server.tool(annotations=tor_read)
+    async def email_auth(domain: str, dkim_selectors: list[str] | None = None) -> dict[str, Any]:
+        """Mail authentication records of a domain read as investigation leads, via Cloudflare
+        DNS-over-HTTPS *through Tor*: DMARC policy and its rua/ruf reporting mailboxes, TLS-RPT
+        reporting address, SPF includes / redirect / ip4 / ip6 (authorized senders), MTA-STS id, BIMI
+        logo and certificate URLs (never fetched), DKIM keys for the selectors you name (key type,
+        bits, key sha256; selectors are never guessed: take them from a message header's s= tag), a
+        one-line spoofing posture, and DNSSEC (signed / validated). A subdomain without its own DMARC
+        record shows its organizational domain's (via_parent). Big mail and DMARC-reporting services
+        (Google, Microsoft, SendGrid, Agari, Valimail, ...) are tagged noise=mail_service: shared by
+        their customers. A reporting mailbox or SPF include of the operator's own is a lead;
+        record_searches gives the exact DMARC/SPF text for record_search when it carries such values.
+        Resolver class: the domain's own nameservers receive the queries (from Cloudflare);
+        refused in passive-only mode."""
+        return await call(service.email_auth, domain, dkim_selectors)
 
     @server.tool(annotations=tor_read)
     async def tor_status() -> dict[str, Any]:

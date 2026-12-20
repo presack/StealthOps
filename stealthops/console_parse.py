@@ -16,6 +16,7 @@ PIVOT_USAGE = {
     "reverse": "usage: reverse <ns|mx|whois> <value> [value2 ...] [since=YYYY-MM-DD] [first=YYYY-MM-DD]",
     "record": "usage: record <txt|ns|mx> <value> [since=YYYY-MM-DD]   (quote TXT values with spaces)",
     "ct": "usage: ct <domain> [expired]",
+    "mailauth": "usage: mailauth <domain> [dkim=selector1,selector2]",
     "shodan": ("usage: shodan history <ip> | shodan search <query> [page=N] | shodan count <query>\n"
                "       shodan scan <ip|domain> [wait] [cdn] | shodan scan status <id>"),
     "censys": ("usage: censys history <ip> [days=N] [pages=N] | censys search <query> [size=N] | "
@@ -26,7 +27,7 @@ PIVOT_USAGE = {
     "case": ("usage: case open <name> [description] | case close | case list | case [show] [name] [tier=..] "
              "[type=..] [nonoise]\n       case tag <value> <pivot|detect|review|context> [note] | "
              "case add <value ...> [tier=..] [note=..]"),
-    "export": "usage: export [json|csv] [tier=pivot,detect] [noise] [raw] [case=<name>]",
+    "export": "usage: export [json|csv|stix] [tier=pivot,detect] [noise] [raw] [case=<name>]",
     "wayback": ("usage: wb versions <url> [from=YYYYMMDD] [to=YYYYMMDD] [all|day] [n=N]\n"
                 "       wb snap <url> <timestamp> [vs=<timestamp>] [body] [tag=<label>]   (archive.org only)"),
     "otx": "usage: otx pulse <id|link> [type=domain,ip] [n=N]",
@@ -232,6 +233,15 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         if opts.get("ns"):
             kwargs["ns_filter"] = opts["ns"]
         return "whois_history", kwargs
+    elif cmd in ("mailauth", "emailauth"):
+        words, opts = _split_options(parts[1:], {"dkim"})
+        domain = refang(words[0]) if words else last_target
+        if not domain:
+            return PIVOT_USAGE["mailauth"]
+        kwargs = {"domain": domain}
+        if opts.get("dkim"):
+            kwargs["dkim_selectors"] = [s for s in opts["dkim"].split(",") if s.strip()]
+        return "email_auth", kwargs
     elif cmd not in ("reverse", "record", "ct"):
         return None
     if cmd == "reverse":
@@ -378,14 +388,15 @@ def _parse_case_command(cmd: str, parts: list[str]) -> tuple[str, dict] | str:
         return "case_list", {}
     if cmd == "export":
         words, opts = _split_options(parts[1:], {"tier", "case"})
-        kwargs: dict = {"format": "csv" if any(w.lower() == "csv" for w in words) else "json",
+        fmt = next((w.lower() for w in words if w.lower() in ("csv", "stix")), "json")
+        kwargs: dict = {"format": fmt,
                         "include_noise": any(w.lower() == "noise" for w in words),
                         "defang": not any(w.lower() == "raw" for w in words)}
         if opts.get("tier"):
             kwargs["tiers"] = [t.strip().lower() for t in opts["tier"].split(",") if t.strip()]
         if opts.get("case"):
             kwargs["name"] = opts["case"]
-        unknown = [w for w in words if w.lower() not in ("csv", "json", "noise", "raw")]
+        unknown = [w for w in words if w.lower() not in ("csv", "json", "stix", "noise", "raw")]
         return PIVOT_USAGE["export"] if unknown else ("export", kwargs)
     if cmd == "baseline":
         words, opts = _split_options(parts[1:], {"asn", "n", "observed", "since", "max", "basis"})

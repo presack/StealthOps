@@ -64,6 +64,10 @@ class CaseToolsMixin:
         for mx in (result.get("mx") or {}).get("mx") or []:
             if isinstance(mx, dict):
                 add(mx.get("host"), "domain", f"MX of {host}")
+        mail_auth = result.get("email_auth")
+        if isinstance(mail_auth, dict) and not mail_auth.get("skipped"):
+            from stealthops import email_auth
+            found.extend(email_auth.entities(mail_auth, host))
         providers = (result.get("enrichment") or {}).get("providers") or {}
         results = {}
         for name, payload in providers.items():
@@ -153,14 +157,21 @@ class CaseToolsMixin:
             if not n or not cases.case_info(n):
                 return self._envelope("export", name, error="no such case (case_list shows them)", route=self._LOCAL_ROUTE)
             fmt = str(format or "json").lower()
-            if fmt not in ("json", "csv"):
-                return self._envelope("export", n, error="format must be json or csv", route=self._LOCAL_ROUTE)
+            if fmt not in ("json", "csv", "stix"):
+                return self._envelope("export", n, error="format must be json, csv or stix", route=self._LOCAL_ROUTE)
             bad = [t for t in (tiers or []) if t not in cases.TIERS]
             if bad:
                 return self._envelope("export", n, error=f"unknown tiers {bad}: use {', '.join(cases.TIERS)}",
                                       route=self._LOCAL_ROUTE)
-            info = cases.export(n, fmt, tiers or None, include_noise, ent.defang if defang else None)
-            warnings = [] if defang else ["values are NOT defanged: handle the file as live indicators"]
+            raw_values = fmt == "stix" or not defang   # STIX consumers need the real values
+            info = cases.export(n, fmt, tiers or None, include_noise, None if raw_values else ent.defang)
+            warnings = [] if not raw_values else [
+                ("STIX bundles carry real (not defanged) values, as MISP / OpenCTI expect: "
+                 if fmt == "stix" else "") + "values are NOT defanged: handle the file as live indicators"]
+            not_exported = (info.get("stix") or {}).get("not_exported")
+            if not_exported:
+                warnings.append("no STIX observable for these entity types, left out: "
+                                + ", ".join(f"{k} ({v})" for k, v in sorted(not_exported.items())))
             if not info["entity_count"]:
                 warnings.append("nothing matched the tiers / noise filter: the file holds no entities")
             return self._envelope("export", n, target_type="case", route=self._LOCAL_ROUTE, export=info,

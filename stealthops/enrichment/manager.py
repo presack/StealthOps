@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import dataclasses
 import os
 import threading
 import time
@@ -97,26 +98,28 @@ def target_types_label(types: list[str] | tuple[str, ...]) -> str:
     return " · ".join(t.upper() if t in ("ip", "url", "asn") else t.capitalize() for t in types)
 
 
+def _key_cell(value: str, source: str) -> str:
+    """'••••abcd keys.env' / '••••abcd +1 environment' (last 4 characters of the first key only)."""
+    keys = [k.strip() for k in str(value).split(",") if k.strip()]
+    if not keys:
+        return "—"
+    first = keys[0]
+    cell = "••••" + (first[-4:] if len(first) > 4 else "")
+    if len(keys) > 1:
+        cell += f" +{len(keys) - 1}"
+    return f"{cell} {source}".rstrip()
+
+
 def key_help_lines(width: int = 100) -> list[str]:
     """How to add keys, for the `providers` table (console and --providers)."""
+    lines = ["  Add or change keys: 'set-key' (guided) or 'set-key <provider> <key>' in the console,",
+             "  'stealthops --set-key <provider> <key>' from a shell."]
     try:
-        from stealthops.keystore import _keys_file
-        where = str(_keys_file())
+        from stealthops.keystore import precedence_lines
+        lines.extend(precedence_lines(width))
     except Exception:
-        where = "keys.env in the StealthOps key folder"
-    names = sorted({spec.env_vars[0] for spec in PROVIDER_SPECS.values() if spec.env_vars})
-    lines = [
-        "  Add or change keys: 'set-key' (guided) or 'set-key <provider> <key>' in the console,",
-        "  'stealthops --set-key <provider> <key>' from a shell. Saved to " + where + ".",
-        "  Environment variables work too and win at startup (several keys: comma-separated):",
-    ]
-    row = "   "
-    for name in names:
-        if len(row) + len(name) + 1 > width:
-            lines.append(row)
-            row = "   "
-        row += " " + name
-    lines.append(row)
+        lines.append("  Environment variables work too; keys.env wins when both are set.")
+    lines.append("  Key column: the variable to set when a provider has no key (opt. = optional key).")
     lines.append("  Censys also needs the organization ID: set-key censys_org <uuid> (or CENSYS_ORGANIZATION_ID).")
     return lines
 
@@ -140,6 +143,39 @@ class ProviderSpec:
     # fallback_for: a free source that "all" runs only when none of these providers has a key
     # (it still runs when named).  Mnemonic passive DNS stands in for DNSDB.
     fallback_for: tuple[str, ...] = ()
+    # Primary kind of intelligence (a key of INTEL_TYPES): groups the `providers` table and the
+    # README provider table.  One home per provider; the README's "What it covers" lists overlaps.
+    intel_type: str = ""
+    # Shorter name for the `providers` table when display_name doesn't fit its column.
+    short_name: str = ""
+
+
+# Kinds of intelligence, in investigation order (label used by `providers` and the README).
+INTEL_TYPES: dict[str, str] = {
+    "pdns": "Passive DNS and DNS history",
+    "registration": "Registration and WHOIS",
+    "mail": "Mail",
+    "network": "Network and routing",
+    "scanning": "Scanning and fingerprints",
+    "web": "Certificates and web history",
+    "reputation": "Reputation and abuse",
+    "malware": "Malware and sandboxes",
+    "anonymity": "Anonymity and proxies",
+}
+
+# Within a type, most useful first (the order `providers` lists them in).
+_PROVIDER_INTEL_TYPES: dict[str, str] = {
+    "dnsdb": "pdns", "mnemonic": "pdns", "securitytrails": "pdns", "dnsdumpster": "pdns", "validin": "pdns",
+    "viewdns": "registration",
+    "mxtoolbox": "mail",
+    "ripestat": "network", "peeringdb": "network", "ipinfo": "network",
+    "shodan": "scanning", "censys": "scanning",
+    "crtsh": "web", "wayback": "web", "urlscan": "web",
+    "virustotal": "reputation", "abuseipdb": "reputation", "greynoise": "reputation", "otx": "reputation",
+    "spamhaus": "reputation",
+    "abusech": "malware", "hybridanalysis": "malware", "triage": "malware",
+    "spur": "anonymity", "torproject": "anonymity",
+}
 
 
 PROVIDER_SPECS: dict[str, ProviderSpec] = {
@@ -168,7 +204,7 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
     # PeeringDB: keyless (optional PEERINGDB_API_KEY read by the adapter); network type, IXPs, facilities.
     "peeringdb": ProviderSpec("peeringdb", "PeeringDB", (), True, ("asn",)),
     "abusech": ProviderSpec("abusech", "abuse.ch (ThreatFox, URLhaus, Feodo)", ("ABUSECH_API_KEY",), True,
-                            ("ip", "domain", "url")),
+                            ("ip", "domain", "url"), short_name="abuse.ch"),
     # Samples whose sandbox run contacted the domain/IP (search only, nothing submitted).
     "hybridanalysis": ProviderSpec("hybridanalysis", "Hybrid Analysis", ("HYBRIDANALYSIS_API_KEY",), True,
                                    ("ip", "domain", "url")),
@@ -184,6 +220,16 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
         opt_in=True, personal_only=True,
     ),
 }
+
+PROVIDER_SPECS = {name: dataclasses.replace(spec, intel_type=_PROVIDER_INTEL_TYPES[name])
+                  for name, spec in PROVIDER_SPECS.items()}
+
+
+def providers_by_intel_type() -> list[tuple[str, list[str]]]:
+    """[(type label, [provider names, most useful first])] in INTEL_TYPES order."""
+    return [(label, [n for n, t in _PROVIDER_INTEL_TYPES.items() if t == key and n in PROVIDER_SPECS])
+            for key, label in INTEL_TYPES.items()]
+
 
 # Keys a keyless provider uses when present (higher rate limits): never required, never block a run,
 # but picked up like keys (keys.env, Windows user environment) and redacted from output.
@@ -398,19 +444,15 @@ class EnrichmentManager:
         def _c(text: str, code: str) -> str:
             return f"\033[{code}m{text}\033[0m" if use_color else text
 
-        def _mask(value: str) -> str:
-            if not value:
-                return ""
-            return "••••" if len(value) <= 4 else "••••••••" + value[-4:]
-
-        # Build provider → shortest alias map (exclude entries where alias == provider name)
+        # Build provider → shortest alias map (the provider's own name only when it's short enough
+        # to be the alias people type, e.g. otx)
         short_alias: dict[str, str] = {}
         for alias, prov in PROVIDER_ALIASES.items():
-            if alias != prov and prov in PROVIDER_SPECS:
+            if prov in PROVIDER_SPECS and (alias != prov or len(alias) <= 5):
                 if prov not in short_alias or len(alias) < len(short_alias[prov]):
                     short_alias[prov] = alias
 
-        C_NAME, C_ALIAS, C_TARGETS, C_CLASS, C_STATUS, C_KEY, C_CALLS = 20, 5, 23, 8, 12, 22, 5
+        C_NAME, C_ALIAS, C_TARGETS, C_CLASS, C_STATUS, C_KEY, C_CALLS = 20, 5, 23, 8, 12, 24, 5
 
         hdr = (
             f"  {_c('Provider'.ljust(C_NAME), '1;97')}"
@@ -433,7 +475,16 @@ class EnrichmentManager:
         lines = ["", hdr, sep]
 
         status_map = self.provider_status()
-        for name in PROVIDER_SPECS:
+        ordered: list[str | tuple[str]] = []
+        for label, names in providers_by_intel_type():
+            if names:
+                ordered.append((label,))
+                ordered.extend(names)
+        for entry in ordered:
+            if isinstance(entry, tuple):
+                lines.append(f"  {_c(entry[0], '1;36')}")
+                continue
+            name = entry
             item = status_map.get(name, {})
             has_key = item.get("has_key", False)
             display = item.get("display_name", name)
@@ -443,17 +494,23 @@ class EnrichmentManager:
             calls_str = str(calls) if calls else "—"
 
             spec = PROVIDER_SPECS[name]
-            if not spec.env_vars:
+            optional_var = OPTIONAL_KEY_ENV.get(name) if not spec.env_vars else None
+            kd = (key_data or {}).get(name)
+            if kd and kd.get("value"):
+                key_str = _key_cell(kd["value"], kd.get("source_label") or "")
+            elif kd:
+                key_str = ("opt. " if kd.get("optional") else "") + str(kd.get("env_var") or "")
+            elif not spec.env_vars and not optional_var:
                 key_str = "(no key required)"
-            elif key_data and name in key_data:
-                kd = key_data[name]
-                masked = kd.get("masked") or "—"
-                src = kd.get("source")
-                key_str = f"{masked}  [{src}]" if src else masked
+            elif optional_var:
+                value = os.environ.get(optional_var, "")
+                key_str = _key_cell(value, "") if value else f"opt. {optional_var}"
             else:
                 raw_keys = self._keys.get(name, [])
-                key_str = _mask(raw_keys[0]) if raw_keys else "—"
+                key_str = _key_cell(",".join(raw_keys), "") if raw_keys else spec.env_vars[0]
 
+            if len(display) > C_NAME and PROVIDER_SPECS[name].short_name:
+                display = PROVIDER_SPECS[name].short_name
             name_col   = display[:C_NAME].ljust(C_NAME)
             alias_col  = alias_str[:C_ALIAS].ljust(C_ALIAS)
             target_col = target_label[:C_TARGETS].ljust(C_TARGETS)
@@ -490,7 +547,8 @@ class EnrichmentManager:
         if os.environ.get("SERVER_MODE"):
             lines.append(_c("  SERVER_MODE: keys are per user, set on the web settings page (/settings).", "90"))
         else:
-            lines.extend(_c(line, "90") for line in key_help_lines())
+            import shutil
+            lines.extend(_c(line, "90") for line in key_help_lines(min(120, shutil.get_terminal_size((100, 24)).columns)))
         lines.append("")
         return lines
 

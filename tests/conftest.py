@@ -241,6 +241,8 @@ def _no_windows_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STEALTHOPS_WINDOWS_KEYS", "off")
     monkeypatch.setattr(keystore, "_win_env_cache", None)
     monkeypatch.setattr(keystore, "FROM_WINDOWS", set())
+    monkeypatch.setattr(keystore, "_FROM_FILE", set())         # keys.env overrides are per test
+    monkeypatch.setattr(keystore, "_ENV_BEFORE_FILE", {})
 
 
 @pytest.fixture(autouse=True)

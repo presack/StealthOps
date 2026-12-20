@@ -75,7 +75,13 @@ class KeyCommandsMixin:
             known = list(_WO) + list(_CFG.keys())
             print(f"  known: {', '.join(known)}")
         elif _ks_del(provider_arg):
-            print(f"key removed for {parts[1]}")
+            from stealthops.keystore import _primary_env_var as _pev
+            _var = _pev(provider_arg) or ""
+            if _var and _os.environ.get(_var):
+                print(f"key removed from keys.env for {parts[1]}; the {_var} environment variable supplies one, "
+                      "so that is used now")
+            else:
+                print(f"key removed for {parts[1]}")
         else:
             print(f"error: could not remove key for '{parts[1]}'")
         print("")

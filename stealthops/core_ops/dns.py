@@ -7,6 +7,7 @@ stealthops/core_ops/__init__.py.
 from __future__ import annotations
 
 import ipaddress
+import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
@@ -42,7 +43,7 @@ class DnsMixin:
                 self._doh_sessions[tor] = session
             return session
 
-    def _doh_answers(self, name: str, record_type: str, proxies: dict[str, str] | None) -> list[dict[str, Any]]:
+    def _doh_payload(self, name: str, record_type: str, proxies: dict[str, str] | None) -> dict[str, Any]:
         response = self._doh_session(bool(proxies)).get(
             _DOH_URL,
             params={"name": name, "type": record_type},
@@ -52,6 +53,10 @@ class DnsMixin:
         )
         response.raise_for_status()
         payload = response.json()
+        return payload if isinstance(payload, dict) else {}
+
+    def _doh_answers(self, name: str, record_type: str, proxies: dict[str, str] | None) -> list[dict[str, Any]]:
+        payload = self._doh_payload(name, record_type, proxies)
         if payload.get("Status") == 3:
             raise DnsNameError(f"NXDOMAIN: {name} does not exist")
         answers = payload.get("Answer", [])
@@ -170,6 +175,77 @@ class DnsMixin:
                     out[f"{key}_error"] = self._short_error(exc)
         return out
 
+    # -- mail authentication records + DNSSEC (domain targets, live DNS) ----------
+
+    def _txt_or_empty(self, name: str) -> list[str]:
+        try:
+            return self._dns(name, "TXT")[0]
+        except DnsNameError:
+            return []
+
+    def email_auth_probe(self, domain: str, dkim_selectors: list[str] | None = None) -> dict[str, Any]:
+        """TXT at _dmarc / _smtp._tls / _mta-sts / default._bimi (+ <selector>._domainkey on request),
+        in parallel, routed like every other DNS query.  A subdomain without its own DMARC record
+        inherits the organizational domain's: asked as well (via_parent)."""
+        domain = domain.lower().rstrip(".")
+        names = {"dmarc": f"_dmarc.{domain}", "tls_rpt": f"_smtp._tls.{domain}",
+                 "mta_sts": f"_mta-sts.{domain}", "bimi": f"default._bimi.{domain}"}
+        selectors = [s.strip().lower() for s in dkim_selectors or [] if re.fullmatch(r"[A-Za-z0-9._-]{1,63}", s.strip())]
+        out: dict[str, Any] = {"errors": {}}
+        jobs = dict(names, **{f"dkim:{s}": f"{s}._domainkey.{domain}" for s in selectors})
+        with ThreadPoolExecutor(max_workers=min(8, len(jobs))) as pool:
+            futures = {key: pool.submit(self._txt_or_empty, name) for key, name in jobs.items()}
+            for key, future in futures.items():
+                try:
+                    txt = future.result()
+                except Exception as exc:
+                    out["errors"][key] = self._short_error(exc)
+                    txt = []
+                if key.startswith("dkim:"):
+                    out.setdefault("dkim", []).append({"selector": key[5:], "txt": txt})
+                else:
+                    out[key] = {"name": jobs[key], "txt": txt}
+        has_dmarc = any("v=dmarc1" in str(t).lower() for t in out["dmarc"]["txt"])
+        parent = self._guess_domain_from_host(domain)
+        if not has_dmarc and parent and parent != domain and "dmarc" not in out["errors"]:
+            try:
+                txt = self._txt_or_empty(f"_dmarc.{parent}")
+                if any("v=dmarc1" in str(t).lower() for t in txt):
+                    out["dmarc"] = {"name": f"_dmarc.{parent}", "txt": txt, "via_parent": True}
+            except Exception as exc:
+                out["errors"]["dmarc_parent"] = self._short_error(exc)
+        if not out["errors"]:
+            out.pop("errors")
+        return out
+
+    def dnssec_status(self, domain: str) -> dict[str, Any]:
+        """Is the registrable domain signed (DS at the parent) and does it validate (the resolver's AD
+        flag on its SOA)?  Two DoH queries, routed like DNS."""
+        self._require_live(f"DNSSEC {domain}:")
+        zone = self._guess_domain_from_host(domain.lower().rstrip(".")) or domain.lower().rstrip(".")
+        proxies = self._proxies_for("dns") if self.uses_tor("dns") else None
+
+        def ask(rtype: str) -> dict[str, Any]:
+            try:
+                return self._doh_payload(zone, rtype, proxies)
+            except Exception:
+                if proxies and self._fallback_allowed():
+                    return self._doh_payload(zone, rtype, None)
+                raise
+        ds, soa = ask("DS"), ask("SOA")
+        ds_records = [a for a in ds.get("Answer") or [] if isinstance(a, dict) and a.get("type") == 43]
+        out: dict[str, Any] = {"zone": zone, "ds_records": len(ds_records), "resolver": "Cloudflare DoH"}
+        if soa.get("Status") == 2:
+            out.update(signed=bool(ds_records), validated=False,
+                       status="validation failed (SERVFAIL): broken or expired signatures, or a server error")
+        elif ds_records:
+            validated = bool(soa.get("AD"))
+            out.update(signed=True, validated=validated,
+                       status="signed and validated" if validated else "signed (DS at parent), not validated")
+        else:
+            out.update(signed=False, validated=False, status="not signed (no DS record at the parent)")
+        return out
+
     def _route_dns(self, name: str, rtype: str) -> list[str]:
         """Single-record lookup honoring the routing mode (raises on failure)."""
         return self._dns(name, rtype)[0]
@@ -183,6 +259,12 @@ class DnsMixin:
             return result
         except Exception as exc:
             result["mx_error"] = self._short_error(exc)
+            return result
+        if [str(r).strip().rstrip(".").strip() for r in records] == ["0"]:
+            # RFC 7505 null MX ("0 ."): the domain accepts no mail.  Not a host.
+            result["null_mx"] = True
+            if warning:
+                result["mx_warning"] = warning
             return result
         parsed = []
         for record in records:
