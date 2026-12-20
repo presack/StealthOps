@@ -541,6 +541,11 @@ class VirusTotalToolsMixin:
                 results["virustotal_behaviour"] = {**b_entry, "data": view}
             entities = noise.tag_entities(_dedupe_background(found), "", {})
             extra: dict[str, Any] = {} if configs is None else {"remote_access": configs}
+            if configs:
+                from stealthops.service.vt_search_tools import search_suggestions
+                suggested = search_suggestions(configs)
+                if suggested:
+                    extra["search_queries"] = suggested
             return self._envelope("vt_file", value, target_type="file", results=results,
                                   entities=entities, warnings=warnings or None, defang=defang, error=error,
                                   quota={"virustotal": budget.snapshot("virustotal")}, result_cap=40, **extra)

@@ -617,6 +617,28 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
                           wait_seconds=wait_seconds, fresh=fresh, ns_filter=ns_filter)
 
     @server.tool(annotations=passive)
+    async def vt_search(query: str | None = None, kind: str | None = None, value: str | None = None,
+                        limit: int = 20, cursor: str | None = None, order: str | None = None,
+                        save_evidence: bool = False, defang: bool = False, fresh: bool = False) -> dict[str, Any]:
+        """VirusTotal Intelligence search: find files by what they contain or did in a sandbox (passive;
+        the query goes to VirusTotal, never to the target). query = VT syntax: behaviour:"<string>",
+        content:"<string>", behaviour_network:<host|ip>, imphash:<hash>, fs:2026-01-01+ (first seen),
+        p:5+ (detections), type:peexe, combined with AND/OR/NOT. Or kind + value and the query is built and
+        quoted for you: screenconnect_thumbprint (16 hex: clients built by one ScreenConnect instance),
+        relay (host/IP contacted in a sandbox), behaviour, content, imphash. vt_file(behaviour=...) lists
+        ready-made calls in search_queries. Each hit: sha256, name(s), type, size, first/last submission,
+        detections, threat label, signer; content hits add match (confidence, in subfile, snippet id).
+        Entities: one hash per file, "matches VirusTotal search <query>". limit up to 300; page with
+        cursor; order = first_submission_date, positives, ... ('-' for descending). VirusTotal searches the
+        last 365 days only; totals are estimates and content searches give none. Needs a key whose user
+        or group has Intelligence search quota (refused with no_search_access, nothing sent, otherwise);
+        each search costs one Intelligence search (budget virustotal_search, synced to the account) and one
+        request on the shared VirusTotal budget; results are cached 6 h. save_evidence=true keeps a dated
+        JSON record of the query and its hits in the evidence store."""
+        return await call(service.vt_search, query, kind=kind, value=value, limit=limit, cursor=cursor,
+                          order=order, save_evidence=save_evidence, defang=defang, fresh=fresh)
+
+    @server.tool(annotations=passive)
     async def registration_batches(domains: list[str], known: list[str] | None = None, window_days: int = 3,
                                    small_pair_max: int = 50, pair_check: bool = True, on_budget: str = "refuse",
                                    max_pages: int = 1, wait_seconds: float = 20.0,

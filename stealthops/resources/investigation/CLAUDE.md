@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.68).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.69).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -168,6 +168,7 @@ closed last time.
 | Shodan | `shodan_search` (1 credit per page), `shodan_history` (free), `fingerprint_search` | Shodan |
 | Censys | `censys_search`, `censys_history`, `censys_credits` (free) | Censys (paid organization for search/history) |
 | VirusTotal relations | `vt_relations` (domains, IPs, URLs and files: `itw_urls`, `contacted_*`, `referrer_files`, `resolutions`) | VirusTotal |
+| **Content / behaviour search** | `vt_search(query)` or `vt_search(kind, value)` (`screenconnect_thumbprint`, `relay`, `behaviour`, `content`, `imphash`); `vt_file` behaviour results suggest calls in `search_queries` | VirusTotal Intelligence (a key with search quota) |
 | New relation items | `vt_relations_sweep(targets)` (default `itw_urls`): stores the full list, later runs report only new items; 1 call when page 1's total is unchanged | VirusTotal |
 | **Malware ↔ infrastructure** | `malware_contacts` (samples that contacted, were downloaded from or link to a domain/IP/URL: VirusTotal, Hybrid Analysis, Triage, ThreatFox, URLhaus, merged per hash) | those keys |
 | Sibling samples | `similar_samples(kind, value)`: imphash, dhash_icon, signer, serial, yara, similar_to, ssdeep, family, tag ... (`file_lookup` lists the calls worth making in `file_summary.pivot_queries`) | abuse.ch, Hybrid Analysis, Triage |
@@ -360,6 +361,10 @@ values such as registrar names before diffing.
 - The operator-specific values are in the **instance configuration**: server thumbprint or key, relay host and
   port, the agent's server URL. VirusTotal sandbox data (`vt_file` with `behaviour=`) often exposes them without a
   download.
+- **Find the rest of the instance.** With an Intelligence-enabled key, `vt_search(kind="screenconnect_thumbprint",
+  value=<thumbprint>)` finds every client built by the same server, including ones that never contacted a known IP;
+  `kind="relay"` finds samples that connected to the relay, and a custom session label (`t=`) works as a `content`
+  or `behaviour` string. The search covers the last 365 days only.
 
 ### Census and noise
 - **Census before pivot.** Before trusting a shared value (a TLS cert, JARM, SSH key, favicon, NS pair), count how
@@ -369,7 +374,8 @@ values such as registrar names before diffing.
   the dates overlap the suspect service's span. The `cloud` block names the provider, service and region: the
   recipient for a records request. `cdn: true` space is shared edge, never a link. `basis: "asn"` (Tencent, Alibaba,
   DigitalOcean, Hetzner, OVH, ...: no published list) means the cloud was inferred from the announcing AS; check
-  RIPEstat's `possible_leased_space` before naming it in a report.
+  RIPEstat's `possible_leased_space` before naming it in a report. `shared_platform: true` (WordPress.com / VIP,
+  Squarespace, Wix, GitHub Pages, GoDaddy, Bluehost) is like CDN space: co-hosted names are unrelated sites.
 - **AWS and SaaS accounts.** The `_amazonses` token and service verification TXT values (Meta, Apple, Atlassian,
   DocuSign, ...) identify one account each: the same value on two domains is a strong link (`record_search`).
 - **Reverse IP on cloud hosting is thin.** Passive DNS (`dns_history`) is the main source; the others cross-check.

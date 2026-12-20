@@ -75,6 +75,7 @@ class SessionCommandsMixin:
         print("    similar <kind> <value>         sibling samples: imphash, tlsh, dhash_icon, signer, serial, yara, family, similar_to...")
         print("    vtsweep <target> [rel] [force]  VirusTotal relationship items new since the last sweep (default itw_urls)")
         print("    batches <d1,d2..> [known=..]   domains registered together (NS pair, registrar, dates)")
+        print("    vts <query> | vts <kind> <v>   VirusTotal Intelligence search (behaviour:, content:, ...); more pages")
         print("    job <id>                       progress / results of a sweep or batch job still running")
         print("                                     (co-listed = a lead, not a link); n=N per page")
         print("    whois history <domain>         dated WHOIS snapshots (VirusTotal): registrar at creation,")

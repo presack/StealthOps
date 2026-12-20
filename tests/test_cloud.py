@@ -306,3 +306,38 @@ class TestGeoliteRegion:
     def test_strict_without_tor_sends_nothing(self, netjail, isolated_env):  # noqa: ANN001
         eng = self._engine(mode="strict", up=False)
         assert eng.geolite_location("198.51.100.0/24", "198.51.100.10") is None and not netjail.calls
+
+
+class TestCdnAndPlatformKinds:
+    def test_kinds_and_labels(self):
+        cr.reset()
+        cr.load_entries({"asn": [("198.51.100.0/24", "", "AS20940"), ("203.0.113.0/24", "", "AS2635"),
+                                 ("192.0.2.0/24", "", "AS200350")]})
+        akamai = cr.lookup("198.51.100.5")
+        assert akamai["provider"] == "Akamai" and akamai["cdn"] is True and "shared_platform" not in akamai
+        assert cr.match_label(akamai).endswith("[CDN] [by AS number]")
+        wp = cr.lookup("203.0.113.5")
+        assert wp["shared_platform"] is True and "cdn" not in wp and "unrelated" in wp["platform_note"]
+        assert "[shared platform]" in cr.match_label(wp)
+        lines = cr.format_lines({"matches": [wp], "unmatched": []})
+        assert any("co-hosted names are not related" in line for line in lines)
+        yc = cr.lookup("192.0.2.5")
+        assert yc["provider"] == "Yandex Cloud" and yc["kind"] == "cloud" and "cdn" not in yc
+
+    def test_noise_treats_cdn_and_platform_as_shared(self):
+        from stealthops import noise
+        cr.reset()
+        cr.load_entries({"asn": [("198.51.100.0/24", "", "AS20940"), ("203.0.113.0/24", "", "AS2635"),
+                                 ("192.0.2.0/24", "", "AS14061")]})
+        assert noise.cdn_for_ip("198.51.100.5", None, None) == "Akamai (by AS number)"
+        assert noise.cdn_for_ip("203.0.113.5", None, None) == \
+            "Automattic (WordPress.com / VIP) (shared website platform, by AS number)"
+        assert noise.cdn_for_ip("192.0.2.5", None, None) is None        # a rentable cloud is not shared edge
+
+    def test_table_has_new_rows_only_once(self):
+        import collections
+        text = cr._resource("cloud_asns.csv").read_text(encoding="utf-8")
+        asns = [line.split(",")[0] for line in text.splitlines() if line and not line.startswith("#")]
+        assert [a for a, n in collections.Counter(asns).items() if n > 1] == []
+        kinds = {v["kind"] for v in cr.cloud_asns().values()}
+        assert kinds == {"cloud", "hosting", "vps", "cdn", "platform"}

@@ -378,6 +378,74 @@ def _sigma_rules(rows: Any, cap: int = 20) -> list[dict[str, Any]]:
     return out[:cap]
 
 
+SEARCH_MAX_LIMIT = 300
+SEARCH_TIMEOUT = (6, 60)
+SEARCH_ORDERS = ("first_submission_date", "last_submission_date", "positives", "times_submitted", "size",
+                 "unique_sources", "first_association_date", "last_association_date")
+
+
+def _search_item(obj: dict[str, Any]) -> dict[str, Any]:
+    attrs = obj.get("attributes") if isinstance(obj.get("attributes"), dict) else {}
+    kind = str(obj.get("type") or "")
+    ident = str(obj.get("id") or "")
+    if kind != "file":
+        return {"type": kind, "id": ident, "link": f"{_GUI}/{'ip-address' if kind == 'ip_address' else kind}/{ident}"}
+    ptc = attrs.get("popular_threat_classification") if isinstance(attrs.get("popular_threat_classification"), dict) else {}
+    names = [str(n) for n in attrs.get("names") or [] if n]
+    sha256 = attrs.get("sha256") or ident
+    item: dict[str, Any] = {
+        "sha256": sha256,                       # console rows show the first fields: most useful first
+        **{k: v for k, v in _detections(attrs).items() if k == "detections"},
+        "name": _text(attrs.get("meaningful_name") or (names[0] if names else None)),
+        "first_submission": _ts(attrs.get("first_submission_date")),
+        "type_tag": attrs.get("type_tag"), "size": attrs.get("size"),
+        "type": "file",
+        "names": [_text(n) for n in names[:5]], "names_total": len(names),
+        "last_submission": _ts(attrs.get("last_submission_date")),
+        **{k: v for k, v in _detections(attrs).items() if k != "detections"},
+        "threat_label": ptc.get("suggested_threat_label"),
+        "tags": list(attrs.get("tags") or [])[:10],
+        "signed_by": ((_signature(attrs.get("signature_info")) or {}).get("signers") or None),
+        "link": f"{_GUI}/file/{sha256}",
+    }
+    ctx = obj.get("context_attributes")
+    if isinstance(ctx, dict) and ctx:   # content searches: where the match is (the snippet is an id, not text)
+        item["match"] = {k: ctx[k] for k in ("confidence", "match_in_subfile", "snippet") if k in ctx}
+    return {k: v for k, v in item.items() if v not in (None, "", [])}
+
+
+def intelligence_search(query: str, key: str, limit: int = 20, cursor: str | None = None,
+                        order: str | None = None) -> dict[str, Any]:
+    """GET /intelligence/search (VT Intelligence; needs a key whose user or group has search quota).
+    Checked live 2026-12-19: meta.total_hits (absent for content: searches), estimated_total_hits,
+    days_back (365: older files are not searched), cursor; content hits carry context_attributes."""
+    params: dict[str, Any] = {"query": query, "limit": max(1, min(int(limit or 20), SEARCH_MAX_LIMIT))}
+    if cursor:
+        params["cursor"] = cursor
+    if order:
+        params["order"] = order
+    try:
+        response = requests.get(f"{_API}/intelligence/search", params=params, headers={"x-apikey": key},
+                                timeout=SEARCH_TIMEOUT)
+    except requests.RequestException as exc:
+        return {"source": "virustotal", "error": f"virustotal: {type(exc).__name__}"}
+    if response.status_code >= 400:
+        out = {"source": "virustotal", "error": short_http_error(response)}
+        if response.status_code == 403:
+            out["no_search_access"] = True
+        return out
+    try:
+        body = response.json() or {}
+    except ValueError:
+        return {"source": "virustotal", "error": "unexpected search answer"}
+    meta = body.get("meta") or {}
+    items = [_search_item(o) for o in body.get("data") or [] if isinstance(o, dict)]
+    return {"source": "virustotal", "found": bool(items), "query": query, "items": items,
+            "total": meta.get("total_hits"), "total_estimated": bool(meta.get("estimated_total_hits")),
+            "days_back": meta.get("days_back"), "next_cursor": meta.get("cursor") or None,
+            "execution_time_s": meta.get("execution_time_s")}
+
+
 def file_report(file_hash: str, key: str) -> dict[str, Any]:
     """Normalized VirusTotal file object for an MD5 / SHA-1 / SHA-256."""
     value = str(file_hash or "").strip().lower()
@@ -679,6 +747,17 @@ def quotas(key: str) -> dict[str, Any]:
         used, allowed = user.get("used"), user.get("allowed")
         return (used if isinstance(used, int) else None, allowed if isinstance(allowed, int) else None)
 
+    def search_pair() -> dict[str, Any]:
+        """Intelligence searches a month: the user's own allowance, else the group's it inherits
+        (a user allowance of 0 with a group allowance still searches: checked live)."""
+        block = data.get("intelligence_searches_monthly") or {}
+        user, group = block.get("user") or {}, block.get("group") or {}
+        for scope, row in (("user", user), ("group", group)):
+            if isinstance(row.get("allowed"), int) and row["allowed"] > 0:
+                return {"allowed": row["allowed"], "used": row.get("used") if isinstance(row.get("used"), int) else 0,
+                        "scope": scope}
+        return {"allowed": 0, "used": user.get("used") if isinstance(user.get("used"), int) else 0, "scope": None}
+
     daily_used, daily_allowed = pair("api_requests_daily")
     monthly_used, monthly_allowed = pair("api_requests_monthly")
     _, hourly_allowed = pair("api_requests_hourly")
@@ -686,4 +765,4 @@ def quotas(key: str) -> dict[str, Any]:
         return {"error": "no daily quota in the answer"}
     return {"daily_used": daily_used or 0, "daily_allowed": daily_allowed, "monthly_used": monthly_used,
             "monthly_allowed": monthly_allowed, "hourly_allowed": hourly_allowed,
-            "public": daily_allowed <= PUBLIC_DAILY}
+            "public": daily_allowed <= PUBLIC_DAILY, "intelligence_searches": search_pair()}

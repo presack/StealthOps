@@ -98,7 +98,7 @@ class TestProviderSelection:
         monkeypatch.setattr(web_ui.TorEngine, "warm_up_async", lambda self, **k: False)
         page = app_page(web_ui.build_app())
         assert "id='enrich-all' name='enrich_all' value='1' checked" in page
-        assert "Domain, URL, IP, or ASN" in page and "run for every indicator they support" in page
+        assert "Domain, URL, IP, ASN, or file hash" in page and "run for every indicator they support" in page
         assert "value='ipinfo'" not in page  # free providers aren't checkboxes
 
 
@@ -152,3 +152,78 @@ class TestAsnAndLinks:
         assert out["ok"] and fetched == ["public"] and "nginx" in out["html"] and "data-headers-retry" not in out["html"]
         missing = asyncio.run(route.endpoint("nope", Request(scope)))
         assert missing.status_code == 404
+
+
+SHA = "ab" * 32
+
+
+class TestFileHashQuery:
+    def _app(self, monkeypatch, env):  # noqa: ANN001, ANN202
+        from stealthops import web_ui
+        from stealthops.service import StealthService
+        calls: list[str] = []
+
+        def fake_lookup(self, file_hash, defang=False, fresh=False, behaviour=False):  # noqa: ANN001
+            calls.append(file_hash)
+            return env(file_hash)
+        monkeypatch.setattr(StealthService, "file_lookup", fake_lookup)
+        monkeypatch.setattr(web_ui, "internet_available", lambda timeout=1.0: True)
+        monkeypatch.setattr(web_ui.TorEngine, "warm_up_async", lambda self, **k: False)
+        return web_ui.build_app(), calls
+
+    def _envelope(self, h):  # noqa: ANN001, ANN202
+        summary = {"found_in": ["virustotal"], "verdicts": {"virustotal": "40/70"},
+                   "family_names": ["examplerat"], "first_seen": {"date": "2026-01-02", "source": "virustotal"}}
+        return {"tool": "file_lookup", "target": h, "warnings": ["a <b> warning"],
+                "results": {"file_summary": {"ok": True, "class": "summary", "data": summary}},
+                "entities": [{"type": "domain", "value": "relay.example.com", "relation": "contacted"},
+                             {"type": "hash", "value": "c" * 64, "relation": "dropped", "noise": "no_detections"}]}
+
+    def test_hash_runs_file_lookup_not_dns(self, netjail, isolated_env, monkeypatch):  # noqa: ANN001
+        import json
+        from stealthops.core_ops import StealthQueryEngine
+        monkeypatch.setattr(StealthQueryEngine, "run_all_staged",
+                            lambda *a, **k: (_ for _ in ()).throw(AssertionError("DNS path used for a hash")))
+        app, calls = self._app(monkeypatch, self._envelope)
+        resp = _call(app, "/query/start", form={"target": SHA.upper(), "route_mode": "public"})
+        job_id = json.loads(resp.body)["job_id"]
+        route = next(r for r in app.routes if getattr(r, "path", "") == "/query/status/{job_id}")
+        for _ in range(200):
+            status = json.loads(asyncio.run(route.endpoint(job_id)).body)
+            if status.get("done"):
+                break
+            time.sleep(0.01)
+        assert calls == [SHA.upper()] and not netjail.calls
+        page = status["html"]
+        assert "File <span" in page and "examplerat" in page and "virustotal: 40/70" in page
+        assert "2026-01-02 (virustotal)" in page and "relay.example.com" in page
+        assert "a &lt;b&gt; warning" in page and "Full report (every source)" in page
+        assert "class='text-slate-500'" in page                      # noise entity dimmed
+
+    def test_no_js_form_and_label(self, netjail, isolated_env, monkeypatch):  # noqa: ANN001
+        app, calls = self._app(monkeypatch, self._envelope)
+        resp = _call(app, "/query", form={"target": "d" * 40, "route_mode": "public"})
+        assert calls == ["d" * 40] and "examplerat" in resp.body.decode()
+        assert "or file hash (MD5 / SHA-1 / SHA-256)" in app_page(app)
+
+    def test_server_mode_refuses(self, netjail, isolated_env, monkeypatch):  # noqa: ANN001
+        import json
+        monkeypatch.setenv("SERVER_MODE", "1")
+        from stealthops import web_ui
+        monkeypatch.setattr(web_ui, "internet_available", lambda timeout=1.0: True)
+        monkeypatch.setattr(web_ui.TorEngine, "warm_up_async", lambda self, **k: False)
+        from cryptography.fernet import Fernet
+        monkeypatch.setenv("FERNET_KEY", Fernet.generate_key().decode())
+        monkeypatch.setenv("AUTH_DB_PATH", str(isolated_env or "") or "auth.db")
+        try:
+            app = web_ui.build_app()
+        except Exception:
+            import pytest
+            pytest.skip("server-mode app needs its auth setup")
+        resp = _call(app, "/query/start", form={"target": SHA, "route_mode": "public"})
+        assert resp.status_code == 400 and "SERVER_MODE" in json.loads(resp.body)["error"]
+
+    def test_is_file_hash(self):
+        from stealthops.web_render import is_file_hash
+        assert is_file_hash("a" * 32) and is_file_hash("A" * 40) and is_file_hash("0" * 64)
+        assert not is_file_hash("a" * 33) and not is_file_hash("g" * 32) and not is_file_hash("example.com")

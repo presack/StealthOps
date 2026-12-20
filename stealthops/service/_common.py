@@ -254,6 +254,7 @@ STABLE_METHODS = (
     "malware_contacts",
     "vt_relations_sweep",
     "registration_batches",
+    "vt_search",
 )
 def _read_user_env(names: set[str]) -> dict[str, str]:
     """User-level environment variables as stored now (Windows: HKCU\\Environment), so a long-running

@@ -439,6 +439,10 @@ ASN_NOTE = ("attributed by origin AS (no published range list): the AS may annou
             "companies; RIPEstat's possible_leased_space (lookup with provider ripestat) checks that")
 
 
+PLATFORM_NOTE = ("shared website platform: thousands of unrelated sites share these addresses, so names co-hosted "
+                 "on the IP are not related; the platform is the recipient for a records request")
+
+
 def _describe_asn_entry(ip: str, entry: dict[str, Any]) -> dict[str, Any]:
     table = cloud_asns()
     asns = [int(s[2:]) for s in entry.get("services") or [] if s.startswith("AS") and s[2:].isdigit()]
@@ -446,6 +450,11 @@ def _describe_asn_entry(ip: str, entry: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"ip": ip, "provider": info.get("provider") or (f"AS{asns[0]}" if asns else "unknown"),
                            "prefix": entry["prefix"], "basis": "asn", "asn": asns[0] if asns else None,
                            "kind": info.get("kind"), "note": ASN_NOTE}
+    if info.get("kind") == "cdn":
+        out["cdn"] = True
+    elif info.get("kind") == "platform":
+        out["shared_platform"] = True
+        out["platform_note"] = PLATFORM_NOTE
     return {k: v for k, v in out.items() if v not in (None, "")}
 
 
@@ -519,6 +528,7 @@ def match_label(hit: dict[str, Any]) -> str:
     via = f", AS{hit['asn']}" if hit.get("basis") == "asn" and hit.get("asn") else ""
     geo = " [GeoLite]" if hit.get("region_basis") == "geolite" else ""
     return (f"{text}{geo} ({hit.get('prefix')}{via})" + (" [CDN]" if hit.get("cdn") else "")
+            + (" [shared platform]" if hit.get("shared_platform") else "")
             + (" [by AS number]" if hit.get("basis") == "asn" else ""))
 
 
@@ -536,6 +546,8 @@ def format_lines(section: dict[str, Any]) -> list[str]:
                      f"cloud AS: {shown}")
     if any(m.get("basis") == "asn" for m in section.get("matches") or []):
         lines.append("  [by AS number]: the AS may announce space it leases to others (weaker than a published list)")
+    if any(m.get("shared_platform") for m in section.get("matches") or []):
+        lines.append("  [shared platform]: many unrelated sites share these addresses; co-hosted names are not related")
     if section.get("status") == "loading" and not section.get("matches"):
         lines.append("  (cloud range lists still downloading: try again in a moment)")
     if section.get("sources_unavailable"):

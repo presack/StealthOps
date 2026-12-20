@@ -33,6 +33,7 @@ from stealthops.utils import refang
 from stealthops import web_render as _pages
 from stealthops.web_render import (  # noqa: F401  (re-exported: callers use web_ui.<name>)
     free_providers,
+    is_file_hash,
     _EXT_ICON,
     _render_login,
     ext_link,
@@ -140,6 +141,18 @@ def build_app(
             return "public"
         return normalize_route_mode(value, _initial_mode) or _initial_mode
     enrichment_manager = EnrichmentManager()
+    _file_service: dict[str, Any] = {}
+
+    def file_lookup_for_web(file_hash: str, fresh: bool = False) -> dict:
+        """A hash typed as the target: the console's file_lookup (every malware source with a key).
+        Uses this machine's keys, so SERVER_MODE (per-user keys) refuses it."""
+        if "svc" not in _file_service:
+            from stealthops.service import StealthService
+            _file_service["svc"] = StealthService(tor_engine=tor_engine, max_result_bytes=None)
+        return _file_service["svc"].file_lookup(file_hash, fresh=fresh)
+
+    HASH_IN_SERVER_MODE = ("file hashes are looked up with this server's own keys, which SERVER_MODE does not use "
+                           "(each user has their own); run StealthOps locally for hashes")
     jobs_lock = threading.Lock()
     jobs: dict[str, dict] = {}
     request_hits: dict[str, list[float]] = {}
@@ -246,6 +259,16 @@ def build_app(
         passive = (not training_mode) and _form_flag(form.get("passive_only"))
         web_state["passive_only"] = passive
         query_engine.config.passive_only = passive
+        if is_file_hash(target):
+            if server_mode:
+                return HTMLResponse(render_page(target=target, route_mode=query_engine.config.route_mode,
+                                                error=HASH_IN_SERVER_MODE,
+                                                update_source=tor_engine.preview_update_source(),
+                                                enrich_selection=enrich_selection))
+            return HTMLResponse(render_page(results={"file_lookup": file_lookup_for_web(target)}, target=target,
+                                            route_mode=query_engine.config.route_mode,
+                                            update_source=tor_engine.preview_update_source(),
+                                            enrich_selection=enrich_selection))
         if query_engine.config.route_mode != "public":
             tor_engine.ensure_tor()
         try:
@@ -312,6 +335,27 @@ def build_app(
         core_scope = _cache_module.core_scope(passive)
         session_username = getattr(request.state, "username", "") if server_mode else ""
         job_id = uuid.uuid4().hex
+
+        if is_file_hash(target_value):   # a file hash: file_lookup, not DNS / RDAP / providers
+            if server_mode:
+                return JSONResponse({"error": HASH_IN_SERVER_MODE, "job_id": ""}, status_code=400)
+            with jobs_lock:
+                jobs[job_id] = {"done": False, "error": "", "results": {}, "target": target_value,
+                                "route_mode": selected_mode, "enrich_selection": "off", "cached_at": 0,
+                                "updated_at": time.time()}
+
+            def file_worker() -> None:
+                try:
+                    env = file_lookup_for_web(target_value, fresh=force_refresh)
+                    update = {"results": {"file_lookup": env}, "done": True}
+                except Exception as exc:
+                    update = {"error": str(exc), "done": True}
+                with jobs_lock:
+                    if job_id in jobs:
+                        jobs[job_id].update(update, updated_at=time.time())
+
+            threading.Thread(target=file_worker, daemon=True).start()
+            return JSONResponse({"job_id": job_id})
 
         # Cache fast-path for personal / server mode: only when NO enrichment is requested.
         # When enrichment is requested the worker always runs so new providers can be fetched

@@ -110,6 +110,7 @@ from stealthops.service.abuse_tools import AbuseToolsMixin
 from stealthops.service.file_tools import FileToolsMixin, SampleToolsMixin
 from stealthops.service.vt_sweep_tools import VtSweepMixin
 from stealthops.service.batch_tools import RegistrationBatchMixin
+from stealthops.service.vt_search_tools import VtSearchMixin
 from stealthops.service.whois_history_tools import WhoisHistoryMixin
 
 # A bare MD5 / SHA-1 / SHA-256 (lookup refuses it: see vt_file).
@@ -183,6 +184,7 @@ class StealthService(
     SampleToolsMixin,
     VtSweepMixin,
     RegistrationBatchMixin,
+    VtSearchMixin,
     WhoisHistoryMixin,
     ShodanScanMixin,
 ):
@@ -703,7 +705,10 @@ class StealthService(
                             hit["leasing_note"] = rs["leasing_note"]
                 if hit:
                     common["cloud"] = hit
-                    if not hit.get("cdn"):
+                    if hit.get("shared_platform"):
+                        warnings.append(f"shared website platform ({cloud_ranges.match_label(hit)}): names co-hosted "
+                                        "on this IP are unrelated sites")
+                    elif not hit.get("cdn"):
                         warnings.append(f"cloud-hosted ({cloud_ranges.match_label(hit)}): cloud IPs are re-used "
                                         "by successive tenants; weigh names and history by date")
                 from stealthops.enrichment.providers import torproject

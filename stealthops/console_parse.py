@@ -166,6 +166,14 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
                     "(new items since the last sweep; default relationship itw_urls)")
         rel = args[1] if len(args) > 1 else "itw_urls"
         return "vt_relations_sweep", {"targets": args[0], "relationship": rel, "force": force, "wait_seconds": 120}
+    elif cmd in ("vts", "vtsearch"):
+        from stealthops.service.vt_search_tools import QUERY_KINDS
+        if len(parts) < 2:
+            return ("usage: vts <VT Intelligence query>   or   vts <kind> <value>   "
+                    f"(kinds: {', '.join(QUERY_KINDS)})")
+        if parts[1].lower() in QUERY_KINDS and len(parts) >= 3:
+            return "vt_search", {"kind": parts[1].lower(), "value": " ".join(parts[2:])}
+        return "vt_search", {"query": " ".join(parts[1:])}
     elif cmd in ("batches", "batch"):
         opts = {k.lower(): v for k, v in (a.split("=", 1) for a in parts[1:] if "=" in a)}
         names = ",".join(a for a in parts[1:] if "=" not in a)
@@ -440,7 +448,7 @@ def next_page(last: dict) -> tuple[str, dict] | None:
         kwargs["offset"] = result["next_offset"]
         return method, kwargs
     if result.get("next_cursor") and method in ("urlscan_search", "censys_search", "wayback_versions",
-                                                     "whois_history"):
+                                                     "whois_history", "vt_search"):
         kwargs["cursor"] = result["next_cursor"]
         return method, kwargs
     if result.get("next_page") and method in ("shodan_search", "fingerprint_search"):

@@ -23,6 +23,7 @@ _ACTIVITY = {
     "similar_samples": "Searching for similar samples",
     "vt_relations_sweep": "Sweeping VirusTotal relationship pages",
     "registration_batches": "Reading WHOIS history and passive DNS",
+    "vt_search": "Searching VirusTotal Intelligence",
 }
 
 

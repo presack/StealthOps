@@ -37,6 +37,8 @@ DEFAULT_LIMITS: dict[str, dict[str, int]] = {
     "validin": {"day": 10, "month": 50},        # Community tier
     "virustotal": {"day": 500, "minute": 4},    # public API
     "virustotal_download": {"day": 20},         # vt_download samples (on top of the API call)
+    "virustotal_search": {"month": 100},        # vt_search Intelligence searches (on top of the API call);
+                                                # replaced by the account's monthly allowance once read
     "shodan_search": {"month": 100},            # query credits (dev plan); /count and host history are free
     "shodan_scan": {"month": 20},               # on-demand scan credits (1 per IP); replaced by the account's
                                                 # balance from /api-info once a key is seen

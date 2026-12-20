@@ -100,8 +100,11 @@ def cdn_for_ip(ip: str, asn: int | None = None, as_owner: str | None = None) -> 
         hit = cloud_ranges.lookup(ip)
     except Exception:
         hit = None
-    if hit and hit.get("cdn"):
-        return f"{hit['provider']}{' ' + hit['service'] if hit.get('service') else ''} (published ranges)"
+    if hit and (hit.get("cdn") or hit.get("shared_platform")):
+        what = "shared website platform" if hit.get("shared_platform") else None
+        where = "by AS number" if hit.get("basis") == "asn" else "published ranges"
+        return (f"{hit['provider']}{' ' + hit['service'] if hit.get('service') else ''} "
+                f"({', '.join(x for x in (what, where) if x)})")
     return None
 
 

@@ -161,7 +161,61 @@ def linkify(text: str, row: dict | None = None, col: str = "") -> str:
     return html.escape(value)
 
 
+FILE_HASH_LENGTHS = (32, 40, 64)
+
+
+def is_file_hash(value: str) -> bool:
+    """An MD5 / SHA-1 / SHA-256 typed as the query target."""
+    text = str(value or "").strip()
+    return len(text) in FILE_HASH_LENGTHS and all(c in "0123456789abcdefABCDEF" for c in text)
+
+
+_FILE_SUMMARY_KEYS = ("assessment", "flagged_by", "found_in", "not_found_in", "verdicts", "family_names", "exploits",
+                      "names", "signers", "first_seen", "family_note")
+
+
+def render_file_results(env: dict) -> str:
+    """A file_lookup envelope: summary, warnings, entities, then the full report as text."""
+    from stealthops.formatter import format_envelope
+    target = str(env.get("target") or "")
+    if env.get("error"):
+        return (f"<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'><h2 class='text-lg font-semibold'>"
+                f"File {html.escape(target)}</h2><p class='text-red-400 mt-2'>{html.escape(str(env['error']))}</p>"
+                "</section>")
+    summary = (((env.get("results") or {}).get("file_summary") or {}).get("data")) or {}
+    rows = {}
+    for key in _FILE_SUMMARY_KEYS:
+        value = summary.get(key)
+        if value in (None, "", [], {}):
+            continue
+        if key == "first_seen" and isinstance(value, dict):
+            value = f"{value.get('date')} ({value.get('source')})"
+        elif key == "verdicts" and isinstance(value, dict):
+            value = "; ".join(f"{k}: {v}" for k, v in value.items())
+        rows[key.replace("_", " ")] = value
+    warnings = "".join(f"<li>{html.escape(str(w))}</li>" for w in (env.get("warnings") or [])[:12])
+    ent_rows = []
+    for e in (env.get("entities") or [])[:40]:
+        cls = " class='text-slate-500'" if e.get("noise") else ""
+        ent_rows.append(f"<tr{cls}><td class='pr-3 align-top'>{html.escape(str(e.get('type')))}</td>"
+                        f"<td class='pr-3 align-top break-all font-mono text-xs'>{html.escape(str(e.get('value')))}</td>"
+                        f"<td class='align-top text-slate-400'>{html.escape(str(e.get('relation') or ''))}</td></tr>")
+    full = format_envelope(env, use_color=False, full=True)
+    return (
+        "<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4 space-y-4'>"
+        f"<h2 class='text-lg font-semibold'>File <span class='font-mono text-sm break-all'>{html.escape(target)}</span></h2>"
+        f"<table class='text-sm w-full'>{render_kv_rows(rows) if rows else ''}</table>"
+        + (f"<ul class='list-disc pl-5 text-sm text-amber-300'>{warnings}</ul>" if warnings else "")
+        + (f"<div><h3 class='font-semibold mb-1'>Entities ({len(env.get('entities') or [])})</h3>"
+           f"<table class='text-sm w-full'>{''.join(ent_rows)}</table></div>" if ent_rows else "")
+        + "<details><summary class='cursor-pointer text-cyan-300'>Full report (every source)</summary>"
+        f"<pre class='mt-2 text-xs whitespace-pre-wrap break-all bg-slate-900 rounded p-3'>{html.escape(full)}</pre>"
+        "</details></section>")
+
+
 def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: int = 0) -> str:
+    if isinstance(results.get("file_lookup"), dict):
+        return render_file_results(results["file_lookup"])
     address_data = results.get("address", {})
     dns_data = results.get("dns", {})
     mx_data = results.get("mx", {})
@@ -1248,8 +1302,8 @@ def render_page(
     <section class='bg-slate-800/70 rounded-xl p-5 shadow-xl'>
       <form id='query-form' method='post' action='/query' class='space-y-4'>
         <div>
-          <label class='block text-sm mb-1'>Domain, URL, IP, or ASN</label>
-          <input name='target' value='{html.escape(target)}' required class='w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2' />
+          <label class='block text-sm mb-1'>Domain, URL, IP, ASN, or file hash (MD5 / SHA-1 / SHA-256)</label>
+          <input name='target' value='{html.escape(target)}' required placeholder='example.com, 192.0.2.1, AS64500, or a file hash' class='w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2' />
         </div>
         {provider_strip}
         {_form_route}

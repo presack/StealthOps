@@ -284,6 +284,7 @@ def _no_vt_quota_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(virustotal, "quotas", lambda key: {"error": "quota read disabled in tests"})
     from stealthops import budget
     budget.set_runtime_limits("virustotal", None)
+    budget.set_runtime_limits("virustotal_search", None)
 
 
 @pytest.fixture(autouse=True)
