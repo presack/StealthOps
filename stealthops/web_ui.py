@@ -1014,6 +1014,14 @@ def build_app(
             return HTMLResponse("Not available in training mode.", status_code=404)
         form_data = await request.form()
         username = getattr(request.state, "username", "") if server_mode else ""
+        try:
+            changes = _save_settings(form_data, username)
+        except OSError as exc:  # keystore.KeyStoreError: keys.env unreadable / unwritable
+            return HTMLResponse(_render_settings_page(request, error=f"Not saved: {exc}"))
+        notice = f"{changes} key(s) updated." if changes else "No changes made."
+        return HTMLResponse(_render_settings_page(request, notice=notice))
+
+    def _save_settings(form_data: Any, username: str) -> int:
         changes = 0
 
         # Config entries (non-key settings, personal mode only — server mode uses env vars)
@@ -1062,9 +1070,7 @@ def build_app(
                     except ImportError:
                         pass
                 changes += 1
-
-        notice = f"{changes} key(s) updated." if changes else "No changes made."
-        return HTMLResponse(_render_settings_page(request, notice=notice))
+        return changes
 
     _REPO_URL = "https://github.com/presack/StealthOps"
     _RELEASES_URL = f"{_REPO_URL}/releases/latest"

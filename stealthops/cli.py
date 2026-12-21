@@ -381,18 +381,24 @@ def main() -> int:
     if _admin_cmds:
         # Personal mode --set-key: write to keystore, no auth module needed
         if args.set_key and not _SERVER_MODE:
-            from stealthops.keystore import set_key as _ks_set, set_config as _ks_set_cfg, _CONFIG_BY_NAME as _CFG
+            from stealthops.keystore import (set_key as _ks_set, set_config as _ks_set_cfg,
+                                              _CONFIG_BY_NAME as _CFG, KeyStoreError)
             provider, key = args.set_key
-            if provider.lower() in _CFG:
-                if _ks_set_cfg(provider.lower(), key):
-                    print(f"config saved for {provider}")
-                    return 0
-                print(f"error: invalid value for '{provider}'")
+            try:
+                if provider.lower() in _CFG:
+                    if _ks_set_cfg(provider.lower(), key):
+                        print(f"config saved for {provider}")
+                        return 0
+                    print(f"error: invalid value for '{provider}'")
+                    return 1
+                if _ks_set(provider.lower(), key):
+                    print(f"key saved for {provider}")
+                else:
+                    print(f"error: unknown provider '{provider}'")
+                    return 1
+            except KeyStoreError as exc:
+                print(f"error: {exc} (nothing was changed)", file=sys.stderr)
                 return 1
-            if _ks_set(provider.lower(), key):
-                print(f"key saved for {provider}")
-            else:
-                print(f"error: unknown provider '{provider}'")
             return 0
 
         from stealthops import auth as _auth

@@ -5,9 +5,24 @@ Mixed into console.ConsoleSession; handlers take (raw, parts, cmd) and return No
 
 from __future__ import annotations
 
+import functools
 from typing import Any
 
 from stealthops.console_parse import _HANDLED, shodan_account_line, vt_account_line
+
+
+def _report_keystore_errors(handler):  # noqa: ANN001, ANN201
+    """keys.env could not be read or written: say so (nothing was changed) instead of crashing."""
+    @functools.wraps(handler)
+    def wrapped(self, raw, parts, cmd):  # noqa: ANN001, ANN202
+        from stealthops.keystore import KeyStoreError
+        try:
+            return handler(self, raw, parts, cmd)
+        except KeyStoreError as exc:
+            print(f"error: {exc} (nothing was changed)")
+            print("")
+            return _HANDLED
+    return wrapped
 
 
 class KeyCommandsMixin:
@@ -23,6 +38,7 @@ class KeyCommandsMixin:
             print(line)
         return _HANDLED
 
+    @_report_keystore_errors
     def _cmd_set_key(self, raw: str, parts: list[str], cmd: str) -> Any:
         import os as _os
         if _os.environ.get("SERVER_MODE"):
@@ -53,6 +69,7 @@ class KeyCommandsMixin:
         print("")
         return _HANDLED
 
+    @_report_keystore_errors
     def _cmd_delete_key(self, raw: str, parts: list[str], cmd: str) -> Any:
         import os as _os
         if _os.environ.get("SERVER_MODE"):

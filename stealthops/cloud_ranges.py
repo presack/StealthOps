@@ -28,6 +28,24 @@ from typing import Any
 
 import requests
 
+
+def _replace_atomically(path: Path, data: str | bytes) -> None:
+    """Write through a temp file unique to this process and thread, then os.replace: two
+    concurrent refreshes (two processes, or a thread and a warm-up) never share a temp file."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        if isinstance(data, bytes):
+            tmp.write_bytes(data)
+        else:
+            tmp.write_text(data, encoding="utf-8")
+        tmp.replace(path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
 REFRESH_SECONDS = 86400
 FETCH_TIMEOUT = (6, 30)
 
@@ -369,9 +387,7 @@ def refresh(force: bool = False, gen: int | None = None) -> dict[str, Any]:
         try:
             path = _path()
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"sources": sources}), encoding="utf-8")
-            tmp.replace(path)
+            _replace_atomically(path, json.dumps({"sources": sources}))
         except OSError:
             pass
     _install(sources, "download", gen)

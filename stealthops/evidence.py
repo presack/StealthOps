@@ -27,6 +27,24 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+
+def _replace_atomically(path: Path, data: str | bytes) -> None:
+    """Write through a temp file unique to this process and thread, then os.replace: two
+    concurrent refreshes (two processes, or a thread and a warm-up) never share a temp file."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        if isinstance(data, bytes):
+            tmp.write_bytes(data)
+        else:
+            tmp.write_text(data, encoding="utf-8")
+        tmp.replace(path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
 _lock = threading.Lock()
 _SAFE_HOST = re.compile(r"[^a-z0-9.-]+")
 
@@ -64,9 +82,7 @@ def save(tool: str, url: str, body: bytes, sha256: str, truncated: bool, metadat
         blob.parent.mkdir(parents=True, exist_ok=True)
         record_dir.mkdir(parents=True, exist_ok=True)
         if not blob.exists():  # content-addressed: identical bodies stored once
-            tmp = blob.with_suffix(".tmp")
-            tmp.write_bytes(body)
-            tmp.replace(blob)
+            _replace_atomically(blob, body)
             _mark_untrusted(blob)
         n = 1
         while record.exists():

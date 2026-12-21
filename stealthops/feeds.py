@@ -26,6 +26,24 @@ from typing import Any, Callable
 
 import requests
 
+
+def _replace_atomically(path: Path, data: str | bytes) -> None:
+    """Write through a temp file unique to this process and thread, then os.replace: two
+    concurrent refreshes (two processes, or a thread and a warm-up) never share a temp file."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        if isinstance(data, bytes):
+            tmp.write_bytes(data)
+        else:
+            tmp.write_text(data, encoding="utf-8")
+        tmp.replace(path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
 TIMEOUT = (6, 30)
 RETRY_SECONDS = 300          # after a failed download, wait this long before trying that list again
 
@@ -98,9 +116,7 @@ def _write_disk(name: str, text: str, fetched: float, base: Path) -> None:
     try:
         data.parent.mkdir(parents=True, exist_ok=True)
         for path, body in ((data, text), (meta, json.dumps({"fetched_at": fetched, "url": REGISTRY[name].url}))):
-            tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(body, encoding="utf-8")
-            tmp.replace(path)
+            _replace_atomically(path, body)
     except OSError:
         pass  # memory copy still serves this process
 

@@ -113,30 +113,77 @@ def _keys_file() -> Path:
     return _keys_dir() / "keys.env"
 
 
-def _read_file() -> dict[str, str]:
+class KeyStoreError(OSError):
+    """keys.env could not be read or written; the message says which and why."""
+
+
+def _read_file(strict: bool = False) -> dict[str, str]:
+    """keys.env as {VAR: value}.  A missing file is empty.  Any other failure is empty for
+    readers, but raises KeyStoreError when strict (writers): rewriting the file from a
+    failed read would drop every key in it."""
+    path = _keys_file()
     try:
-        result: dict[str, str] = {}
-        for line in _keys_file().read_text().splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip()
-            value = value.strip()
-            if key:
-                result[key] = value
-        return result
-    except Exception:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
         return {}
+    except Exception as exc:
+        if strict:
+            raise KeyStoreError(f"could not read {path}: {exc}") from exc
+        return {}
+    result: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if key:
+            result[key] = value
+    return result
+
+
+def _private_dir(path: Path) -> None:
+    """Create the key folder owner-only (0700; Windows keeps its per-user ACLs)."""
+    if not path.exists():
+        path.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+
+def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    """Write via a unique temp file in the same folder + os.replace: readers never see a
+    half-written file and two writers never share a temp name.  POSIX mode `mode`."""
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _write_file(data: dict[str, str]) -> None:
+    path = _keys_file()
     try:
-        _keys_dir().mkdir(parents=True, exist_ok=True)
+        _private_dir(path.parent)
         lines = [f"{k}={v}" for k, v in sorted(data.items()) if v]
-        _keys_file().write_text("\n".join(lines) + ("\n" if lines else ""))
-    except Exception:
-        pass
+        atomic_write_text(path, "\n".join(lines) + ("\n" if lines else ""))
+    except Exception as exc:
+        raise KeyStoreError(f"could not save {path}: {exc}") from exc
 
 
 def _primary_env_var(provider: str) -> str | None:
@@ -292,7 +339,8 @@ def windows_user_env(names: set[str] | None = None, fresh: bool = False) -> dict
 def load_into_environ() -> None:
     """Inject file keys into os.environ. Existing env vars are not overwritten.
     Inside WSL, keys still missing are then taken from the Windows user environment
-    (precedence: process environment > keys.env > Windows user environment)."""
+    (precedence: keys.env > process environment > Windows user environment: a keys.env
+    value replaces an inherited variable, see _apply_file_value)."""
     for env_var, value in _read_file().items():
         if value:
             _apply_file_value(env_var, value)
@@ -319,18 +367,21 @@ def sync_into_environ() -> None:
 
 
 def set_key(provider: str, key: str) -> bool:
-    """Save or clear a key. Returns False if provider is unknown or has no env var."""
+    """Save or clear a key. Returns False if provider is unknown or has no env var;
+    raises KeyStoreError when keys.env can't be read or written (nothing changed then)."""
     env_var = _primary_env_var(provider)
     if not env_var:
         return False
-    data = _read_file()
+    data = _read_file(strict=True)
     if key:
         data[env_var] = key
-        _apply_file_value(env_var, key)
     else:
         data.pop(env_var, None)
-        _release_file_value(env_var)
     _write_file(data)
+    if key:
+        _apply_file_value(env_var, key)
+    else:
+        _release_file_value(env_var)
     return True
 
 
@@ -348,14 +399,16 @@ def set_config(name: str, value: str) -> bool:
     pattern = entry.get("pattern")
     if value and pattern and not re.match(pattern, value):
         return False
-    data = _read_file()
+    data = _read_file(strict=True)
     if value:
         data[env_var] = value
-        _apply_file_value(env_var, value)
     else:
         data.pop(env_var, None)
-        _release_file_value(env_var)
     _write_file(data)
+    if value:
+        _apply_file_value(env_var, value)
+    else:
+        _release_file_value(env_var)
     return True
 
 
@@ -473,7 +526,12 @@ def run_setup_wizard() -> None:
                 return
             if new_val == "":
                 continue
-            if not set_config(cfg["name"], new_val):
+            try:
+                saved = set_config(cfg["name"], new_val)
+            except KeyStoreError as exc:
+                print(f"  [not saved: {exc}]")
+                continue
+            if not saved:
                 print("  [not saved — invalid format]")
                 continue
             changes += 1
@@ -506,7 +564,11 @@ def run_setup_wizard() -> None:
         if new_val == "":
             continue
 
-        set_key(provider, new_val)
+        try:
+            set_key(provider, new_val)
+        except KeyStoreError as exc:
+            print(f"  [not saved: {exc}]")
+            continue
         changes += 1
         print("  [saved]")
 
