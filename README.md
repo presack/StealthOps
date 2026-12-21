@@ -2,7 +2,7 @@
 
 Privacy-first infrastructure investigation for threat intelligence and incident response analysts. DNS, RDAP/WHOIS, mail authentication, Microsoft 365 / Google Workspace tenant discovery, cloud hosting attribution and 25 enrichment providers, plus pivots (reverse NS/MX/WHOIS, TXT tokens, certificate transparency, Shodan, Censys, urlscan, malware samples), a local case store with STIX export, and an MCP server that lets an AI assistant investigate under rules the server enforces, not the prompt. Tor wherever the target could see you.
 
-![Web dashboard](assets/screenshot-web-result.png)
+![Web dashboard](https://raw.githubusercontent.com/presack/StealthOps/main/assets/screenshot-web-result.png)
 
 **What you get**
 
@@ -15,7 +15,7 @@ Privacy-first infrastructure investigation for threat intelligence and incident 
 
 **What it covers** *(free = no key needed)*
 
-<p align="center"><img src="assets/integrations.svg" width="880" alt="Services StealthOps works with: API-key providers and free sources"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/presack/StealthOps/main/assets/integrations.svg" width="880" alt="Services StealthOps works with: API-key providers and free sources"></p>
 <p align="center"><sub>Logos are trademarks of their respective owners and are shown solely to indicate supported integrations.</sub></p>
 
 - **Passive DNS and DNS history:** DNSDB, Mnemonic *(free)*, SecurityTrails, VirusTotal, DNSDumpster, Validin
@@ -132,7 +132,7 @@ After `stealthops --update`, run `stealthops new-case <folder> --force` to refre
 
 The console is the primary workflow. Type an indicator to look it up; everything else is a short command. It keeps session state (last target, open case, the last pivot for `more`), and a typical investigation goes: look up the target, read the Context section, enrich, pivot, and collect what matters in a case.
 
-![Console mode](assets/screenshot-console.png)
+![Console mode](https://raw.githubusercontent.com/presack/StealthOps/main/assets/screenshot-console.png)
 
 ```
 stealthops --console
@@ -286,7 +286,7 @@ stealthops --providers
 stealthops --update
 ```
 
-![CLI output](assets/screenshot-cli.png)
+![CLI output](https://raw.githubusercontent.com/presack/StealthOps/main/assets/screenshot-cli.png)
 
 ---
 
@@ -298,7 +298,7 @@ stealthops --web
 
 Opens at `http://127.0.0.1:5000`. Enrichment defaults to **All applicable providers** (every provider with a key that supports the indicator: IP, domain, URL or ASN); untick it to choose providers. The free providers (crt.sh, ipinfo, PeeringDB, RIPEstat, Spamhaus, Tor relays, Wayback) run on every query either way. ASN queries show the RDAP autnum record; an MD5 / SHA-1 / SHA-256 file hash shows every malware source with a key side by side (as `file_lookup` in the console), with the full report under a fold (personal and training modes: SERVER_MODE users have their own keys, so hashes are refused there); a failed header fetch has a **Retry** link; provider report pages (urlscan results, VirusTotal, crt.sh certificates, ...) are links, while URLs that are themselves indicators are never made clickable. Switch between Public / Stealth / Strict routing, tick **Passive only** to keep every request off target-controlled infrastructure, and download PDF reports — all from the browser. Results show the same Context panel as the console. Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
 
-![Web dashboard home](assets/screenshot-web.png)
+![Web dashboard home](https://raw.githubusercontent.com/presack/StealthOps/main/assets/screenshot-web.png)
 
 ---
 
@@ -645,17 +645,17 @@ bash ./scripts/build-linux.sh    # Linux binary → dist/linux/stealthops (run i
 .\scripts\release.ps1 v1.2.3     # Stamp version, build both, publish GitHub release
 ```
 
-Tests: `pip install -r requirements-dev.txt` then `python -m pytest tests` (no network: every test runs in a jail that blocks real connections). README screenshots: `python scripts/screenshots.py` (see its docstring).
+Tests: `pip install -e ".[dev]"` then `python -m pytest tests` (no network: every test runs in a jail that blocks real connections). README screenshots: `python scripts/screenshots.py` (see its docstring).
 
 ---
 
 ## Changelog
 
-Release notes are in [CHANGELOG.md](CHANGELOG.md) and on the [releases page](https://github.com/presack/StealthOps/releases).
+Release notes are in [CHANGELOG.md](https://github.com/presack/StealthOps/blob/main/CHANGELOG.md) and on the [releases page](https://github.com/presack/StealthOps/releases).
 
 ## Intended use
 
-StealthOps is built for defensive investigation: threat intelligence, incident response, abuse and fraud investigation, research and teaching. Passive lookups ask third-party sources only; the tools that contact a target (header fetch, `active_fetch`, Shodan on-demand scans) are opt-in and go through Tor, and nothing here scans, exploits or authenticates to anything. Respect each provider's terms of service (some free tiers are for a single named user) and the law where you work. Security issues: see [SECURITY.md](SECURITY.md).
+StealthOps is built for defensive investigation: threat intelligence, incident response, abuse and fraud investigation, research and teaching. Passive lookups ask third-party sources only; the tools that contact a target (header fetch, `active_fetch`, Shodan on-demand scans) are opt-in and go through Tor, and nothing here scans, exploits or authenticates to anything. Respect each provider's terms of service (some free tiers are for a single named user) and the law where you work. StealthOps is provided as is, without warranty (see [LICENSE](https://github.com/presack/StealthOps/blob/main/LICENSE)); you are responsible for how you use it. Security issues: see [SECURITY.md](https://github.com/presack/StealthOps/blob/main/SECURITY.md).
 
 ## License
 

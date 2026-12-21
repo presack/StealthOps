@@ -15,5 +15,6 @@ cache/
 .tmp/
 .tor_data/
 *.md
+assets/
 .claude/
 .env

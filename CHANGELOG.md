@@ -5,6 +5,8 @@ Release notes per version, newest first. Binaries and checksums are on the [rele
 ## Unreleased
 
 - README: a graphic of the services StealthOps works with (each company's own icon where its rules allow, names otherwise), built from the provider list by `scripts/integrations_graphic.py`; icon sources and the reasons for name-only entries in `assets/logos/SOURCES.md`.
+- **PyPI:** `pipx install stealthops` (or `uvx stealthops mcp` for the MCP server); each GitHub release is published to PyPI by a GitHub Actions workflow with trusted publishing.
+- Repo root tidied: the unused `tor-manifest.json` placeholder and `requirements-dev.txt` are gone (tests: `pip install -e ".[dev]"`), `docker-entrypoint.sh` moved to `deploy/`, the Docker image no longer copies the README screenshots. README images and links use full addresses so they also work on PyPI; the README says StealthOps is provided as is, without warranty.
 
 ## v1.1.70
 
