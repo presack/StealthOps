@@ -2,7 +2,7 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
-## Unreleased
+## v1.1.72
 
 - Tagline: "Privacy-first infrastructure-investigation workbench for threat intel and incident response".
 - Console `web` works in pip / pipx installs (it started the server from a `main.py` those installs don't have, and the server died silently while the console printed its address); the console now reports a web server that stops at startup, with the reason.
