@@ -9,11 +9,13 @@ import html
 import os
 import re
 import secrets
+import sys
 import tempfile
 import threading
 import time
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Form, Request
@@ -46,7 +48,7 @@ from stealthops.web_render import (  # noqa: F401  (re-exported: callers use web
     render_pre_block,
     render_record_lines,
     render_results,
-    TAILWIND_CDN,
+    STYLESHEET_TAG,
 )
 
 
@@ -110,7 +112,7 @@ def build_app(
 
         @app.middleware("http")
         async def _session_auth(request: Request, call_next):
-            if request.url.path in {"/login", "/favicon.ico"}:
+            if request.url.path in {"/login", "/favicon.ico", "/static/web.css"}:
                 return await call_next(request)
             token = request.cookies.get("so_session", "")
             username = _auth_module.get_session_user(token) if token else None
@@ -136,7 +138,12 @@ def build_app(
         tor_engine.warm_up_async()
 
     # Sticky form choices for the single-user page (personal mode); passive-only is off by default.
-    web_state: dict[str, Any] = {"passive_only": False}
+    # Fetch headers is off by default, as in the console and CLI: it is the one step the target sees.
+    web_state: dict[str, Any] = {"passive_only": False, "fetch_headers": False}
+
+    def _cache_fits(payload: dict, want_headers: bool) -> bool:
+        """A cached result without headers can't answer a run that asks for them."""
+        return not (want_headers and (payload.get("headers") or {}).get("skipped"))
 
     def _form_flag(value: Any) -> bool:
         return str(value or "").strip().lower() in {"1", "true", "on", "yes"}
@@ -203,8 +210,16 @@ def build_app(
     )
     render_page = functools.partial(_pages.render_page, _page_ctx)
 
+    _css_path = (Path(sys._MEIPASS) / "resources" if getattr(sys, "_MEIPASS", None)
+                 else Path(__file__).resolve().parent / "resources") / "web.css"
+    _css = _css_path.read_bytes() if _css_path.is_file() else b""
+
+    @app.get("/static/web.css")
+    def stylesheet() -> Response:
+        return Response(_css, media_type="text/css", headers={"Cache-Control": "public, max-age=3600"})
+
     @app.get("/", response_class=HTMLResponse)
-    async def home(request: Request) -> HTMLResponse:
+    def home(request: Request) -> HTMLResponse:
         username = getattr(request.state, "username", "") if server_mode else ""
         user_keys = _auth_module.get_keys(username) if (server_mode and username) else {}
         user_em = EnrichmentManager(key_overrides=user_keys) if user_keys else enrichment_manager
@@ -219,7 +234,7 @@ def build_app(
         )
 
     @app.post("/mode", response_class=HTMLResponse)
-    async def set_mode(route_mode: str = Form("")) -> HTMLResponse:
+    def set_mode(route_mode: str = Form("")) -> HTMLResponse:
         if training_mode:
             return HTMLResponse(render_page(route_mode="public"))
         selected = _form_mode(route_mode)
@@ -247,6 +262,10 @@ def build_app(
         route_mode: str = Form(""),
     ) -> HTMLResponse:
         form = await request.form()
+        # Lookups, Tor start-up and SQLite block: run them off the event loop.
+        return await asyncio.to_thread(_query_sync, request, form, target, route_mode)
+
+    def _query_sync(request: Request, form: Any, target: str, route_mode: str) -> HTMLResponse:
         target = refang(target.strip())
         enrich_all = str(form.get("enrich_all", "")).strip().lower() in {"1", "true", "on", "yes"}
         enrich_values = [str(v) for v in form.getlist("enrich")]
@@ -266,6 +285,8 @@ def build_app(
         selected_mode = _form_mode(route_mode)
         passive = (not training_mode) and _form_flag(form.get("passive_only"))
         web_state["passive_only"] = passive
+        want_headers = _form_flag(form.get("fetch_headers"))
+        web_state["fetch_headers"] = want_headers
         # A per-request engine, like /query/start: one form post must not change the mode,
         # blocking or passive setting of the shared engine for everything after it.
         local_engine = StealthQueryEngine(tor_engine, QueryConfig(
@@ -283,7 +304,7 @@ def build_app(
         if selected_mode != "public":
             tor_engine.ensure_tor()
         try:
-            results = local_engine.run_all(target.strip(), include_headers=not passive)
+            results = local_engine.run_all(target.strip(), include_headers=want_headers and not passive)
             if parse_enrichment_selection(enrich_selection):
                 results["enrichment"] = enrichment_manager.run(target.strip(), enrich_selection, passive_only=passive)
             notice = ""
@@ -317,6 +338,9 @@ def build_app(
         route_mode: str = Form(""),
     ) -> JSONResponse:
         form = await request.form()
+        return await asyncio.to_thread(_query_start_sync, request, form, target, route_mode)
+
+    def _query_start_sync(request: Request, form: Any, target: str, route_mode: str) -> JSONResponse:
         enrich_all = str(form.get("enrich_all", "")).strip().lower() in {"1", "true", "on", "yes"}
         enrich_values = [str(v) for v in form.getlist("enrich")]
         enrich_selection = web_enrich_selection(training_mode or enrich_all, enrich_values)
@@ -342,6 +366,8 @@ def build_app(
         force_refresh = str(form.get("force_refresh", "")).strip() == "1"
         passive = (not training_mode) and _form_flag(form.get("passive_only"))
         web_state["passive_only"] = passive
+        want_headers = _form_flag(form.get("fetch_headers"))
+        web_state["fetch_headers"] = want_headers
         full_scope = "full-passive" if passive else "full"
         core_scope = _cache_module.core_scope(passive)
         session_username = getattr(request.state, "username", "") if server_mode else ""
@@ -373,7 +399,7 @@ def build_app(
         # and merged with any previously cached provider results.
         if not training_mode and not force_refresh and not parse_enrichment_selection(enrich_selection):
             hit = _cache_module.get(target_value, full_scope, ttl=CACHE_TTL)
-            if hit is not None:
+            if hit is not None and _cache_fits(hit[0], want_headers):
                 cached_payload, cached_at_ts = hit
                 with jobs_lock:
                     jobs[job_id] = {
@@ -429,10 +455,11 @@ def build_app(
             try:
                 if training_mode:
                     cached_core = _cache_module.get(target_value, "core", ttl=CACHE_TTL)
-                    if cached_core is not None:
+                    if cached_core is not None and _cache_fits(cached_core[0], want_headers):
                         final = dict(cached_core[0])
                     else:
-                        final = local_engine.run_all_staged(target_value, on_update=on_update)
+                        final = local_engine.run_all_staged(target_value, on_update=on_update,
+                                                            include_headers=want_headers)
                         _cache_module.put(target_value, "core", {k: v for k, v in final.items() if k != "enrichment"})
                     resolved = local_enrich.resolve_requested("all-enabled")
                     providers_out: dict = {}
@@ -461,6 +488,8 @@ def build_app(
                     # Personal / server mode.
                     # Core: use per-target cache so repeat enrichment runs don't re-fetch DNS/WHOIS.
                     cached_core = None if force_refresh else _cache_module.get(target_value, core_scope, ttl=CACHE_TTL)
+                    if cached_core is not None and not _cache_fits(cached_core[0], want_headers):
+                        cached_core = None
                     if cached_core is not None:
                         final = dict(cached_core[0])
                         on_update(final)
@@ -468,7 +497,8 @@ def build_app(
                             if job_id in jobs:
                                 jobs[job_id]["cached_at"] = int(cached_core[1])
                     else:
-                        final = local_engine.run_all_staged(target_value, on_update=on_update)
+                        final = local_engine.run_all_staged(target_value, on_update=on_update,
+                                                            include_headers=want_headers)
                         _cache_module.put(target_value, core_scope, {k: v for k, v in final.items() if k != "enrichment"})
 
                     # Enrichment: per-provider cache so each provider is fetched at most once per TTL.
@@ -519,7 +549,7 @@ def build_app(
         return JSONResponse({"job_id": job_id})
 
     @app.get("/query/status/{job_id}", response_class=JSONResponse)
-    async def query_status(job_id: str) -> JSONResponse:
+    def query_status(job_id: str) -> JSONResponse:
         with jobs_lock:
             job = jobs.get(job_id)
             if not job:
@@ -592,7 +622,7 @@ def build_app(
         return JSONResponse({"html": render_results(results, False, job_id=job_id), "ok": not headers.get("header_error")})
 
     @app.get("/query/report/{job_id}")
-    async def query_report(job_id: str) -> Response:
+    def query_report(job_id: str) -> Response:
         with jobs_lock:
             job = jobs.get(job_id)
         if not job:
@@ -629,7 +659,7 @@ def build_app(
     # ── Bulk triage ───────────────────────────────────────────────────────────
 
     @app.get("/bulk", response_class=HTMLResponse)
-    async def bulk_page(request: Request) -> HTMLResponse:
+    def bulk_page(request: Request) -> HTMLResponse:
         username = getattr(request.state, "username", "") if server_mode else ""
         user_keys = _auth_module.get_keys(username) if (server_mode and username) else {}
         enrich_mgr = EnrichmentManager(key_overrides=user_keys) if user_keys else enrichment_manager
@@ -708,7 +738,7 @@ def build_app(
   <meta charset='utf-8' />
   <meta name='viewport' content='width=device-width, initial-scale=1' />
   <title>StealthOps — Bulk Triage</title>
-  <script src='{TAILWIND_CDN}'></script>
+  {STYLESHEET_TAG}
 </head>
 <body class='bg-slate-950 text-slate-100 min-h-screen'>
   <main class='max-w-6xl mx-auto p-6'>
@@ -850,6 +880,10 @@ def build_app(
 
     @app.post("/bulk/start", response_class=JSONResponse)
     async def bulk_start(request: Request) -> JSONResponse:
+        form = await request.form()
+        return await asyncio.to_thread(_bulk_start_sync, request, form)
+
+    def _bulk_start_sync(request: Request, form: Any) -> JSONResponse:
         ip = client_ip(request)
         rate_limit_error = enforce_rate_limit(ip)
         if rate_limit_error:
@@ -857,7 +891,6 @@ def build_app(
         if not internet_available(timeout=1.0):
             return JSONResponse({"error": "internet connectivity check failed", "job_id": ""}, status_code=503)
 
-        form = await request.form()
         targets_raw = str(form.get("targets", "")).strip()
         targets = list(dict.fromkeys(refang(t.strip()) for t in targets_raw.splitlines() if t.strip()))
 
@@ -935,7 +968,7 @@ def build_app(
         return JSONResponse({"job_id": job_id, "count": len(targets)})
 
     @app.get("/bulk/status/{job_id}", response_class=JSONResponse)
-    async def bulk_status(job_id: str) -> JSONResponse:
+    def bulk_status(job_id: str) -> JSONResponse:
         with jobs_lock:
             job = jobs.get(job_id)
         if not job:
@@ -948,7 +981,7 @@ def build_app(
         })
 
     @app.get("/bulk/download/{job_id}")
-    async def bulk_download(job_id: str) -> Response:
+    def bulk_download(job_id: str) -> Response:
         with jobs_lock:
             job = jobs.get(job_id)
         if not job:
@@ -971,7 +1004,7 @@ def build_app(
     # ── End bulk triage ────────────────────────────────────────────────────────
 
     @app.post("/tor/manage", response_class=HTMLResponse)
-    async def tor_manage(
+    def tor_manage(
         force_update: str | None = Form(None),
         confirm_download: str | None = Form(None),
     ) -> HTMLResponse:
@@ -1003,7 +1036,7 @@ def build_app(
     _render_settings_page = functools.partial(_pages._render_settings_page, _page_ctx)
 
     @app.get("/settings", response_class=HTMLResponse)
-    async def settings_get(request: Request) -> HTMLResponse:
+    def settings_get(request: Request) -> HTMLResponse:
         if training_mode:
             return HTMLResponse("Not available in training mode.", status_code=404)
         return HTMLResponse(_render_settings_page(request))
@@ -1015,7 +1048,7 @@ def build_app(
         form_data = await request.form()
         username = getattr(request.state, "username", "") if server_mode else ""
         try:
-            changes = _save_settings(form_data, username)
+            changes = await asyncio.to_thread(_save_settings, form_data, username)
         except OSError as exc:  # keystore.KeyStoreError: keys.env unreadable / unwritable
             return HTMLResponse(_render_settings_page(request, error=f"Not saved: {exc}"))
         notice = f"{changes} key(s) updated." if changes else "No changes made."
@@ -1078,7 +1111,7 @@ def build_app(
     _LIN_CMD  = "curl -fsSL https://github.com/presack/StealthOps/releases/latest/download/install.sh | bash"
 
     @app.get("/download", response_class=HTMLResponse)
-    async def download_page(request: Request) -> HTMLResponse:
+    def download_page(request: Request) -> HTMLResponse:
         ua = request.headers.get("user-agent", "").lower()
         is_windows = "windows" in ua
 
@@ -1105,7 +1138,7 @@ def build_app(
 
         return HTMLResponse(f"""<!doctype html><html>
 <head><meta charset='utf-8'/><meta name='viewport' content='width=device-width,initial-scale=1'/>
-<title>Install StealthOps</title><script src='{TAILWIND_CDN}'></script></head>
+<title>Install StealthOps</title>{STYLESHEET_TAG}</head>
 <body class='bg-slate-950 text-slate-100 min-h-screen'>
 <main class='max-w-2xl mx-auto p-8'>
   <div class='mb-6'>
@@ -1127,24 +1160,36 @@ def build_app(
 
     if server_mode:
         @app.get("/login", response_class=HTMLResponse)
-        async def login_page() -> HTMLResponse:
+        def login_page() -> HTMLResponse:
             return HTMLResponse(_render_login())
 
+        from stealthops.web_security import LoginThrottle
+        login_throttle = LoginThrottle()
+
         @app.post("/login", response_class=HTMLResponse)
-        async def login_submit(
+        def login_submit(
+            request: Request,
             username: str = Form(""),
             password: str = Form(""),
         ) -> HTMLResponse:
+            ip = client_ip(request)
+            wait = login_throttle.wait_seconds(ip, username)
+            if wait > 0:
+                return HTMLResponse(_render_login(f"Too many failed sign-ins: try again in {int(wait) + 1} s."),
+                                    status_code=429, headers={"Retry-After": str(int(wait) + 1)})
             if _auth_module.verify_user(username, password):
+                login_throttle.succeeded(ip, username)
                 token = _auth_module.create_session(username.strip().lower())
                 from fastapi.responses import RedirectResponse
                 resp = RedirectResponse("/", status_code=302)
-                resp.set_cookie("so_session", token, httponly=True, samesite="strict", max_age=7 * 86400)
+                resp.set_cookie("so_session", token, httponly=True, samesite="strict", max_age=7 * 86400,
+                                secure=request.url.scheme == "https")
                 return resp
+            login_throttle.failed(ip, username)
             return HTMLResponse(_render_login("Invalid username or password."), status_code=401)
 
         @app.post("/logout")
-        async def logout(request: Request) -> HTMLResponse:
+        def logout(request: Request) -> HTMLResponse:
             token = request.cookies.get("so_session", "")
             if token:
                 _auth_module.delete_session(token)
@@ -1154,12 +1199,12 @@ def build_app(
             return resp
 
         @app.get("/account", response_class=HTMLResponse)
-        async def account_page(request: Request) -> HTMLResponse:
+        def account_page(request: Request) -> HTMLResponse:
             from starlette.responses import RedirectResponse
             return RedirectResponse(url="/settings", status_code=302)
 
         @app.post("/account/password", response_class=HTMLResponse)
-        async def account_change_password(
+        def account_change_password(
             request: Request,
             old_password: str = Form(""),
             new_password: str = Form(""),

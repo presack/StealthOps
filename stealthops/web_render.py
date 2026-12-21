@@ -23,7 +23,8 @@ if TYPE_CHECKING:
     from stealthops.enrichment import EnrichmentManager
 
 
-TAILWIND_CDN = "https://cdn.tailwindcss.com"
+# Prebuilt Tailwind stylesheet served by the dashboard itself (scripts/build_css.py makes it).
+STYLESHEET_TAG = "<link rel='stylesheet' href='/static/web.css'/>"
 
 
 # Hosts whose pages are provider reports about an indicator (safe to open: they never contact the
@@ -505,6 +506,17 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
             f"<td class='py-1 pr-3 text-slate-400'>{html.escape(str(key))}</td>"
             f"<td class='py-1 text-slate-100 break-all'>{html.escape(str(value))}</td>"
             "</tr>"
+        )
+    if not headers_rows and header_data.get("skipped") and not header_data.get("skip_reason"):
+        fetch_now = (
+            f" <button type='button' data-headers-retry='{html.escape(job_id)}' "
+            "class='ml-2 text-cyan-400 underline hover:text-cyan-300' title='Fetch the headers now "
+            "(through Tor when the mode routes target contact through Tor)'>Fetch now</button>"
+            if job_id else ""
+        )
+        headers_rows = (
+            "<tr><td class='py-1 pr-3 text-slate-400 text-xs' colspan='2'>Not fetched: the target would see "
+            f"this request. Tick <em>Fetch headers</em> to include them.{fetch_now}</td></tr>"
         )
     if not headers_rows:
         headers_rows = "<tr><td class='py-1 pr-3' colspan='2'>No headers</td></tr>"
@@ -1040,7 +1052,7 @@ def _render_login(error: str = "") -> str:
     err_html = f"<p class='text-red-400 mt-3 text-sm'>{html.escape(error)}</p>" if error else ""
     return f"""<!doctype html><html>
 <head><meta charset='utf-8'/><meta name='viewport' content='width=device-width,initial-scale=1'/>
-<title>StealthOps — Sign In</title><script src='{TAILWIND_CDN}'></script></head>
+<title>StealthOps — Sign In</title>{STYLESHEET_TAG}</head>
 <body class='bg-slate-950 text-slate-100 min-h-screen flex items-center justify-center'>
 <div class='w-full max-w-sm p-8 bg-slate-800/70 rounded-xl shadow-xl'>
   <h1 class='text-2xl font-bold mb-6'>StealthOps</h1>
@@ -1109,6 +1121,7 @@ def render_page(
     username: str = "",
     enrichment_mgr: "EnrichmentManager | None" = None,
     passive_only: bool | None = None,
+    fetch_headers: bool | None = None,
 ) -> str:
     server_mode, training_mode, tor_engine, enrichment_manager, web_state, get_tor_ok = (
         ctx.server_mode, ctx.training_mode, ctx.tor_engine, ctx.enrichment_manager, ctx.web_state, ctx.get_tor_ok
@@ -1116,6 +1129,8 @@ def render_page(
     route_mode = normalize_route_mode(route_mode, "public") or "public"
     if passive_only is None:
         passive_only = bool(web_state.get("passive_only"))
+    if fetch_headers is None:
+        fetch_headers = bool(web_state.get("fetch_headers"))
     stealth_ready = get_tor_ok() if route_mode != "public" else False
     tor_starting = route_mode != "public" and not stealth_ready and tor_engine.is_warming()
     if route_mode == "public":
@@ -1278,6 +1293,16 @@ def render_page(
         "</label>"
     )
 
+    _via = "through Tor" if route_mode != "public" else "directly from this machine"
+    _headers_toggle = (
+        "<label class='flex items-center gap-2 text-sm text-slate-300' title='Requests the target&#39;s web page "
+        "to read its HTTP headers: the one step the target itself sees. Off by default, as in the console.'>"
+        f"<input type='checkbox' name='fetch_headers' value='1' {'checked' if fetch_headers else ''} "
+        "class='rounded bg-slate-900 border-slate-600' /> Fetch headers "
+        f"<span class='text-xs text-slate-500'>(contacts the target, {_via})</span>"
+        "</label>"
+    )
+
     # Download link — always visible
     _download_nav = (
         "<a href='/download' class='text-slate-400 hover:text-slate-100 text-sm leading-none' "
@@ -1318,7 +1343,7 @@ def render_page(
   <meta charset='utf-8' />
   <meta name='viewport' content='width=device-width, initial-scale=1' />
   <title>StealthOps</title>
-  <script src='{TAILWIND_CDN}'></script>
+  {STYLESHEET_TAG}
 </head>
 <body class='bg-slate-950 text-slate-100 min-h-screen'>
   <main class='max-w-6xl mx-auto p-6'>
@@ -1345,6 +1370,7 @@ def render_page(
         </div>
         {provider_strip}
         {_form_route}
+        {_headers_toggle}
         {_passive_toggle}
         <div class='flex gap-3'>
           <button class='px-4 py-2 rounded-lg font-semibold text-white {run_button_class}'>{html.escape(run_button_label)}</button>
@@ -1472,7 +1498,7 @@ def render_page(
       async function retryHeaders(btn) {{
         const jobId = btn.getAttribute('data-headers-retry');
         btn.disabled = true;
-        btn.textContent = 'Retrying...';
+        btn.textContent = 'Fetching...';
         try {{
           const res = await fetch(`/query/headers/${{jobId}}`, {{ method: 'POST', headers: {{ 'X-CSRF-Token': (document.querySelector('meta[name=csrf-token]') || {{}}).content || '' }} }});
           const data = await res.json();
@@ -1740,7 +1766,7 @@ def _render_settings_page(
 
     return f"""<!doctype html><html>
 <head><meta charset='utf-8'/><meta name='viewport' content='width=device-width,initial-scale=1'/>
-<title>StealthOps — Settings</title><script src='{TAILWIND_CDN}'></script></head>
+<title>StealthOps — Settings</title>{STYLESHEET_TAG}</head>
 <body class='bg-slate-950 text-slate-100 min-h-screen'>
 <main class='max-w-4xl mx-auto p-6'>
   <header class='flex items-center justify-between mb-8'>

@@ -6,7 +6,7 @@ import asyncio
 import time
 from urllib.parse import urlencode
 
-from helpers import app_page
+from helpers import _run_endpoint, app_page
 
 
 def _call(app, path: str, method: str = "POST", form: dict | None = None):  # noqa: ANN001
@@ -24,7 +24,7 @@ def _call(app, path: str, method: str = "POST", form: dict | None = None):  # no
              "headers": [(b"content-type", b"application/x-www-form-urlencoded")]}
     request = Request(scope, receive)
     kwargs = {k: v for k, v in (form or {}).items() if k in ("target", "route_mode") and not isinstance(v, list)}
-    return asyncio.run(route.endpoint(request, **kwargs))
+    return _run_endpoint(route.endpoint(request, **kwargs))
 
 
 class TestWebPassive:
@@ -47,7 +47,7 @@ class TestWebPassive:
         job_id = json.loads(resp.body)["job_id"]
         route = next(r for r in app.routes if getattr(r, "path", "") == "/query/status/{job_id}")
         for _ in range(200):
-            status = json.loads(asyncio.run(route.endpoint(job_id)).body)
+            status = json.loads(_run_endpoint(route.endpoint(job_id)).body)
             if status.get("done"):
                 break
             time.sleep(0.01)
@@ -76,7 +76,7 @@ def _run_job(app, form: dict) -> tuple[str, dict]:  # noqa: ANN001
     job_id = json.loads(_call(app, "/query/start", form=form).body)["job_id"]
     route = next(r for r in app.routes if getattr(r, "path", "") == "/query/status/{job_id}")
     for _ in range(300):
-        status = json.loads(asyncio.run(route.endpoint(job_id)).body)
+        status = json.loads(_run_endpoint(route.endpoint(job_id)).body)
         if status.get("done"):
             return job_id, status
         time.sleep(0.01)
@@ -148,9 +148,9 @@ class TestAsnAndLinks:
         route = next(r for r in app.routes if getattr(r, "path", "") == "/query/headers/{job_id}")
         scope = {"type": "http", "method": "POST", "path": "/", "query_string": b"", "client": ("127.0.0.1", 1),
                  "headers": []}
-        out = json.loads(asyncio.run(route.endpoint(job_id, Request(scope))).body)
+        out = json.loads(_run_endpoint(route.endpoint(job_id, Request(scope))).body)
         assert out["ok"] and fetched == ["public"] and "nginx" in out["html"] and "data-headers-retry" not in out["html"]
-        missing = asyncio.run(route.endpoint("nope", Request(scope)))
+        missing = _run_endpoint(route.endpoint("nope", Request(scope)))
         assert missing.status_code == 404
 
 
@@ -189,7 +189,7 @@ class TestFileHashQuery:
         job_id = json.loads(resp.body)["job_id"]
         route = next(r for r in app.routes if getattr(r, "path", "") == "/query/status/{job_id}")
         for _ in range(200):
-            status = json.loads(asyncio.run(route.endpoint(job_id)).body)
+            status = json.loads(_run_endpoint(route.endpoint(job_id)).body)
             if status.get("done"):
                 break
             time.sleep(0.01)

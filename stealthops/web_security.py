@@ -31,6 +31,19 @@ UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 TOKEN_FIELD = "csrf_token"
 TOKEN_HEADER = "x-csrf-token"
+# Every response.  Inline scripts and onclick handlers are part of the pages, hence
+# 'unsafe-inline'; everything else stays on this origin: no outside scripts, styles, fonts,
+# connections, frames or form targets.  no-referrer: a click on a provider link never tells
+# that site the dashboard's address or the query in it.
+SECURITY_HEADERS = [
+    (b"content-security-policy",
+     b"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+     b"img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; "
+     b"form-action 'self'; frame-ancestors 'none'"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+]
 _FORM_TAG_RE = re.compile(r"<form\b[^>]*\bmethod\s*=\s*['\"]?post['\"]?[^>]*>", re.I)
 _MULTIPART_FIELD_RE = re.compile(
     rb'content-disposition:\s*form-data;\s*name="' + TOKEN_FIELD.encode() + rb'"\r\n\r\n([^\r\n]*)', re.I)
@@ -168,12 +181,60 @@ class CsrfGuard:
         return ""
 
 
+class LoginThrottle:
+    """Back-off for failed logins, per client IP and per username (both count: one guesses
+    many passwords, the other spreads guesses over many addresses).  After `free` failures in
+    `window` seconds each further failure doubles the wait, from `base` up to `cap` seconds.
+    A success clears the username and the IP."""
+
+    def __init__(self, free: int = 5, base: float = 30.0, cap: float = 900.0, window: float = 900.0,
+                 clock: Callable[[], float] | None = None) -> None:
+        import threading
+        import time
+        self.free, self.base, self.cap, self.window = free, base, cap, window
+        self._clock = clock or time.time
+        self._lock = threading.Lock()
+        self._fails: dict[str, list[float]] = {}
+
+    def _keys(self, ip: str, username: str) -> list[str]:
+        name = (username or "").strip().lower()
+        return [f"ip:{ip}"] + ([f"user:{name}"] if name else [])
+
+    def _wait_for(self, key: str, now: float) -> float:
+        fails = [t for t in self._fails.get(key, []) if t > now - self.window]
+        self._fails[key] = fails
+        if len(fails) < self.free:
+            return 0.0
+        delay = min(self.cap, self.base * 2 ** (len(fails) - self.free))
+        return max(0.0, fails[-1] + delay - now)
+
+    def wait_seconds(self, ip: str, username: str) -> float:
+        """Seconds until a login may be tried; 0 = now."""
+        with self._lock:
+            now = self._clock()
+            return max(self._wait_for(k, now) for k in self._keys(ip, username))
+
+    def failed(self, ip: str, username: str) -> None:
+        with self._lock:
+            now = self._clock()
+            for key in self._keys(ip, username):
+                self._fails.setdefault(key, []).append(now)
+
+    def succeeded(self, ip: str, username: str) -> None:
+        with self._lock:
+            for key in self._keys(ip, username):
+                self._fails.pop(key, None)
+
+
 def _token_writer(send: Callable, token: str) -> Callable:
     """Buffer text/html responses and write the token into them (fixing Content-Length)."""
     state: dict[str, Any] = {"html": False, "start": None, "chunks": []}
 
     async def wrapped(message: dict) -> None:
         if message["type"] == "http.response.start":
+            present = {k.lower() for k, _ in message.get("headers", [])}
+            message = dict(message, headers=list(message.get("headers", []))
+                           + [(k, v) for k, v in SECURITY_HEADERS if k not in present])
             ctype = next((v for k, v in message.get("headers", []) if k.lower() == b"content-type"), b"")
             if b"text/html" in ctype.lower():
                 state["html"], state["start"] = True, message
@@ -201,5 +262,5 @@ async def _plain(send: Callable, status: int, text: str) -> None:
     body = text.encode("utf-8")
     await send({"type": "http.response.start", "status": status,
                 "headers": [(b"content-type", b"text/plain; charset=utf-8"),
-                            (b"content-length", str(len(body)).encode())]})
+                            (b"content-length", str(len(body)).encode())] + SECURITY_HEADERS})
     await send({"type": "http.response.body", "body": body, "more_body": False})

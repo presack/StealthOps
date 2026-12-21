@@ -72,5 +72,12 @@ def app_page(app) -> str:  # noqa: ANN001
              "headers": []}
     params = inspect.signature(route.endpoint).parameters
     kwargs = {"request": Request(scope)} if "request" in params else {}
-    resp = asyncio.run(route.endpoint(**kwargs))
+    resp = _run_endpoint(route.endpoint(**kwargs))
     return resp.body.decode() if hasattr(resp, "body") else str(resp)
+
+
+def _run_endpoint(result):  # noqa: ANN001, ANN202
+    """Call result of a route endpoint: async handlers return a coroutine, plain ones the response."""
+    import asyncio
+    import inspect
+    return asyncio.run(result) if inspect.isawaitable(result) else result

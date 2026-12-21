@@ -196,3 +196,79 @@ class TestKeysNeverSentBack:
         remote = TestClient(web_ui.build_app(host="0.0.0.0", allow_remote_personal=True),
                             base_url="http://192.0.2.10:5000").get("/settings").text
         assert "synthetic-key-5432" not in remote and "••••5432" in remote
+
+
+class TestLoginThrottle:
+    def test_backoff_per_ip_and_user(self) -> None:
+        now = [1000.0]
+        t = web_security.LoginThrottle(free=3, base=10, cap=60, window=600, clock=lambda: now[0])
+        for _ in range(3):
+            assert t.wait_seconds("192.0.2.1", "alice") == 0
+            t.failed("192.0.2.1", "alice")
+        assert t.wait_seconds("192.0.2.1", "alice") == 10
+        assert t.wait_seconds("198.51.100.7", "alice") == 10   # same user from elsewhere
+        assert t.wait_seconds("192.0.2.1", "bob") == 10        # same IP, other user
+        assert t.wait_seconds("198.51.100.7", "bob") == 0
+        now[0] += 11
+        t.failed("192.0.2.1", "alice")
+        assert t.wait_seconds("192.0.2.1", "alice") == 20      # doubles
+        for _ in range(5):
+            t.failed("192.0.2.1", "alice")
+        assert t.wait_seconds("192.0.2.1", "alice") == 60      # capped
+        t.succeeded("192.0.2.1", "alice")
+        assert t.wait_seconds("192.0.2.1", "alice") == 0
+
+    def test_server_login_throttled(self, netjail, isolated_env, monkeypatch, tmp_path) -> None:  # noqa: ANN001
+        from cryptography.fernet import Fernet
+        from stealthops import auth, web_ui
+        monkeypatch.setenv("SERVER_MODE", "1")
+        monkeypatch.setenv("FERNET_KEY", Fernet.generate_key().decode())
+        monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
+        auth.create_user("tester", "pw-123456789")
+        client = TestClient(web_ui.build_app(), base_url="https://srv.example")
+        token = re.search(r"name='csrf_token' value='(\w+)'", client.get("/login").text).group(1)
+        codes = [client.post("/login", data={"username": "tester", "password": "wrong", "csrf_token": token},
+                             follow_redirects=False).status_code for _ in range(6)]
+        assert codes[:5] == [401] * 5 and codes[5] == 429
+        right = client.post("/login", data={"username": "tester", "password": "pw-123456789", "csrf_token": token},
+                            follow_redirects=False)
+        assert right.status_code == 429  # even the right password waits out the back-off
+
+
+class TestFetchHeadersDefault:
+    def _staged(self, monkeypatch, seen):  # noqa: ANN001, ANN202
+        from stealthops.core_ops import StealthQueryEngine
+
+        def fake_staged(self, target, on_update=None, include_headers=True):  # noqa: ANN001, ANN202
+            seen.append(include_headers)
+            headers = {"url": target, "headers": {"Server": "x"}} if include_headers else {"url": target, "skipped": True}
+            return {"address": {"query": target}, "headers": headers}
+        monkeypatch.setattr(StealthQueryEngine, "run_all_staged", fake_staged)
+
+    def _run(self, app, client, token, extra):  # noqa: ANN001, ANN202
+        import json
+        import time
+        from stealthops import web_ui
+        web_ui.internet_available = lambda timeout=1.0: True
+        job = client.post("/query/start", data={"target": "evil-target.example", "csrf_token": token, **extra}).json()
+        for _ in range(200):
+            status = client.get(f"/query/status/{job['job_id']}").json()
+            if status.get("done"):
+                return status
+            time.sleep(0.01)
+        raise AssertionError(json.dumps(status)[:200])
+
+    def test_off_by_default_and_sticky(self, app, monkeypatch) -> None:  # noqa: ANN001
+        from stealthops import web_ui
+        monkeypatch.setattr(web_ui, "internet_available", lambda timeout=1.0: True)
+        seen: list[bool] = []
+        self._staged(monkeypatch, seen)
+        client = _client(app)
+        token = _token(client)
+        assert "name='fetch_headers' value='1' " in client.get("/").text  # unchecked
+        status = self._run(app, client, token, {})
+        assert seen == [False] and "Not fetched: the target would see" in status["html"]
+        assert "Fetch now" in status["html"]
+        self._run(app, client, token, {"fetch_headers": "1"})
+        assert seen == [False, True]  # the cached result without headers didn't answer it
+        assert "name='fetch_headers' value='1' checked" in client.get("/").text

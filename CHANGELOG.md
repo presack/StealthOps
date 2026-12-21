@@ -15,6 +15,13 @@ Release notes per version, newest first. Binaries and checksums are on the [rele
 - Rate limiting behind the container's nginx sees each client again: `FORWARDED_ALLOW_IPS` sets who may send `X-Forwarded-For` (the image sets `*`; outside a container the default stays 127.0.0.1). Before, every user shared one bucket because nginx reaches the container from the Docker bridge, not 127.0.0.1.
 - `update` and both installers fail closed: no `checksums.txt`, no SHA-256 line for exactly that binary, or a mismatch means nothing is installed (they used to warn and install anyway). `install.sh` matches the asset name exactly and refuses when neither `sha256sum` nor `shasum` exists.
 - `keys.env` is written owner-only (folder 0700, file 0600 on Linux / macOS), atomically and as UTF-8. A failed write is reported instead of ignored, and a failed read never leads to a rewrite (it used to look like an empty file, so the next `set-key` could drop every other key). Cloud ranges, reference lists and evidence blobs use a temp file per process and thread, so two refreshes can't collide.
+- Web dashboard: no third-party requests. The pages used Tailwind's Play CDN (a request to cdn.tailwindcss.com on every page view, and an outside script on a page that holds API keys); they now load a prebuilt stylesheet from the dashboard itself (`scripts/build_css.py` rebuilds it). Every response carries a Content-Security-Policy (only this origin), `Referrer-Policy: no-referrer` (provider sites you click through to never see the dashboard's address), `nosniff` and `frame-ancestors 'none'`.
+- Server mode: failed sign-ins back off per client IP and per username (after 5 failures each further one doubles the wait, up to 15 minutes); the session cookie is `Secure` over HTTPS.
+
+### Changed
+
+- Web dashboard: a **Fetch headers** checkbox, off by default and remembered like Passive only. Header fetching is the one step the target sees, and the dashboard used to do it on every lookup while the console and CLI leave it off. Results without headers offer a **Fetch now** button.
+- Web dashboard: slow work (lookups, Tor start-up, key saves) no longer blocks the server, so status polling and other pages stay responsive while a query runs.
 
 ## v1.1.72
 
