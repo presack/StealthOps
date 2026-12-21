@@ -24,6 +24,9 @@ Release notes per version, newest first. Binaries and checksums are on the [rele
 - Web dashboard: slow work (lookups, Tor start-up, key saves) no longer blocks the server, so status polling and other pages stay responsive while a query runs.
 - Server mode keeps `auth.db` next to `keys.env` like the cache and case store (`AUTH_DB_PATH` still overrides; an existing `cache/auth.db` in the working folder keeps being used).
 
+- CLI: a file hash as the target runs the file lookup (every malware source with a key, as in the console and dashboard) instead of DNS and WHOIS for a name that doesn't exist.
+- One tagline in `--help`, the console banner and the dashboard; `--help` names ASN and file-hash targets, says that `--headers` contacts the target, and lists `--allow-scans` for the MCP server. Console `help` has a Malware group and wraps long lines; README marks its console list as a selection and adds the missing commands; README and SECURITY.md describe exactly what reaches a target (header fetch, active tools, Shodan scans) and what counts as a security issue in hosted deployments.
+
 ### Development
 
 - Tests run on GitHub Actions (Ubuntu and Windows, Python 3.12 and 3.13) on every push, and the PyPI upload waits for them. A session-wide guard refuses and reports any non-loopback connection from any thread: a background cloud-ranges refresh and the release check used to escape the per-test jail. Tests no longer write the update-check state into the user profile, and pass when run as root.

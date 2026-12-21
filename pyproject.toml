@@ -12,9 +12,16 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12"
 keywords = ["osint", "threat-intelligence", "incident-response", "dns", "whois", "rdap", "tor", "mcp", "infrastructure"]
 classifiers = [
+    "Development Status :: 4 - Beta",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Environment :: Console",
+    "Environment :: Web Environment",
     "Intended Audience :: Information Technology",
+    "Intended Audience :: System Administrators",
     "Topic :: Security",
     "Topic :: Internet :: Name Service (DNS)",
 ]

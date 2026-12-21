@@ -286,3 +286,14 @@ class TestAuthDbLocation:
         assert auth._db_path() == auth._LEGACY_DB  # an existing pre-1.1.73 database keeps working
         monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "x.db"))
         assert auth._db_path() == str(tmp_path / "x.db")
+
+
+def test_cli_hash_goes_to_file_lookup(isolated_env, monkeypatch, capsys) -> None:  # noqa: ANN001
+    from stealthops import cli
+    from stealthops.service import StealthService
+    seen: list[str] = []
+    monkeypatch.setattr(StealthService, "file_lookup",
+                        lambda self, h, fresh=False: seen.append(h) or {"ok": True, "tool": "file_lookup", "results": {}})
+    monkeypatch.setattr(cli, "StealthQueryEngine", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no DNS")))
+    monkeypatch.setattr("sys.argv", ["stealthops", "a" * 64, "--json"])
+    assert cli.main() == 0 and seen == ["a" * 64]

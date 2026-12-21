@@ -1350,7 +1350,7 @@ def render_page(
     <header class='flex items-center justify-between mb-8'>
       <div>
         <h1 class='text-3xl font-bold tracking-tight'>StealthOps</h1>
-        <p class='text-slate-400 text-xs mt-1'>Privacy-centric network intelligence</p>
+        <p class='text-slate-400 text-xs mt-1'>Privacy-first infrastructure investigation</p>
       </div>
       <div class='flex items-center gap-3'>
         {_hdr_badge}

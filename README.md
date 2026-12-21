@@ -110,11 +110,13 @@ claude
 > I want to investigate example.com
 ```
 
-On the first run Claude checks that the StealthOps MCP server is connected (if not, it offers `claude mcp add -s user stealthops -- stealthops mcp --allow-active`, or use the console's `mcp setup`), reports the version, Tor status and which provider keys are set, and tells you once which missing keys would help most and where to get them. Start with the free ones: **VirusTotal** (detections, relations, historical WHOIS), **urlscan.io** (past page scans, page hashes, trackers) and **abuse.ch** (ThreatFox, URLhaus, MalwareBazaar). Much still works with no key at all: DNS, RDAP, certificate transparency, RIPEstat, Spamhaus DROP, PeeringDB, Wayback, Mnemonic passive DNS, Tor relay checks, tenant discovery and cloud hosting attribution.
+On the first run Claude checks that the StealthOps MCP server is connected (if not, it offers `claude mcp add -s user stealthops -- stealthops mcp`, or use the console's `mcp setup`), reports the version, Tor status and which provider keys are set, and tells you once which missing keys would help most and where to get them. Start with the free ones: **VirusTotal** (detections, relations, historical WHOIS), **urlscan.io** (past page scans, page hashes, trackers) and **abuse.ch** (ThreatFox, URLhaus, MalwareBazaar). Much still works with no key at all: DNS, RDAP, certificate transparency, RIPEstat, Spamhaus DROP, PeeringDB, Wayback, Mnemonic passive DNS, Tor relay checks, tenant discovery and cloud hosting attribution.
 
 **Keys never go into the chat.** Set them yourself in a terminal with `stealthops --configure-keys` or `stealthops --set-key <provider> <key>`; the MCP server picks them up on the next call, no restart needed.
 
-`new-case` writes the template that ships with your installed version, so it matches the tools you have; it never replaces an existing `CLAUDE.md` unless you pass `--force` (`--name` sets the case name, `--print` just prints the template). The same file is attached to every [release](https://github.com/presack/StealthOps/releases/latest) and lives in the repo at [`stealthops/resources/investigation/CLAUDE.md`](stealthops/resources/investigation/CLAUDE.md):
+That registration is passive: every tool asks third-party sources only. Add `--allow-active` when you want Claude to be able to fetch a page or asset from the target itself (always through Tor, and the template has Claude ask you first); `--allow-downloads` and `--allow-scans` enable VirusTotal sample downloads and Shodan on-demand scans.
+
+`new-case` writes the template that ships with your installed version, so it matches the tools you have; it never replaces an existing `CLAUDE.md` unless you pass `--force` (`--name` sets the case name, `--print` just prints the template). The same file is attached to every [release](https://github.com/presack/StealthOps/releases/latest) and lives in the repo at [`stealthops/resources/investigation/CLAUDE.md`](https://github.com/presack/StealthOps/blob/main/stealthops/resources/investigation/CLAUDE.md):
 
 ```powershell
 irm https://github.com/presack/StealthOps/releases/latest/download/CLAUDE.md -OutFile CLAUDE.md
@@ -142,7 +144,7 @@ stealthops --console
 
 The prompt shows the routing mode, color-coded like the banner: `stealthops[stealth]>`, `stealthops[strict+passive]>` with passive-only on, `stealthops[public|my-case]>` with a case open. The banner's "If Tor Fails" line says what happens to Tor-routed steps when Tor is down in the current mode (see `block on|off` below); "Target Contact" says what the target can see right now: live DNS only, live DNS plus a header fetch (`headers on`), or nothing (`passive on`, which also overrides `headers on`).
 
-Key commands:
+Key commands (a selection: `help` in the console lists every command and option):
 
 ```
 # Query
@@ -162,6 +164,7 @@ job <id>                       progress / results of a sweep or batch job still 
 vtfile <hash> [behaviour|full] VirusTotal file report (also `vt <hash>`); behaviour = sandbox activity + remote-access config, full = per-sandbox reports too
 vtdl <hash>                   download a sample from VirusTotal to the evidence folder
                               (asks first; needs a key with download privileges)
+mb / ha / tg <hash>           one source's report: MalwareBazaar (+ YARAify), Hybrid Analysis, Triage
 
 # Pivots (passive, third-party only; provider budgets apply)
 reverse ns <ns1> [ns2]        domains on a nameserver (two = intersection); also mx, whois
@@ -216,6 +219,7 @@ bulk                          paste mode — type indicators, blank line to subm
 # Keys
 set-key                       interactive API key setup wizard
 set-key virustotal <key>      set a key directly
+delete-key <provider>         remove a key from keys.env (an environment variable takes over, if set)
 
 # Routing
 mode stealth                  target contact (headers) via Tor, rest direct (default)
@@ -224,6 +228,9 @@ mode public                   everything direct
 headers on                    fetch HTTP headers (contacts the target; via Tor in stealth/strict)
 headers                       show headers for the last target (fetched in the background)
 passive on                    third-party sources only: no live DNS, PTR or headers (see below)
+block on|off                  when Tor is down: on = Tor-routed steps fail, off = strict-mode DNS/RDAP/tenant
+                              go direct with a warning ('mode strict' turns it on); headers never go direct
+tor install / tor status      install or update the managed Tor runtime / check the circuit
 tor new                       new Tor circuits (normally a new exit) for this console only; prints old -> new exit
 tor new all                   Tor NEWNYM: new circuits for every program using this Tor (~10 s between calls)
 
@@ -237,6 +244,7 @@ status  (or Enter)            route mode, Tor proxy and exit IP, provider readin
 clear   (or Ctrl-L)           clear the screen (Ctrl-L works in Windows consoles too)
 web                           launch web server in background
 mcp [setup|test|remove]       MCP server for Claude: registration and flags, guided setup, self-test
+version / update              show the version / update to the latest release (binaries)
 ```
 
 ---
@@ -298,7 +306,7 @@ stealthops --update
 stealthops --web
 ```
 
-Opens at `http://127.0.0.1:5000`. Enrichment defaults to **All applicable providers** (every provider with a key that supports the indicator: IP, domain, URL or ASN); untick it to choose providers. The free providers (crt.sh, ipinfo, PeeringDB, RIPEstat, Spamhaus, Tor relays, Wayback) run on every query either way. ASN queries show the RDAP autnum record; an MD5 / SHA-1 / SHA-256 file hash shows every malware source with a key side by side (as `file_lookup` in the console), with the full report under a fold (personal and training modes: SERVER_MODE users have their own keys, so hashes are refused there); a failed header fetch has a **Retry** link; provider report pages (urlscan results, VirusTotal, crt.sh certificates, ...) are links, while URLs that are themselves indicators are never made clickable. Switch between Public / Stealth / Strict routing, tick **Passive only** to keep every request off target-controlled infrastructure, and download PDF reports — all from the browser. Results show the same Context panel as the console. Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
+Opens at `http://127.0.0.1:5000`. Enrichment defaults to **All applicable providers** (every provider with a key that supports the indicator: IP, domain, URL or ASN); untick it to choose providers. The free providers (crt.sh, ipinfo, PeeringDB, RIPEstat, Spamhaus, Tor relays, Wayback) run on every query either way. ASN queries show the RDAP autnum record; an MD5 / SHA-1 / SHA-256 file hash shows every malware source with a key side by side (as `file_lookup` in the console), with the full report under a fold (personal and training modes: SERVER_MODE users have their own keys, so hashes are refused there); a failed header fetch has a **Retry** link; provider report pages (urlscan results, VirusTotal, crt.sh certificates, ...) are links, while URLs that are themselves indicators are never made clickable. Header fetching, the one step the target itself sees, is off unless you tick **Fetch headers** (as in the console; results without headers have a **Fetch now** button). Switch between Public / Stealth / Strict routing, tick **Passive only** to keep every request off target-controlled infrastructure, and download PDF reports — all from the browser. Results show the same Context panel as the console. Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
 
 ![Web dashboard home](https://raw.githubusercontent.com/presack/StealthOps/main/assets/screenshot-web.png)
 
@@ -646,7 +654,7 @@ bash deploy/azure.sh <resource-group> [location] [app-name] [env-name]
 
 ## Build from source
 
-Requires Python 3.12:
+Requires Python 3.12 or later:
 
 ```powershell
 py -3.12 -m venv .venv
@@ -663,7 +671,7 @@ bash ./scripts/build-linux.sh    # Linux binary → dist/linux/stealthops (run i
 .\scripts\release.ps1 v1.2.3     # Stamp version, build both, publish GitHub release
 ```
 
-Tests: `pip install -e ".[dev]"` then `python -m pytest tests` (no network: every test runs in a jail that blocks real connections). README screenshots: `python scripts/screenshots.py` (see its docstring).
+Tests: `pip install -e ".[dev]"` then `python -m pytest tests` (no network: every test runs in a jail, and a session-wide guard fails the run if anything, from any thread, tries a real connection; CI runs them on Ubuntu and Windows, Python 3.12 and 3.13). README screenshots: `python scripts/screenshots.py` (see its docstring).
 
 ---
 
@@ -673,7 +681,7 @@ Release notes are in [CHANGELOG.md](https://github.com/presack/StealthOps/blob/m
 
 ## Intended use
 
-StealthOps is built for defensive investigation: threat intelligence, incident response, abuse and fraud investigation, research and teaching. Passive lookups ask third-party sources only; the tools that contact a target (header fetch, `active_fetch`, Shodan on-demand scans) are opt-in and go through Tor, and nothing here scans, exploits or authenticates to anything. Respect each provider's terms of service (some free tiers are for a single named user) and the law where you work. StealthOps is provided as is, without warranty (see [LICENSE](https://github.com/presack/StealthOps/blob/main/LICENSE)); you are responsible for how you use it. Security issues: see [SECURITY.md](https://github.com/presack/StealthOps/blob/main/SECURITY.md).
+StealthOps is built for defensive investigation: threat intelligence, incident response, abuse and fraud investigation, research and teaching. Passive lookups ask third-party sources only. Everything that reaches the target is opt-in: the header fetch (console `headers on`, CLI `--headers`, the dashboard's **Fetch headers**) and the MCP `active_fetch` / `asset_hash` tools go through Tor in stealth and strict mode (directly in public mode), and a Shodan on-demand scan (`shodan scan`, MCP `--allow-scans`) asks Shodan to scan the target from Shodan's own network. StealthOps itself never port-scans, exploits or authenticates to anything. Respect each provider's terms of service (some free tiers are for a single named user) and the law where you work. StealthOps is provided as is, without warranty (see [LICENSE](https://github.com/presack/StealthOps/blob/main/LICENSE)); you are responsible for how you use it. Security issues: see [SECURITY.md](https://github.com/presack/StealthOps/blob/main/SECURITY.md).
 
 ## License
 

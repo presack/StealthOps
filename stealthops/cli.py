@@ -23,15 +23,16 @@ _TRAINING_MODE = bool(os.environ.get("TRAINING_MODE"))
 
 def parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = argparse.ArgumentParser(
-        description="StealthOps - privacy-hardened reconnaissance utility",
+        description=("StealthOps - privacy-first infrastructure-investigation workbench for threat intel and "
+                     "incident response"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=("MCP server (for AI assistants such as Claude Code):\n"
-                "  stealthops mcp [--allow-active] [--allow-downloads] [--mode public|stealth|strict]\n"
+                "  stealthops mcp [--allow-active] [--allow-downloads] [--allow-scans] [--mode public|stealth|strict]\n"
                 "  run 'stealthops mcp --help' for details\n\n"
                 "Investigation folder for Claude Code (writes a CLAUDE.md with setup, keys and methodology):\n"
                 "  stealthops new-case <folder> [--name NAME] [--force]"))
     parser.add_argument("--version", action="version", version=f"StealthOps {__version__}")
-    parser.add_argument("target", nargs="?", help="Domain, URL, or IP to query")
+    parser.add_argument("target", nargs="?", help="Domain, URL, IP, ASN (AS64500) or file hash to query")
     parser.add_argument("--query", metavar="TARGET",
                         help="Named alternative to the positional target (useful in scripts)")
 
@@ -43,7 +44,8 @@ def parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
 
     query_grp = parser.add_argument_group("query options")
     query_grp.add_argument("--json", action="store_true", help="Output raw JSON instead of a formatted report")
-    query_grp.add_argument("--headers", action="store_true", help="Include HTTP header inspection")
+    query_grp.add_argument("--headers", action="store_true", help="Fetch the target's HTTP headers. This contacts the target: through Tor in stealth/strict, "
+                                "directly in public mode")
     query_grp.add_argument("--enrich", default="off", metavar="PROVIDERS",
                            help="Enrichment providers: off, all, or comma-separated list (e.g. virustotal,spur)")
     query_grp.add_argument("--enrich-only", action="store_true",
@@ -198,11 +200,32 @@ def run_bulk(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_file_hash(text: str) -> bool:
+    return len(text) in (32, 40, 64) and all(c in "0123456789abcdefABCDEF" for c in text)
+
+
+def _run_file_lookup(args: argparse.Namespace, file_hash: str) -> int:
+    """A file hash as the target: every malware source with a key (as the console and web do),
+    never DNS / WHOIS for it.  Third-party APIs only, so no Tor needed."""
+    import json as _json
+    from stealthops.formatter import format_envelope
+    from stealthops.service import StealthService
+    svc = StealthService(route_mode=args.mode or DEFAULT_ROUTE_MODE, max_result_bytes=None)
+    env = svc.file_lookup(file_hash, fresh=bool(args.no_cache))
+    if args.json:
+        print(_json.dumps(env, indent=2, default=str))
+    else:
+        print(format_envelope(env, use_color=color_enabled(args.no_color)))
+    return 0 if env.get("ok", True) else 1
+
+
 def run_cli(args: argparse.Namespace) -> int:
     target = args.query or args.target
     if not target:
         return 1
     target = refang(target)
+    if _is_file_hash(target.strip()):
+        return _run_file_lookup(args, target.strip())
 
     route_mode = args.mode or DEFAULT_ROUTE_MODE
     args.block_non_tor = default_block_non_tor(route_mode, args.block_non_tor)

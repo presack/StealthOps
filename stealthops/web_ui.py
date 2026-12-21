@@ -1136,7 +1136,7 @@ def build_app(
     <a href='/' class='text-slate-400 hover:text-slate-200 text-sm'>&#8592; Back</a>
   </div>
   <h1 class='text-3xl font-bold mb-1'>Install StealthOps</h1>
-  <p class='text-slate-400 text-sm mb-8'>Privacy-hardened OSINT &amp; reconnaissance utility</p>
+  <p class='text-slate-400 text-sm mb-8'>Privacy-first infrastructure-investigation workbench</p>
   {primary_block}
   <p class='text-xs text-slate-500 mb-6'>Opens a new terminal and run: <code class='text-slate-300'>stealthops --console</code></p>
   <hr class='border-slate-800 mb-6'/>

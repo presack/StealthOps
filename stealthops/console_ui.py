@@ -27,7 +27,7 @@ def render_console_banner(
     headers: bool = False,
     enrichment: Any = None,
 ) -> str:
-    title = _c(use_color, f"[ PRIVACY-CENTRIC NETWORK INTELLIGENCE ]  v{__version__}", "92")
+    title = _c(use_color, f"[ PRIVACY-FIRST INFRASTRUCTURE INVESTIGATION ]  v{__version__}", "92")
     rule = _c(use_color, "  _____________________________________________________________", "90")
     art_lines = [
         "  ____  _             _ _   _      ___               ",
