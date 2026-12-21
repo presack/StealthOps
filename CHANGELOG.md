@@ -2,7 +2,7 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
-## Unreleased
+## v1.1.71
 
 - README: a graphic of the services StealthOps works with (each company's own icon where its rules allow, names otherwise), built from the provider list by `scripts/integrations_graphic.py`; icon sources and the reasons for name-only entries in `assets/logos/SOURCES.md`.
 - **PyPI:** `pipx install stealthops` (or `uvx stealthops mcp` for the MCP server); each GitHub release is published to PyPI by a GitHub Actions workflow with trusted publishing.
