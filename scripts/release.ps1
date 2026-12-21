@@ -167,7 +167,7 @@ $LinuxInstallLine
 **Install (any platform with Python 3.12+)**
 
 ``````bash
-pipx install git+https://github.com/presack/StealthOps
+pipx install stealthops
 ``````
 
 **Downloads**

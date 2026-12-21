@@ -48,13 +48,13 @@ curl -fsSL https://github.com/presack/StealthOps/releases/latest/download/instal
 
 Installs to `~/.local/bin/`, SHA256-verified.
 
-**Any platform with Python 3.12+** ([pipx](https://pipx.pypa.io/)):
+**Any platform with Python 3.12+** ([PyPI](https://pypi.org/project/stealthops/), with [pipx](https://pipx.pypa.io/)):
 
 ```bash
-pipx install git+https://github.com/presack/StealthOps
+pipx install stealthops
 ```
 
-Upgrade with `pipx upgrade stealthops`. macOS is untested; StealthOps downloads its own Tor on Windows and Linux, and otherwise finds a Tor on PATH (for example `brew install tor`).
+Upgrade with `pipx upgrade stealthops`. To run only the MCP server without installing, `uvx stealthops mcp` works as the command in an MCP client's configuration. macOS is untested; StealthOps downloads its own Tor on Windows and Linux, and otherwise finds a Tor on PATH (for example `brew install tor`).
 
 After installing, open a new terminal and run:
 

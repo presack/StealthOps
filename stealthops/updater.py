@@ -184,7 +184,7 @@ def do_update(use_color: bool = True) -> str | None:
     if not getattr(sys, "frozen", False):
         if install_kind() == "package":
             print(f"Installed with pip / pipx — upgrade with:  {PIPX_UPGRADE}")
-            print("  (pip: pip install --upgrade git+https://github.com/" + _REPO + ")")
+            print("  (pip: pip install --upgrade stealthops)")
         else:
             print("Source install — git pull, or download the latest release from:")
             print(f"  https://github.com/{_REPO}/releases")
