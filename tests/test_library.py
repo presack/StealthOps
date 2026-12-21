@@ -5,7 +5,6 @@ reading, one cache file for every entry point, the supported import path."""
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from urllib.parse import parse_qs, urlparse
 

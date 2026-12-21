@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import os
 import time
 
@@ -10,7 +9,7 @@ import pytest
 
 from conftest import make_response
 from helpers import TARGET_DOMAIN
-from stealthops import cache, cases, evidence, noise
+from stealthops import cache, noise
 from stealthops.service import _platform_registrable
 
 

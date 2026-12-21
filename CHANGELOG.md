@@ -22,6 +22,12 @@ Release notes per version, newest first. Binaries and checksums are on the [rele
 
 - Web dashboard: a **Fetch headers** checkbox, off by default and remembered like Passive only. Header fetching is the one step the target sees, and the dashboard used to do it on every lookup while the console and CLI leave it off. Results without headers offer a **Fetch now** button.
 - Web dashboard: slow work (lookups, Tor start-up, key saves) no longer blocks the server, so status polling and other pages stay responsive while a query runs.
+- Server mode keeps `auth.db` next to `keys.env` like the cache and case store (`AUTH_DB_PATH` still overrides; an existing `cache/auth.db` in the working folder keeps being used).
+
+### Development
+
+- Tests run on GitHub Actions (Ubuntu and Windows, Python 3.12 and 3.13) on every push, and the PyPI upload waits for them. A session-wide guard refuses and reports any non-loopback connection from any thread: a background cloud-ranges refresh and the release check used to escape the per-test jail. Tests no longer write the update-check state into the user profile, and pass when run as root.
+- pyflakes-clean apart from the deliberate `core_ops` / `service` re-exports.
 
 ## v1.1.72
 

@@ -272,3 +272,17 @@ class TestFetchHeadersDefault:
         self._run(app, client, token, {"fetch_headers": "1"})
         assert seen == [False, True]  # the cached result without headers didn't answer it
         assert "name='fetch_headers' value='1' checked" in client.get("/").text
+
+
+class TestAuthDbLocation:
+    def test_default_next_to_keys(self, isolated_env, monkeypatch, tmp_path) -> None:  # noqa: ANN001
+        from stealthops import auth, keystore
+        monkeypatch.delenv("AUTH_DB_PATH", raising=False)
+        monkeypatch.chdir(tmp_path)
+        assert auth._db_path() == str(keystore._keys_dir() / "auth.db")
+        legacy = tmp_path / "cache" / "auth.db"
+        legacy.parent.mkdir()
+        legacy.write_bytes(b"")
+        assert auth._db_path() == auth._LEGACY_DB  # an existing pre-1.1.73 database keeps working
+        monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "x.db"))
+        assert auth._db_path() == str(tmp_path / "x.db")

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
+
 try:
-    import readline  # noqa: F401  enables arrow-key history for input() on Linux
+    importlib.import_module("readline")  # imported for its side effect: arrow-key history for input() on Linux
     _READLINE = True
 except ImportError:
     _READLINE = False

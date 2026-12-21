@@ -76,7 +76,8 @@ class TestProvidersTable:
         assert "••••bbbb keys.env" in text and FILE_KEY not in text
         assert "••••1234 +1 environment" in text and "second-key" not in text
         assert "GREYNOISE_API_KEY" in text and "opt. IPINFO_API_KEY" in text
-        assert "wins over environment variables" in text and "comma-separated" in text
+        flat = " ".join(text.split())  # the note wraps at the terminal width (a long key path splits phrases)
+        assert "wins over environment variables" in flat and "comma-separated" in flat
         assert "win at startup" not in text
 
 
@@ -91,7 +92,7 @@ class TestWizard:
         monkeypatch.setattr("builtins.input", fake_input)
         keystore.run_setup_wizard()
         out = capsys.readouterr().out
-        assert "wins over environment variables" in out
+        assert "wins over environment variables" in " ".join(out.split())
         assert any("(VIRUSTOTAL_API_KEY;" in p for p in prompts)
         viewdns = next(p for p in prompts if "ViewDNS" in p)
         assert "VIEWDNS_API_KEY" in viewdns and "from the environment" in viewdns

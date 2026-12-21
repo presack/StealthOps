@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from conftest import make_response
 from helpers import TARGET_DOMAIN
-from stealthops import noise
 
 
 CRT_ROWS = [
@@ -80,7 +79,6 @@ def test_ct_email_sans(netjail, svc) -> None:  # noqa: ANN001
 
 class TestCrtshProvider:
     def test_adapter_payload_and_entities(self, netjail) -> None:  # noqa: ANN001
-        from stealthops import entities
         from stealthops.enrichment.providers import crtsh
         netjail.responder = lambda m, url, kw: make_response(url, 200, CRT_ROWS)
         out = crtsh.run(f"https://www.{TARGET_DOMAIN}/login", None)

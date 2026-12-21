@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import socket
 from dataclasses import dataclass
-from typing import Any, TYPE_CHECKING
+from typing import Any
 
 import requests.adapters
-
-if TYPE_CHECKING:  # dnspython is imported lazily (plain-DNS fallback only)
-    import dns.resolver
 
 DOH_TIMEOUT_SECONDS = 8
 DNS_LIFETIME_SECONDS = 5

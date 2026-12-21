@@ -34,33 +34,8 @@ from stealthops.console_cmds import (
     PivotCommandsMixin,
     OutputCommandsMixin,
 )
-from stealthops.console_ui import (  # noqa: F401  (re-exported: tests and callers import from console)
-    _READLINE,
-    render_console_banner,
-    ROUTE_COLORS,
-    tor_fallback_status,
-    console_prompt,
-    render_status_lines,
-    target_contact_status,
-)
-from stealthops.console_parse import (  # noqa: F401  (re-exported: tests and callers import from console)
-    _Exit,
-    _HANDLED,
-    _OFFSET_METHODS,
-    _parse_case_command,
-    _parse_fingerprint,
-    _split_options,
-    CASE_TIERS,
-    FP_KINDS,
-    next_page,
-    parse_pivot_command,
-    parse_shodan_scan,
-    PIVOT_USAGE,
-    shodan_account_line,
-    shodan_scan_prompt_text,
-    SHODAN_SCAN_USAGE,
-    tor_change_text,
-)
+from stealthops.console_ui import _READLINE, console_prompt, render_console_banner
+from stealthops.console_parse import _Exit, _HANDLED
 
 
 def run_web_background(

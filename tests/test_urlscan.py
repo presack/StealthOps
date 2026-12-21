@@ -7,7 +7,6 @@ import hashlib
 import json
 
 import pytest
-import requests
 
 from conftest import FakeTor, make_response
 from helpers import assert_no_secrets, FAKE_KEYS, TARGET_DOMAIN, TARGET_IP
@@ -182,7 +181,7 @@ class TestUrlscanDistinct:
 
     def test_groups_by_domain(self, netjail, svc_keyed) -> None:  # noqa: ANN001
         netjail.responder = lambda m, url, kw: make_response(url, 200, self._scans())
-        out = svc_keyed.urlscan_search(f"page.ip:192.0.2.1", distinct="domain")
+        out = svc_keyed.urlscan_search("page.ip:192.0.2.1", distinct="domain")
         block = out["distinct"]
         assert block["values"] == 2 and block["groups"][0]["value"] == "a.example" and block["groups"][0]["scans"] == 3
         assert block["groups"][0]["first_scan"].startswith("2026-01") and block["groups"][0]["last_scan"].startswith("2026-04")

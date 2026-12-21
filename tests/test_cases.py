@@ -12,7 +12,6 @@ from conftest import FakeTor
 from helpers import TARGET_DOMAIN, TARGET_IP
 from stealthops import cases
 from stealthops.formatter import format_envelope
-from stealthops.service import StealthService
 
 
 def _fake_provider(svc_keyed, monkeypatch, payload):  # noqa: ANN001

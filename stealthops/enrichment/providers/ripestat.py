@@ -12,7 +12,7 @@ from typing import Any
 
 import requests
 
-from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, short_http_error
+from ._shared import classify_target, short_http_error
 
 
 def run(target: str, key: str | None = None) -> dict[str, Any]:

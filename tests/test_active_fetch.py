@@ -12,7 +12,7 @@ import pytest
 import requests
 
 from conftest import FakeTor, make_response
-from helpers import TARGET_DOMAIN
+from helpers import TARGET_DOMAIN, is_read_only
 from stealthops import service as service_mod
 from stealthops.service import active_tools
 from stealthops.service import StealthService
@@ -260,7 +260,7 @@ class TestAssetCopy:
         assert copy["path"].endswith("index-Ab12Cd34.js") and copy["sha256_verified"] and copy["read_only"]
         with open(copy["path"], "rb") as fh:
             assert hashlib.sha256(fh.read()).hexdigest() == d["sha256"] == hashlib.sha256(bundle).hexdigest()
-        assert not os.access(copy["path"], os.W_OK)
+        assert is_read_only(copy["path"])
         assert os.path.exists(d["evidence"]["body_path"])  # the evidence store's own read-only blob
         again = tor_svc.asset_hash(url, copy_to=str(tmp_path / "builds"))["results"]["asset"]["data"]["copy"]
         assert again["path"] == copy["path"]  # same bytes: reused

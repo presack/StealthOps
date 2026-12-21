@@ -297,11 +297,11 @@ class TestConsole:
          ("censys_search", {"query": "host.services.port=22", "by": "host.autonomous_system.asn", "buckets": 5})),
     ])
     def test_parse(self, line, expected) -> None:  # noqa: ANN001
-        from stealthops.console import parse_pivot_command
+        from stealthops.console_parse import parse_pivot_command
         assert parse_pivot_command(line.split(), "last.example") == expected
 
     def test_more_pages_censys(self) -> None:
-        from stealthops.console import next_page
+        from stealthops.console_parse import next_page
         last = {"method": "censys_search", "kwargs": {"query": "q"}, "result": {"next_cursor": "tok"}}
         assert next_page(last) == ("censys_search", {"query": "q", "cursor": "tok"})
 

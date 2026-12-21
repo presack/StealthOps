@@ -7,7 +7,6 @@ import secrets
 import sqlite3
 import threading
 import time
-from typing import Any
 
 import bcrypt
 
@@ -47,8 +46,21 @@ def _decrypt(token: str) -> str | None:
 # Database
 # ---------------------------------------------------------------------------
 
+_LEGACY_DB = os.path.join("cache", "auth.db")
+
+
 def _db_path() -> str:
-    return os.environ.get("AUTH_DB_PATH", os.path.join("cache", "auth.db"))
+    """AUTH_DB_PATH, else auth.db next to keys.env (like the cache and case store).  Before
+    v1.1.73 the default was cache/auth.db under the working folder: an existing one there is
+    still used, so upgrading doesn't lose accounts."""
+    override = os.environ.get("AUTH_DB_PATH", "").strip()
+    if override:
+        return override
+    from stealthops.keystore import _keys_dir
+    new = str(_keys_dir() / "auth.db")
+    if not os.path.exists(new) and os.path.exists(_LEGACY_DB):
+        return _LEGACY_DB
+    return new
 
 
 def _open_db() -> sqlite3.Connection:

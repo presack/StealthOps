@@ -9,7 +9,6 @@ import pytest
 
 from conftest import make_response
 from helpers import FAKE_KEYS, TARGET_DOMAIN, TARGET_IP
-from stealthops import noise
 
 
 @pytest.fixture

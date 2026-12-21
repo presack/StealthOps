@@ -25,6 +25,70 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 
+# ---------------------------------------------------------------------------
+# Session-wide guard, below the per-test netjail: whatever thread it comes from (a background
+# refresh left over from an earlier test included), a connection or name lookup for anything
+# but loopback is refused and recorded, and the run fails at the end.  The netjail fixture
+# still decides what a test sees; this only makes sure nothing slips past it.
+# ---------------------------------------------------------------------------
+_LOOPBACK_NAMES = {"localhost", "127.0.0.1", "::1", "", None}
+NETWORK_ESCAPES: list[str] = []
+
+
+def _is_loopback(host: Any) -> bool:
+    if host in _LOOPBACK_NAMES:
+        return True
+    try:
+        import ipaddress
+        return ipaddress.ip_address(str(host).split("%")[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _escape(kind: str, host: Any) -> OSError:
+    where = os.environ.get("PYTEST_CURRENT_TEST", "outside a test").split(" (")[0]
+    NETWORK_ESCAPES.append(f"{kind} {host} ({where}, thread {threading.current_thread().name})")
+    return OSError(f"network disabled in tests ({kind} {host})")
+
+
+_real_connect = socket.socket.connect
+_real_connect_ex = socket.socket.connect_ex
+_real_getaddrinfo = socket.getaddrinfo
+
+
+def _guard_connect(self, address):  # noqa: ANN001, ANN202
+    host = address[0] if isinstance(address, tuple) else None
+    if isinstance(address, tuple) and not _is_loopback(host):
+        raise _escape("connect", host)
+    return _real_connect(self, address)
+
+
+def _guard_connect_ex(self, address):  # noqa: ANN001, ANN202
+    host = address[0] if isinstance(address, tuple) else None
+    if isinstance(address, tuple) and not _is_loopback(host):
+        raise _escape("connect", host)
+    return _real_connect_ex(self, address)
+
+
+def _guard_getaddrinfo(host, *args, **kwargs):  # noqa: ANN001, ANN202
+    if not _is_loopback(host if not isinstance(host, bytes) else host.decode()):
+        raise socket.gaierror(str(_escape("getaddrinfo", host)))
+    return _real_getaddrinfo(host, *args, **kwargs)
+
+
+socket.socket.connect = _guard_connect
+socket.socket.connect_ex = _guard_connect_ex
+socket.getaddrinfo = _guard_getaddrinfo
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    if NETWORK_ESCAPES:
+        print("\n\nNETWORK ACCESS ATTEMPTED DURING TESTS (refused):", file=sys.stderr)
+        for line in sorted(set(NETWORK_ESCAPES))[:50]:
+            print(f"  {line}", file=sys.stderr)
+        session.exitstatus = 1
+
+
 @dataclass
 class Call:
     kind: str            # "http" | "socket" | "getaddrinfo"
@@ -307,6 +371,21 @@ def _fresh_feed_caches(tmp_path_factory: pytest.TempPathFactory, monkeypatch: py
     # call cloud_ranges.load_entries() with synthetic prefixes.
     cloud_ranges.reset()
     cloud_ranges.load_entries({})
+    # No background loader either: a test that calls reset() and then lookup() would start a
+    # refresh thread that outlives the test and downloads the real lists.
+    monkeypatch.setattr(cloud_ranges, "ensure_loading", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_update_check(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """cli.main() and the console start a background release check (api.github.com) and keep
+    its state in the user profile: tests get neither."""
+    from stealthops import updater
+    monkeypatch.setattr(updater, "check_for_update_background", lambda *a, **k: None)
+    from stealthops import cli
+    monkeypatch.setattr(cli, "check_for_update_background", lambda *a, **k: None)
+    state_dir = tmp_path_factory.mktemp("update_state")
+    monkeypatch.setattr(updater, "_state_dir", lambda: state_dir)
 
 
 @pytest.fixture(autouse=True)

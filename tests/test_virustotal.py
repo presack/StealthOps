@@ -11,7 +11,7 @@ from pathlib import Path
 import requests
 
 from conftest import make_response
-from helpers import assert_no_secrets, TARGET_DOMAIN, TARGET_IP
+from helpers import assert_no_secrets, TARGET_DOMAIN, TARGET_IP, is_read_only
 from stealthops import budget
 
 
@@ -108,7 +108,7 @@ class TestDownload:
         data = out["results"]["virustotal"]["data"]
         assert data["sha256"] == SAMPLE_SHA and data["size"] == len(SAMPLE)
         path = Path(os.environ["STEALTHOPS_KEYS_DIR"]) / "evidence" / data["evidence"]["body_path"]
-        assert path.read_bytes() == SAMPLE and not os.access(path, os.W_OK)
+        assert path.read_bytes() == SAMPLE and is_read_only(path)
         text = json.dumps(out)
         assert "TOP-SECRET-SIGNATURE" not in text and "example-storage" not in text and "body" not in data
         assert any("never execute" in w for w in out["warnings"])

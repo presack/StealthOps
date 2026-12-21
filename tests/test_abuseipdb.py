@@ -6,7 +6,7 @@ import pytest
 
 from conftest import make_response
 from helpers import TARGET_IP
-from stealthops import entities as ent, noise
+from stealthops import entities as ent
 from stealthops.enrichment.providers.abuseipdb import _digest_reports, comment_pattern
 
 

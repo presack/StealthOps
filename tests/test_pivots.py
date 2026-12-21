@@ -8,7 +8,7 @@ import pytest
 
 from conftest import FakeTor, make_response
 from helpers import _row, _saf, assert_no_secrets, FAKE_KEYS, TARGET_DOMAIN
-from stealthops import budget, noise, pivots
+from stealthops import budget, pivots
 from stealthops.service import StealthService
 
 

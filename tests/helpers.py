@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-import time
 
 TARGET_DOMAIN = "evil-target.example"
 TARGET_IP = "149.112.112.112"  # ordinary public IP (TEST-NET ranges are short-circuited); never actually contacted
@@ -81,3 +79,12 @@ def _run_endpoint(result):  # noqa: ANN001, ANN202
     import asyncio
     import inspect
     return asyncio.run(result) if inspect.isawaitable(result) else result
+
+
+def is_read_only(path) -> bool:  # noqa: ANN001
+    """No write permission bit set.  os.access() says writable for root whatever the mode bits,
+    which broke these checks in containers / CI run as root; on Windows the read-only attribute
+    clears the write bits too."""
+    import os
+    import stat
+    return not (os.stat(path).st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))

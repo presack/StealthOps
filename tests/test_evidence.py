@@ -11,7 +11,7 @@ import sys
 import pytest
 
 from conftest import FakeTor, make_response
-from helpers import TARGET_DOMAIN
+from helpers import TARGET_DOMAIN, is_read_only
 from stealthops import evidence, extract
 from stealthops.service import StealthService
 
@@ -64,7 +64,7 @@ class TestEvidence:
         ev = data["evidence"]
         assert ev["saved"] and ev["sha256"] == hashlib.sha256(body).hexdigest()
         assert ev["body_path"].endswith(".bin") and open(ev["body_path"], "rb").read() == body
-        assert not os.access(ev["body_path"], os.W_OK)
+        assert is_read_only(ev["body_path"])
         assert not (os.stat(ev["body_path"]).st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
         record = json.load(open(ev["record_path"], encoding="utf-8"))
         assert record["url"] == f"https://{TARGET_DOMAIN}/" and record["obfuscated_inline_script"] is True

@@ -10,6 +10,8 @@ import pytest
 
 from conftest import FakeTor
 from stealthops import console
+from stealthops import console_ui
+from stealthops import console_parse
 
 
 def _console(monkeypatch, capsys, tor, lines):  # noqa: ANN001
@@ -97,27 +99,27 @@ class TestParsePivot:
     ])
     def test_commands(self, line: str, expected: tuple) -> None:
         import shlex
-        assert console.parse_pivot_command(shlex.split(line)) == expected
+        assert console_parse.parse_pivot_command(shlex.split(line)) == expected
 
     def test_provider_shortcuts_unchanged(self) -> None:
-        assert console.parse_pivot_command(["shodan", "149.112.112.112"]) is None
-        assert console.parse_pivot_command(["us", "evil-target.example"]) is None
-        assert console.parse_pivot_command(["evil-target.example"]) is None
+        assert console_parse.parse_pivot_command(["shodan", "149.112.112.112"]) is None
+        assert console_parse.parse_pivot_command(["us", "evil-target.example"]) is None
+        assert console_parse.parse_pivot_command(["evil-target.example"]) is None
 
     def test_usage_and_last_target(self) -> None:
-        assert console.parse_pivot_command(["reverse", "a"]).startswith("usage: reverse")
-        assert console.parse_pivot_command(["ct"], "evil-target.example") == (
+        assert console_parse.parse_pivot_command(["reverse", "a"]).startswith("usage: reverse")
+        assert console_parse.parse_pivot_command(["ct"], "evil-target.example") == (
             "ct_search", {"domain": "evil-target.example", "include_expired": False})
-        assert console.parse_pivot_command(["shodan", "history"]).startswith("usage: shodan")
+        assert console_parse.parse_pivot_command(["shodan", "history"]).startswith("usage: shodan")
 
     def test_next_page(self) -> None:
         last = {"method": "reverse_lookup", "kwargs": {"kind": "ns", "query": "a"}, "result": {"next_offset": 50}}
-        assert console.next_page(last) == ("reverse_lookup", {"kind": "ns", "query": "a", "offset": 50})
+        assert console_parse.next_page(last) == ("reverse_lookup", {"kind": "ns", "query": "a", "offset": 50})
         last = {"method": "urlscan_search", "kwargs": {"query": "q"}, "result": {"next_cursor": "c1", "next_offset": 10}}
-        assert console.next_page(last) == ("urlscan_search", {"query": "q", "cursor": "c1"})
+        assert console_parse.next_page(last) == ("urlscan_search", {"query": "q", "cursor": "c1"})
         last = {"method": "shodan_search", "kwargs": {"query": "q"}, "result": {"next_page": 2, "next_offset": 10}}
-        assert console.next_page(last) == ("shodan_search", {"query": "q", "page": 2})
-        assert console.next_page({"method": "shodan_history", "kwargs": {}, "result": {"next_offset": 10}}) is None
+        assert console_parse.next_page(last) == ("shodan_search", {"query": "q", "page": 2})
+        assert console_parse.next_page({"method": "shodan_history", "kwargs": {}, "result": {"next_offset": 10}}) is None
 
 
 class TestConsolePivots:
@@ -159,11 +161,11 @@ class TestParseCaseCommands:
          ("baseline_check", {"name_pattern": "*.panel.example", "asn": "64500", "n": 30, "seen_after": "2026-01-01"})),
     ])
     def test_commands(self, line: str, expected: tuple) -> None:
-        assert console.parse_pivot_command(shlex.split(line)) == expected
+        assert console_parse.parse_pivot_command(shlex.split(line)) == expected
 
     def test_usage(self) -> None:
         for line in ("case open", "case tag x notatier", "case add", "export pdf", "baseline", "case frobnicate"):
-            assert console.parse_pivot_command(shlex.split(line)).startswith("usage:")
+            assert console_parse.parse_pivot_command(shlex.split(line)).startswith("usage:")
 
 
 class TestConsoleCase:
@@ -215,7 +217,7 @@ class TestPromptAndBanner:
 
         def line(mode: str, block: bool) -> str:
             eng = StealthQueryEngine(FakeTor(up=True), QueryConfig(route_mode=mode, block_non_tor=block))
-            text = console.render_status_lines(eng, FakeTor(up=True), True, False, False)
+            text = console_ui.render_status_lines(eng, FakeTor(up=True), True, False, False)
             assert "Block Non-TOR" not in text
             return next(x for x in text.splitlines() if "If Tor Fails" in x)
 
@@ -235,14 +237,14 @@ class TestFingerprintCommand:
                                                         "evidence_sha256": "abcdef"})),
     ])
     def test_parse(self, line: str, expected: tuple) -> None:
-        assert console.parse_pivot_command(shlex.split(line)) == expected
+        assert console_parse.parse_pivot_command(shlex.split(line)) == expected
 
     def test_usage_and_paging(self) -> None:
         for line in ("fp", "fp favicon", "fp bogus 1", "fp favicon 1 file=ab"):
-            assert console.parse_pivot_command(shlex.split(line)).startswith("usage: fp")
+            assert console_parse.parse_pivot_command(shlex.split(line)).startswith("usage: fp")
         last = {"method": "fingerprint_search", "kwargs": {"kind": "favicon", "value": "1"},
                 "result": {"next_page": 2}}
-        assert console.next_page(last) == ("fingerprint_search", {"kind": "favicon", "value": "1", "page": 2})
+        assert console_parse.next_page(last) == ("fingerprint_search", {"kind": "favicon", "value": "1", "page": 2})
 
 
 class TestConsoleCache:
@@ -332,7 +334,7 @@ class TestTargetContactLine:
     def test_line(self, mode, passive, headers, expected) -> None:  # noqa: ANN001
         from stealthops.core_ops import QueryConfig, StealthQueryEngine
         eng = StealthQueryEngine(FakeTor(up=True), QueryConfig(route_mode=mode, passive_only=passive))
-        text = console.render_status_lines(eng, FakeTor(up=True), True, False, False, headers=headers)
+        text = console_ui.render_status_lines(eng, FakeTor(up=True), True, False, False, headers=headers)
         assert "PASSIVE ONLY" not in text
         assert expected in next(x for x in text.splitlines() if "Target Contact" in x)
 
@@ -349,13 +351,13 @@ class TestStatusShortcuts:
         tor = FakeTor(up=True)
         tor.last_exit_ip = "203.0.113.9"
         eng = StealthQueryEngine(tor, QueryConfig(route_mode="stealth"))
-        text = console.render_status_lines(eng, tor, True, False, False, enrichment=EnrichmentManager())
+        text = console_ui.render_status_lines(eng, tor, True, False, False, enrichment=EnrichmentManager())
         assert "exit 203.0.113.9" in next(x for x in text.splitlines() if "TOR Routing" in x)
         line = next(x for x in text.splitlines() if "Enrichment" in x)
         ready, total = EnrichmentManager().readiness()
         assert f"{ready}/{total} providers ready" in line and ready >= 5  # the free providers
         public = StealthQueryEngine(tor, QueryConfig(route_mode="public"))
-        assert "exit" not in console.render_status_lines(public, tor, True, False, False)
+        assert "exit" not in console_ui.render_status_lines(public, tor, True, False, False)
 
 
 class TestCtrlL:

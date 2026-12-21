@@ -231,7 +231,7 @@ class TestConsoleAndMcp:
         assert "usage: tor <install|status|new|new all>" in out
 
     def test_change_text(self) -> None:
-        from stealthops.console import tor_change_text
+        from stealthops.console_parse import tor_change_text
         assert "same exit" in tor_change_text({"ok": True, "changed": False, "old_exit": "a", "new_exit": "a"})
         assert "nothing sent outside Tor" in tor_change_text({"ok": False, "error": "tor proxy unavailable"})
 

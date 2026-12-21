@@ -33,20 +33,11 @@ from stealthops.enrichment import EnrichmentManager, PROVIDER_SPECS, parse_enric
 from stealthops.tor_engine import TorEngine
 from stealthops.utils import refang
 from stealthops import web_render as _pages
-from stealthops.web_render import (  # noqa: F401  (re-exported: callers use web_ui.<name>)
+from stealthops.web_render import (
     free_providers,
     is_file_hash,
-    _EXT_ICON,
     _render_login,
-    ext_link,
-    human_label,
-    is_provider_page,
-    linkify,
-    PROVIDER_PAGE_HOSTS,
     render_enrichment_pending,
-    render_kv_rows,
-    render_pre_block,
-    render_record_lines,
     render_results,
     STYLESHEET_TAG,
 )
@@ -728,7 +719,7 @@ def build_app(
             )
         elif not training_mode:
             _settings_nav_bulk = (
-                f"<a href='/settings' class='text-slate-400 hover:text-slate-100 text-2xl leading-none' title='Settings'>⚙</a>"
+                "<a href='/settings' class='text-slate-400 hover:text-slate-100 text-2xl leading-none' title='Settings'>⚙</a>"
             )
 
         columns_preview = ", ".join(TRIAGE_COLUMNS)

@@ -1737,7 +1737,7 @@ def _render_settings_page(
 
     password_section = ""
     if server_mode:
-        password_section = f"""
+        password_section = """
 <div data-section='password' class='hidden'>
   <section class='bg-slate-800/70 rounded-xl p-5 shadow-xl'>
     <h2 class='text-lg font-semibold mb-3'>Change Password</h2>

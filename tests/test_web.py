@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from urllib.parse import urlencode
 
 from helpers import _run_endpoint, app_page
+
+from stealthops import web_render
 
 
 def _call(app, path: str, method: str = "POST", form: dict | None = None):  # noqa: ANN001
@@ -120,11 +121,10 @@ class TestAsnAndLinks:
         assert "ASN RDAP record" in status["html"] and "HTTP Headers" not in status["html"]
 
     def test_links_only_for_provider_pages(self) -> None:
-        from stealthops import web_ui
-        assert web_ui.is_provider_page("https://urlscan.io/result/abc/")
-        assert web_ui.is_provider_page("https://www.virustotal.com/gui/domain/x")
-        assert not web_ui.is_provider_page("https://evil-target.example/urlscan.io")
-        assert not web_ui.is_provider_page("http://urlscan.io/")
+        assert web_render.is_provider_page("https://urlscan.io/result/abc/")
+        assert web_render.is_provider_page("https://www.virustotal.com/gui/domain/x")
+        assert not web_render.is_provider_page("https://evil-target.example/urlscan.io")
+        assert not web_render.is_provider_page("http://urlscan.io/")
 
     def test_header_retry(self, netjail, isolated_env, monkeypatch) -> None:  # noqa: ANN001
         import json

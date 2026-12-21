@@ -253,7 +253,7 @@ class TestBudgetAndKeys:
 
 class TestConsole:
     def test_parse(self) -> None:
-        from stealthops.console import parse_shodan_scan, parse_pivot_command
+        from stealthops.console_parse import parse_shodan_scan, parse_pivot_command
         assert parse_shodan_scan(["shodan", "scan", "149.112.112[.]112", "wait"]) == {
             "action": "submit", "target": TARGET_IP, "wait": True, "include_cdn": False}
         assert parse_shodan_scan(["sh", "scan"], TARGET_DOMAIN)["target"] == TARGET_DOMAIN
@@ -263,7 +263,7 @@ class TestConsole:
         assert parse_pivot_command(["shodan", "scan", TARGET_IP]) is None  # never reaches the pivot path
 
     def test_prompt_text(self) -> None:
-        from stealthops.console import shodan_scan_prompt_text
+        from stealthops.console_parse import shodan_scan_prompt_text
         text = shodan_scan_prompt_text({"plan": {"ips": [TARGET_IP], "credits_needed": 1, "scan_credits_left": 9,
                                                  "budget_remaining": 9, "skipped": []}})
         assert "1 scan credit" in text and "9 left" in text and "public index" in text

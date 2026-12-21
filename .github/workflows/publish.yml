@@ -11,7 +11,14 @@ permissions:
   contents: read
 
 jobs:
+  tests:
+    # The full matrix on the tagged commit: nothing is uploaded unless it passes.
+    uses: ./.github/workflows/tests.yml
+    with:
+      ref: ${{ github.event.release.tag_name }}
+
   build:
+    needs: tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

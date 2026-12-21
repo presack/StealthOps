@@ -20,8 +20,8 @@ MCP tool annotations are hints a client may ignore or auto-approve; the
 from __future__ import annotations
 
 import argparse
+import importlib
 import logging
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -953,8 +953,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        import mcp  # noqa: F401
-        from mcp.server.mcpserver import MCPServer  # noqa: F401
+        importlib.import_module("mcp.server.mcpserver")  # the SDK is an optional dependency
     except ImportError:
         print(INSTALL_HINT, file=sys.stderr)
         return 2
