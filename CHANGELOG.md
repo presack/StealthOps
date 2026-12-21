@@ -2,6 +2,16 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
+## Unreleased
+
+### Security
+
+- Web dashboard: other websites can no longer drive it. Every form and script request carries a CSRF token, requests from another origin (Origin / Referer / Sec-Fetch-Site) are refused, and the personal dashboard only answers to its own address (127.0.0.1, localhost or `--host`), which stops DNS rebinding. Before, any page you visited could post a lookup to 127.0.0.1:5000 in public mode, so the target saw your own IP, or change your keys and routing mode.
+- Web dashboard: a form without a routing mode keeps the configured mode instead of falling back to public, and `/query` no longer changes the routing mode, blocking or passive setting for later lookups.
+- Training mode refuses to start unless `TRAINING_AUTH_USER` and `TRAINING_AUTH_PASS` are both set (empty credentials used to pass).
+- Server mode never sends a stored API key back to the browser: the settings page shows `••••1234`, blank keeps the key, Clear removes it. The unused `/account` key page (it showed keys in full) is gone.
+- `--web` and the console `web` command refuse a non-loopback `--host` in personal mode (no login, this machine's keys) unless `SERVER_MODE` / `TRAINING_MODE` is set or `--allow-remote-personal` is given; a remote personal dashboard shows keys masked.
+
 ## v1.1.72
 
 - Tagline: "Privacy-first infrastructure-investigation workbench for threat intel and incident response".

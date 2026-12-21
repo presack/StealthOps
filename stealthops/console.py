@@ -74,6 +74,8 @@ def run_web_background(
 
     _main_py = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py")
     web_args = ["--web", "--host", host, "--port", port, "--tor-update", tor_update]
+    if getattr(args, "allow_remote_personal", False):
+        web_args.append("--allow-remote-personal")
     if getattr(sys, "frozen", False):
         cmd = [sys.executable, *web_args]
     elif os.path.isfile(_main_py):
@@ -490,6 +492,12 @@ class ConsoleSession(
             return _HANDLED
         if self.web_process and self.web_process.poll() is None:
             print("web server already running in background")
+            print("")
+            return _HANDLED
+        from stealthops.web_security import remote_personal_refusal
+        refusal = remote_personal_refusal(host, bool(getattr(self.args, "allow_remote_personal", False)))
+        if refusal:
+            print(f"[web] {refusal}")
             print("")
             return _HANDLED
         if not internet_available(timeout=1.0):

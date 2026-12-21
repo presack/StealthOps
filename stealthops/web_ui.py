@@ -66,6 +66,8 @@ def build_app(
     tor_update_manifest: str | None = None,
     prefer_system_tor: bool = False,
     route_mode: str | None = None,
+    host: str = "127.0.0.1",
+    allow_remote_personal: bool = False,
 ) -> FastAPI:
     app = FastAPI(title="StealthOps")
 
@@ -77,8 +79,11 @@ def build_app(
     CACHE_TTL = _cache_module._TTL_TRAINING if training_mode else _cache_module._TTL_DEFAULT
 
     if training_mode:
-        _training_user = os.environ.get("TRAINING_AUTH_USER", "")
+        _training_user = os.environ.get("TRAINING_AUTH_USER", "").strip()
         _training_pass = os.environ.get("TRAINING_AUTH_PASS", "")
+        if not _training_user or not _training_pass:
+            raise RuntimeError("TRAINING_MODE needs TRAINING_AUTH_USER and TRAINING_AUTH_PASS set (non-empty): "
+                               "without them anyone could use the dashboard and its API keys")
 
         @app.middleware("http")
         async def _basic_auth(request: Request, call_next):
@@ -136,10 +141,13 @@ def build_app(
     def _form_flag(value: Any) -> bool:
         return str(value or "").strip().lower() in {"1", "true", "on", "yes"}
 
-    def _form_mode(value: str) -> str:
+    def _form_mode(value: str | None) -> str:
+        """The mode a form asked for; a missing or unknown value keeps the configured mode
+        (never public: a form without the field must not lose the Tor routing)."""
         if training_mode:
             return "public"
-        return normalize_route_mode(value, _initial_mode) or _initial_mode
+        current = query_engine.config.route_mode or _initial_mode
+        return normalize_route_mode(value, current) or current
     enrichment_manager = EnrichmentManager()
     _file_service: dict[str, Any] = {}
 
@@ -191,6 +199,7 @@ def build_app(
     _page_ctx = _pages.PageContext(
         server_mode=server_mode, training_mode=training_mode, tor_engine=tor_engine,
         enrichment_manager=enrichment_manager, web_state=web_state, get_tor_ok=get_tor_ok,
+        reveal_keys=not (server_mode or training_mode or allow_remote_personal),
     )
     render_page = functools.partial(_pages.render_page, _page_ctx)
 
@@ -210,7 +219,7 @@ def build_app(
         )
 
     @app.post("/mode", response_class=HTMLResponse)
-    async def set_mode(route_mode: str = Form("public")) -> HTMLResponse:
+    async def set_mode(route_mode: str = Form("")) -> HTMLResponse:
         if training_mode:
             return HTMLResponse(render_page(route_mode="public"))
         selected = _form_mode(route_mode)
@@ -235,7 +244,7 @@ def build_app(
     async def query(
         request: Request,
         target: str = Form(...),
-        route_mode: str = Form("public"),
+        route_mode: str = Form(""),
     ) -> HTMLResponse:
         form = await request.form()
         target = refang(target.strip())
@@ -254,35 +263,37 @@ def build_app(
                     enrich_selection=enrich_selection,
                 )
             )
-        query_engine.config.route_mode = _form_mode(route_mode)
-        query_engine.config.block_non_tor = query_engine.config.route_mode != "public"
+        selected_mode = _form_mode(route_mode)
         passive = (not training_mode) and _form_flag(form.get("passive_only"))
         web_state["passive_only"] = passive
-        query_engine.config.passive_only = passive
+        # A per-request engine, like /query/start: one form post must not change the mode,
+        # blocking or passive setting of the shared engine for everything after it.
+        local_engine = StealthQueryEngine(tor_engine, QueryConfig(
+            block_non_tor=selected_mode != "public", route_mode=selected_mode, passive_only=passive))
         if is_file_hash(target):
             if server_mode:
-                return HTMLResponse(render_page(target=target, route_mode=query_engine.config.route_mode,
+                return HTMLResponse(render_page(target=target, route_mode=selected_mode,
                                                 error=HASH_IN_SERVER_MODE,
                                                 update_source=tor_engine.preview_update_source(),
                                                 enrich_selection=enrich_selection))
             return HTMLResponse(render_page(results={"file_lookup": file_lookup_for_web(target)}, target=target,
-                                            route_mode=query_engine.config.route_mode,
+                                            route_mode=selected_mode,
                                             update_source=tor_engine.preview_update_source(),
                                             enrich_selection=enrich_selection))
-        if query_engine.config.route_mode != "public":
+        if selected_mode != "public":
             tor_engine.ensure_tor()
         try:
-            results = query_engine.run_all(target.strip(), include_headers=not passive)
+            results = local_engine.run_all(target.strip(), include_headers=not passive)
             if parse_enrichment_selection(enrich_selection):
                 results["enrichment"] = enrichment_manager.run(target.strip(), enrich_selection, passive_only=passive)
             notice = ""
-            if query_engine.config.route_mode != "public" and not tor_engine.verify_circuit(cached=True):
-                notice = f"{query_engine.config.route_mode.capitalize()} mode selected, but Tor is not verified: {tor_engine.last_error or 'unknown error'}"
+            if selected_mode != "public" and not tor_engine.verify_circuit(cached=True):
+                notice = f"{selected_mode.capitalize()} mode selected, but Tor is not verified: {tor_engine.last_error or 'unknown error'}"
             return HTMLResponse(
                 render_page(
                     results=results,
                     target=target,
-                    route_mode=query_engine.config.route_mode,
+                    route_mode=selected_mode,
                     notice=notice,
                     update_source=tor_engine.preview_update_source(),
                     enrich_selection=enrich_selection,
@@ -292,7 +303,7 @@ def build_app(
             return HTMLResponse(
                 render_page(
                     target=target,
-                    route_mode=query_engine.config.route_mode,
+                    route_mode=selected_mode,
                     error=str(exc),
                     update_source=tor_engine.preview_update_source(),
                     enrich_selection=enrich_selection,
@@ -303,7 +314,7 @@ def build_app(
     async def query_start(
         request: Request,
         target: str = Form(...),
-        route_mode: str = Form("public"),
+        route_mode: str = Form(""),
     ) -> JSONResponse:
         form = await request.form()
         enrich_all = str(form.get("enrich_all", "")).strip().lower() in {"1", "true", "on", "yes"}
@@ -789,7 +800,7 @@ def build_app(
         progressArea.classList.remove('hidden');
         doneArea.classList.add('hidden');
 
-        fetch('/bulk/start', {{method: 'POST', body: data}})
+        fetch('/bulk/start', {{method: 'POST', body: data, headers: {{ 'X-CSRF-Token': (document.querySelector('meta[name=csrf-token]') || {{}}).content || '' }}}})
           .then(function(r) {{ return r.json(); }})
           .then(function(res) {{
             if (res.error) {{
@@ -1136,56 +1147,6 @@ def build_app(
             resp.delete_cookie("so_session")
             return resp
 
-        def _render_account(request: Request, error: str = "", notice: str = "") -> str:
-            username = getattr(request.state, "username", "")
-            user_keys = _auth_module.get_keys(username)
-            from stealthops.enrichment import PROVIDER_SPECS as _PS
-            key_rows = ""
-            for pname in sorted(_PS.keys()):
-                spec = _PS[pname]
-                if not spec.env_vars or spec.personal_only:
-                    continue
-                current = html.escape(user_keys.get(pname, ""))
-                placeholder = html.escape(spec.env_vars[0])
-                key_rows += (
-                    f"<tr><td class='py-2 pr-4 text-slate-300 align-top text-sm whitespace-nowrap'>{html.escape(spec.display_name)}</td>"
-                    f"<td class='py-2'><input name='key_{html.escape(pname)}' value='{current}' placeholder='{placeholder}' "
-                    f"class='w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-1.5 text-sm font-mono'/></td></tr>"
-                )
-            err_html = f"<p class='text-red-400 text-sm mt-2'>{html.escape(error)}</p>" if error else ""
-            notice_html = f"<p class='text-cyan-300 text-sm mt-2'>{html.escape(notice)}</p>" if notice else ""
-            return f"""<!doctype html><html>
-<head><meta charset='utf-8'/><meta name='viewport' content='width=device-width,initial-scale=1'/>
-<title>StealthOps — Account</title><script src='{TAILWIND_CDN}'></script></head>
-<body class='bg-slate-950 text-slate-100 min-h-screen'>
-<main class='max-w-2xl mx-auto p-6'>
-  <div class='flex items-center justify-between mb-6'>
-    <h1 class='text-2xl font-bold'>Account — {html.escape(username)}</h1>
-    <a href='/' class='text-sm text-slate-400 hover:text-white underline'>← Back</a>
-  </div>
-  <section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mb-4'>
-    <h2 class='font-semibold mb-3'>Change Password</h2>
-    <form method='post' action='/account/password' class='space-y-3'>
-      <input name='old_password' type='password' placeholder='Current password'
-        class='w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-sm'/>
-      <input name='new_password' type='password' placeholder='New password'
-        class='w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-sm'/>
-      <input name='confirm_password' type='password' placeholder='Confirm new password'
-        class='w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-sm'/>
-      <button class='px-4 py-2 rounded-lg font-semibold text-white bg-cyan-600 hover:bg-cyan-500 text-sm'>Update Password</button>
-    </form>
-  </section>
-  <section class='bg-slate-800/70 rounded-xl p-5 shadow-xl'>
-    <h2 class='font-semibold mb-1'>API Keys</h2>
-    <p class='text-slate-400 text-xs mb-3'>Keys are encrypted at rest. Leave blank to remove.</p>
-    <form method='post' action='/account/keys'>
-      <table class='w-full'><tbody>{key_rows}</tbody></table>
-      <button class='mt-4 px-4 py-2 rounded-lg font-semibold text-white bg-cyan-600 hover:bg-cyan-500 text-sm'>Save Keys</button>
-    </form>
-  </section>
-  {err_html}{notice_html}
-</main></body></html>"""
-
         @app.get("/account", response_class=HTMLResponse)
         async def account_page(request: Request) -> HTMLResponse:
             from starlette.responses import RedirectResponse
@@ -1207,4 +1168,14 @@ def build_app(
                 return HTMLResponse(_render_settings_page(request, notice="Password updated successfully.", section="password"))
             return HTMLResponse(_render_settings_page(request, error="Current password is incorrect.", section="password"))
 
+    # Cross-site protection (CSRF token, Origin / Sec-Fetch-Site, Host allow-list): outermost,
+    # so it runs before the login middlewares and covers every route.
+    from stealthops.web_security import CsrfGuard, TokenSource, LOOPBACK_HOSTS
+    allowed_hosts = None
+    if not (server_mode or training_mode or allow_remote_personal):
+        allowed_hosts = set(LOOPBACK_HOSTS)
+        if host and host not in {"0.0.0.0", "::"}:
+            allowed_hosts.add(host)
+    app.add_middleware(CsrfGuard, tokens=TokenSource("so_session" if server_mode else None),
+                       allowed_hosts=allowed_hosts)
     return app

@@ -1075,6 +1075,8 @@ class PageContext:
     get_tor_ok: Callable[[], bool]
     auth_module: Any = None
     settings_provider_order: list = field(default_factory=list)
+    # Full key values in the settings page (Show / Copy): only for the local personal dashboard.
+    reveal_keys: bool = True
 
 
 _TARGET_LABELS: dict[tuple[str, ...], str] = {
@@ -1435,7 +1437,7 @@ def render_page(
           + pendingEnrichment;
         const body = new FormData(form);
         if (forceRefresh) body.set('force_refresh', '1');
-        const res = await fetch('/query/start', {{ method: 'POST', body }});
+        const res = await fetch('/query/start', {{ method: 'POST', body, headers: {{ 'X-CSRF-Token': (document.querySelector('meta[name=csrf-token]') || {{}}).content || '' }} }});
         if (!res.ok) {{
           let msg = "Failed to start query.";
           try {{
@@ -1472,7 +1474,7 @@ def render_page(
         btn.disabled = true;
         btn.textContent = 'Retrying...';
         try {{
-          const res = await fetch(`/query/headers/${{jobId}}`, {{ method: 'POST' }});
+          const res = await fetch(`/query/headers/${{jobId}}`, {{ method: 'POST', headers: {{ 'X-CSRF-Token': (document.querySelector('meta[name=csrf-token]') || {{}}).content || '' }} }});
           const data = await res.json();
           if (res.ok && typeof data.html === 'string') {{
             panel.innerHTML = data.html;
@@ -1532,23 +1534,15 @@ def _render_settings_page(
             if not spec or not spec.env_vars:
                 continue
             current = user_keys.get(provider, "")
-            masked = ("••••••••" + current[-4:]) if len(current) > 4 else ("••••" if current else "")
-            placeholder = "Leave blank to keep current" if current else "No key configured"
+            masked = ("••••" + current[-4:]) if len(current) > 4 else ("••••" if current else "")
+            placeholder = f"{masked} (leave blank to keep)" if current else "No key configured"
             input_id = f"ki_{provider}"
             clear_btn = (
                 f"<button type='submit' name='clear_{html.escape(provider)}' value='1' "
                 f"class='text-xs text-red-400 hover:text-red-300 px-2 py-1.5 rounded "
                 f"border border-red-900/50 shrink-0'>Clear</button>"
             ) if current else ""
-            copy_btn = (
-                f"<button type='button' onclick='copyKey(\"{input_id}\",this)' title='Copy API key' "
-                f"class='text-slate-400 hover:text-slate-200 px-2 py-1.5 rounded "
-                f"border border-slate-700 shrink-0'>{_copy_icon}</button>"
-                if current else
-                f"<button type='button' disabled title='No key to copy' "
-                f"class='text-slate-600 px-2 py-1.5 rounded "
-                f"border border-slate-700/40 shrink-0 cursor-not-allowed opacity-40'>{_copy_icon}</button>"
-            )
+            # Server mode never sends a stored key back to the browser: masked placeholder only.
             key_rows_html += (
                 f"<tr class='border-b border-slate-700/40 last:border-0'>"
                 f"<td class='py-3 pr-4 align-top w-40'>"
@@ -1558,13 +1552,9 @@ def _render_settings_page(
                 f"<td class='py-3'>"
                 f"<div class='flex items-center gap-2'>"
                 f"<input id='{input_id}' name='key_{html.escape(provider)}' type='password' "
-                f"value='{html.escape(current)}' placeholder='{html.escape(placeholder)}' "
+                f"value='' placeholder='{html.escape(placeholder)}' "
                 f"autocomplete='off' "
                 f"class='flex-1 min-w-0 rounded-lg bg-slate-900 border border-slate-700 px-3 py-1.5 text-sm font-mono'/>"
-                f"<button type='button' onclick='toggleShow(\"{input_id}\",this)' "
-                f"class='text-xs text-slate-400 hover:text-slate-200 px-2 py-1.5 rounded "
-                f"border border-slate-700 shrink-0'>Show</button>"
-                f"{copy_btn}"
                 f"{clear_btn}"
                 f"</div>"
                 f"</td></tr>"
@@ -1661,18 +1651,22 @@ def _render_settings_page(
                     f"</td></tr>"
                 )
             else:
-                placeholder = "Leave blank to keep current" if current else "No key configured"
+                reveal = ctx.reveal_keys
+                if current and not reveal:
+                    placeholder = f"{masked_val or '••••'} (leave blank to keep)"
+                else:
+                    placeholder = "Leave blank to keep current" if current else "No key configured"
                 show_btn = (
                     f"<button type='button' onclick='toggleShow(\"{input_id}\",this)' "
                     f"class='text-xs text-slate-400 hover:text-slate-200 px-2 py-1.5 rounded "
                     f"border border-slate-700 shrink-0'>Show</button>"
-                ) if current else ""
+                ) if current and reveal else ""
                 clear_btn = (
                     f"<button type='submit' name='clear_{html.escape(provider)}' value='1' "
                     f"class='text-xs text-red-400 hover:text-red-300 px-2 py-1.5 rounded "
                     f"border border-red-900/50 shrink-0'>Clear</button>"
                 ) if current else ""
-                copy_btn = (
+                copy_btn = "" if not reveal else (
                     f"<button type='button' onclick='copyKey(\"{input_id}\",this)' title='Copy API key' "
                     f"class='text-slate-400 hover:text-slate-200 px-2 py-1.5 rounded "
                     f"border border-slate-700 shrink-0'>{_copy_icon}</button>"
@@ -1693,7 +1687,7 @@ def _render_settings_page(
                     f"<td class='py-3'>"
                     f"<div class='flex items-center gap-2'>"
                     f"<input id='{input_id}' name='key_{html.escape(provider)}' type='password' "
-                    f"value='{html.escape(current)}' placeholder='{html.escape(placeholder)}' "
+                    f"value='{html.escape(current if reveal else '')}' placeholder='{html.escape(placeholder)}' "
                     f"autocomplete='off' "
                     f"class='flex-1 min-w-0 rounded-lg bg-slate-900 border border-slate-700 px-3 py-1.5 text-sm font-mono'/>"
                     f"{show_btn}{copy_btn}{clear_btn}"

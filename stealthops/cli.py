@@ -92,6 +92,10 @@ def parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     web_grp = parser.add_argument_group("web server")
     web_grp.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     web_grp.add_argument("--port", type=int, default=5000, help="Bind port (default: 5000)")
+    web_grp.add_argument("--allow-remote-personal", action="store_true",
+                         help="Serve the personal dashboard (no login, this machine's API keys) on a non-loopback "
+                              "address. Without it, --host other than 127.0.0.1/localhost is refused unless "
+                              "SERVER_MODE or TRAINING_MODE is set")
 
     admin_grp = parser.add_argument_group("server admin (SERVER_MODE only)")
     admin_grp.add_argument("--create-user", metavar="USERNAME",
@@ -271,6 +275,15 @@ def run_web(args: argparse.Namespace, host_override: str | None = None, port_ove
         raise RuntimeError(
             "Web mode requires uvicorn. Rebuild with dependencies installed (python -m pip install -r requirements.txt)."
         ) from exc
+    from stealthops.web_security import remote_personal_refusal
+    host = host_override or args.host
+    allow_remote = bool(getattr(args, "allow_remote_personal", False))
+    refusal = remote_personal_refusal(host, allow_remote)
+    if refusal:
+        raise RuntimeError(refusal)
+    if allow_remote and remote_personal_refusal(host, False) is not None:
+        print(f"[warning] personal dashboard on {host}: no login, and it uses this machine's API keys. "
+              "Anyone who can reach this address can run lookups with them and change them on /settings.")
     from stealthops.web_ui import build_app  # FastAPI costs ~0.25 s to import: only when serving
 
     app = build_app(
@@ -278,6 +291,8 @@ def run_web(args: argparse.Namespace, host_override: str | None = None, port_ove
         tor_update_manifest=args.tor_update_manifest,
         prefer_system_tor=args.prefer_system_tor,
         route_mode=getattr(args, "mode", None),
+        host=host,
+        allow_remote_personal=allow_remote,
     )
     if not internet_available(timeout=1.0):
         print("[notice] internet connectivity check failed; queries will fail until connectivity returns")
@@ -285,7 +300,7 @@ def run_web(args: argparse.Namespace, host_override: str | None = None, port_ove
     feeds.warm_up()  # reference lists load/refresh in the background
     uvicorn.run(
         app,
-        host=host_override or args.host,
+        host=host,
         port=port_override or args.port,
         use_colors=False,
         # Trust X-Forwarded-For from localhost only (nginx reverse proxy).
@@ -500,7 +515,11 @@ def main() -> int:
         return run_cli(args)
 
     if args.web:
-        run_web(args)
+        try:
+            run_web(args)
+        except RuntimeError as exc:
+            print(f"[error] {exc}", file=sys.stderr)
+            return 2
         return 0
 
     return 0
