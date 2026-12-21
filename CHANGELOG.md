@@ -11,6 +11,8 @@ Release notes per version, newest first. Binaries and checksums are on the [rele
 - Training mode refuses to start unless `TRAINING_AUTH_USER` and `TRAINING_AUTH_PASS` are both set (empty credentials used to pass).
 - Server mode never sends a stored API key back to the browser: the settings page shows `••••1234`, blank keeps the key, Clear removes it. The unused `/account` key page (it showed keys in full) is gone.
 - `--web` and the console `web` command refuse a non-loopback `--host` in personal mode (no login, this machine's keys) unless `SERVER_MODE` / `TRAINING_MODE` is set or `--allow-remote-personal` is given; a remote personal dashboard shows keys masked.
+- Docker / cloud: the container refuses to start without `TRAINING_MODE` or `SERVER_MODE` (the example `.env` used `CLOUD_*` variables nothing reads, so a VM set up from it ran the personal dashboard with no login). `.env.example` now uses the real variable names and lists every provider key; `deploy/gcp.sh` and `deploy/azure.sh` read `.env`, refuse personal mode, use the image's port 8000 (they pointed at 8080) and run one instance (jobs and logins live in memory). The image honours `$PORT` and keeps the key folder on the volume.
+- Rate limiting behind the container's nginx sees each client again: `FORWARDED_ALLOW_IPS` sets who may send `X-Forwarded-For` (the image sets `*`; outside a container the default stays 127.0.0.1). Before, every user shared one bucket because nginx reaches the container from the Docker bridge, not 127.0.0.1.
 
 ## v1.1.72
 

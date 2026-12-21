@@ -303,10 +303,12 @@ def run_web(args: argparse.Namespace, host_override: str | None = None, port_ove
         host=host,
         port=port_override or args.port,
         use_colors=False,
-        # Trust X-Forwarded-For from localhost only (nginx reverse proxy).
-        # Keeps per-IP rate limiting correct when running behind nginx.
+        # X-Forwarded-For is trusted only from these addresses (the reverse proxy), so per-IP
+        # rate limiting sees real clients. Default localhost (nginx on the same host); the
+        # container image sets "*": only the host's nginx (deploy/nginx.conf overwrites the
+        # header) or the platform's front end can reach it.
         proxy_headers=True,
-        forwarded_allow_ips="127.0.0.1",
+        forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "").strip() or "127.0.0.1",
     )
 
 

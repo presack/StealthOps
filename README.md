@@ -568,28 +568,44 @@ Shodan matches and history spans carry `html_assets`: the page's script and styl
 Multi-user web deployment with per-user encrypted API key storage. Users log in and manage their own keys via the web Settings page.
 
 ```bash
-python main.py --generate-fernet-key          # generate encryption key (once)
-python main.py --create-user alice
-SERVER_MODE=1 FERNET_KEY=<key> python main.py --web
+stealthops --generate-fernet-key          # generate encryption key (once; keep it safe)
+SERVER_MODE=1 FERNET_KEY=<key> stealthops --create-user alice
+SERVER_MODE=1 FERNET_KEY=<key> stealthops --web
 ```
 
 Admin key management:
 
 ```bash
-python main.py --set-key virustotal <key> --all-users
-python main.py --copy-keys alice bob
-python main.py --list-users
+stealthops --set-key virustotal <key> --all-users
+stealthops --copy-keys alice bob
+stealthops --list-users
 ```
+
+(From a source checkout, `python main.py` works wherever `stealthops` appears.) The account database is `auth.db` in the key folder (`AUTH_DB_PATH` overrides it).
 
 ### Training mode
 
 For shared workshop deployments. Enables HTTP Basic Auth, 24-hour result cache, elevated rate limits, and runs all available providers on every query (provider selection is hidden from participants).
 
 ```bash
-TRAINING_MODE=1 TRAINING_AUTH_USER=stealthops TRAINING_AUTH_PASS=<passphrase> python main.py --web
+TRAINING_MODE=1 TRAINING_AUTH_USER=<user> TRAINING_AUTH_PASS=<passphrase> stealthops --web
 ```
 
+Training mode refuses to start without both credentials.
+
+**Serving beyond this machine.** The personal dashboard has no login and uses your API keys, so `--web` only listens on 127.0.0.1 / localhost unless `SERVER_MODE` or `TRAINING_MODE` is set. `--allow-remote-personal` overrides that (keys are then shown masked); only use it on a network you trust.
+
 ### Cloud / Docker deployment
+
+The container always runs a hosted mode: it refuses to start unless `.env` sets `TRAINING_MODE=1` (with `TRAINING_AUTH_USER` and `TRAINING_AUTH_PASS`) or `SERVER_MODE=1` (with `FERNET_KEY`). Start from [`.env.example`](https://github.com/presack/StealthOps/blob/main/.env.example), which lists every setting and provider key:
+
+```bash
+cp .env.example .env && nano .env      # choose the mode, set its credentials, add API keys
+# Server mode: create accounts once the container runs
+sudo docker compose exec stealthops python main.py --create-user alice
+```
+
+The image listens on port 8000 (or `$PORT`); the cache, account database and reference lists live on the `cache_data` volume. Hosted modes stay in public routing (no Tor in the container).
 
 The `deploy/` directory contains:
 
@@ -597,8 +613,8 @@ The `deploy/` directory contains:
 |---|---|---|
 | `deploy/create-vm.sh` | GCP | Provision an e2-small VM, open firewall, print IP |
 | `deploy/vm-setup.sh` | Any VM | Install Docker + nginx, issue Let's Encrypt cert, start container |
-| `deploy/azure.sh` | Azure | Deploy to Azure Container Apps |
-| `deploy/gcp.sh` | GCP | Deploy to Cloud Run (serverless, legacy) |
+| `deploy/azure.sh` | Azure | Deploy to Azure Container Apps (reads `.env`, one replica) |
+| `deploy/gcp.sh` | GCP | Deploy to Cloud Run (reads `.env`, one instance; best for training mode, since Cloud Run doesn't keep `auth.db`) |
 
 **VM approach** (recommended for training events — works on GCP, Azure, AWS, or any Linux VM):
 

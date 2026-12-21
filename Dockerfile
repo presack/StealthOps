@@ -16,14 +16,19 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 COPY . .
 
-# Cloud mode always on inside the container.
-ENV CLOUD_MODE=1
+# The entrypoint refuses to start unless TRAINING_MODE or SERVER_MODE is set (.env).
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 # Cache lives in the mounted volume so it survives restarts.
 ENV CACHE_PATH=/data/cache/stealthops.db
+# Key folder (auth.db, feeds, evidence, cases) on the same volume.
+ENV STEALTHOPS_KEYS_DIR=/data/cache/keys
+# Trust X-Forwarded-For from the proxy in front (the host's nginx reaches the container from
+# the Docker bridge gateway, not 127.0.0.1), so rate limiting sees each client.
+ENV FORWARDED_ALLOW_IPS=*
 
 EXPOSE 8000
 
 ENTRYPOINT ["docker-entrypoint.sh"]
-CMD ["python", "main.py", "--web", "--host", "0.0.0.0", "--port", "8000"]
+# No CMD: the entrypoint starts the dashboard on ${PORT:-8000}; any arguments given run instead
+# (e.g. `docker compose exec stealthops python main.py --create-user alice`).

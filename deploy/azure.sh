@@ -14,6 +14,10 @@ set -euo pipefail
 #   --registry-server <SERVER>           optional for private registry image deploy
 #   --registry-username <USERNAME>       optional for private registry image deploy
 #   --registry-password <PASSWORD>       optional for private registry image deploy
+#
+# Reads the container settings from ./.env (or STEALTHOPS_ENV_FILE): TRAINING_MODE or
+# SERVER_MODE with its credentials is required (see .env.example). One replica only:
+# query jobs and logins live in memory.
 
 RESOURCE_GROUP="${1:-}"
 LOCATION="${2:-eastus}"
@@ -26,6 +30,11 @@ if [[ -z "${RESOURCE_GROUP}" ]]; then
   echo "usage: bash deploy/azure.sh <RESOURCE_GROUP> [LOCATION] [APP_NAME] [ENV_NAME] [options]"
   exit 1
 fi
+
+# shellcheck source=deploy/_env.sh
+source "$(dirname "$0")/_env.sh"
+require_hosted_mode
+mapfile -t ENV_ARGS < <(env_pairs)
 
 DEPLOY_MODE="source"
 IMAGE_REF=""
@@ -124,7 +133,10 @@ if [[ "${DEPLOY_MODE}" == "source" ]]; then
     --environment "${ENV_NAME}" \
     --source . \
     --ingress external \
-    --target-port 8080
+    --target-port 8000 \
+    --env-vars "${ENV_ARGS[@]}"
+  az containerapp update --name "${APP_NAME}" --resource-group "${RESOURCE_GROUP}" \
+    --min-replicas 0 --max-replicas 1 >/dev/null
 else
   if [[ "${DEPLOY_MODE}" == "local" ]]; then
     if ! command -v docker >/dev/null 2>&1; then
@@ -168,7 +180,9 @@ else
     az containerapp update \
       --name "${APP_NAME}" \
       --resource-group "${RESOURCE_GROUP}" \
-      --image "${IMAGE_TO_DEPLOY}" >/dev/null
+      --image "${IMAGE_TO_DEPLOY}" \
+      --max-replicas 1 \
+      --set-env-vars "${ENV_ARGS[@]}" >/dev/null
   else
     echo "==> Creating Container App ${APP_NAME} with image ${IMAGE_TO_DEPLOY}"
     create_args=(
@@ -177,7 +191,10 @@ else
       --environment "${ENV_NAME}"
       --image "${IMAGE_TO_DEPLOY}"
       --ingress external
-      --target-port 8080
+      --target-port 8000
+      --min-replicas 0
+      --max-replicas 1
+      --env-vars "${ENV_ARGS[@]}"
     )
     if [[ -n "${REGISTRY_SERVER}" ]]; then
       create_args+=(--registry-server "${REGISTRY_SERVER}")
