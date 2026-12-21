@@ -52,20 +52,24 @@ $LinuxUrl    = if ($Assets.ContainsKey($LinuxAsset))    { $Assets[$LinuxAsset].b
 $ChecksumUrl = if ($Assets.ContainsKey($ChecksumAsset)) { $Assets[$ChecksumAsset].browser_download_url } else { $null }
 
 # Download and parse checksums
+# Fail closed: without a published checksum for a binary, nothing is installed.
 $Checksums = @{}
-if ($ChecksumUrl) {
-    Write-Step "Fetching checksums..."
-    try {
-        $Raw = (Invoke-WebRequest -Uri $ChecksumUrl -Headers @{ "User-Agent" = "StealthOps-Installer" }).Content
-        foreach ($Line in ($Raw -split "`n")) {
-            $Line = $Line.Trim()
-            if ($Line) {
-                $Parts = $Line -split '\s+', 2
-                if ($Parts.Count -eq 2) { $Checksums[$Parts[1]] = $Parts[0] }
-            }
-        }
-    } catch {
-        Write-Warn "Could not fetch checksums -- SHA256 verification will be skipped."
+if (-not $ChecksumUrl) {
+    Write-Host "  ERROR: release $Tag has no checksums.txt; refusing to install unverified binaries." -ForegroundColor Red
+    exit 1
+}
+Write-Step "Fetching checksums..."
+try {
+    $Raw = (Invoke-WebRequest -Uri $ChecksumUrl -UseBasicParsing -Headers @{ "User-Agent" = "StealthOps-Installer" }).Content
+    if ($Raw -is [byte[]]) { $Raw = [System.Text.Encoding]::UTF8.GetString($Raw) }
+} catch {
+    Write-Host "  ERROR: could not download checksums.txt ($_); refusing to install unverified binaries." -ForegroundColor Red
+    exit 1
+}
+foreach ($Line in ($Raw -split "`n")) {
+    $Parts = $Line.Trim() -split '\s+'
+    if ($Parts.Count -eq 2 -and $Parts[0] -match '^[0-9a-fA-F]{64}$') {
+        $Checksums[$Parts[1].TrimStart('*')] = $Parts[0].ToLower()
     }
 }
 
@@ -82,19 +86,20 @@ function Install-Asset {
         exit 1
     }
     $Expected = $Checksums[$AssetName]
-    if ($Expected) {
-        $Actual = (Get-FileHash $Tmp -Algorithm SHA256).Hash.ToLower()
-        if ($Actual -ne $Expected) {
-            Remove-Item $Tmp -Force
-            Write-Host "  ERROR: SHA256 mismatch for $AssetName" -ForegroundColor Red
-            Write-Host "    expected: $Expected"
-            Write-Host "    got:      $Actual"
-            exit 1
-        }
-        Write-Ok "SHA256 verified"
-    } else {
-        Write-Warn "No checksum for $AssetName -- skipping verification"
+    if (-not $Expected) {
+        Remove-Item $Tmp -Force
+        Write-Host "  ERROR: checksums.txt has no SHA-256 for $AssetName; nothing installed." -ForegroundColor Red
+        exit 1
     }
+    $Actual = (Get-FileHash $Tmp -Algorithm SHA256).Hash.ToLower()
+    if ($Actual -ne $Expected) {
+        Remove-Item $Tmp -Force
+        Write-Host "  ERROR: SHA256 mismatch for $AssetName (nothing installed)" -ForegroundColor Red
+        Write-Host "    expected: $Expected"
+        Write-Host "    got:      $Actual"
+        exit 1
+    }
+    Write-Ok "SHA256 verified"
     Move-Item -Path $Tmp -Destination $DestPath -Force
 }
 

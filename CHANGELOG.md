@@ -13,6 +13,7 @@ Release notes per version, newest first. Binaries and checksums are on the [rele
 - `--web` and the console `web` command refuse a non-loopback `--host` in personal mode (no login, this machine's keys) unless `SERVER_MODE` / `TRAINING_MODE` is set or `--allow-remote-personal` is given; a remote personal dashboard shows keys masked.
 - Docker / cloud: the container refuses to start without `TRAINING_MODE` or `SERVER_MODE` (the example `.env` used `CLOUD_*` variables nothing reads, so a VM set up from it ran the personal dashboard with no login). `.env.example` now uses the real variable names and lists every provider key; `deploy/gcp.sh` and `deploy/azure.sh` read `.env`, refuse personal mode, use the image's port 8000 (they pointed at 8080) and run one instance (jobs and logins live in memory). The image honours `$PORT` and keeps the key folder on the volume.
 - Rate limiting behind the container's nginx sees each client again: `FORWARDED_ALLOW_IPS` sets who may send `X-Forwarded-For` (the image sets `*`; outside a container the default stays 127.0.0.1). Before, every user shared one bucket because nginx reaches the container from the Docker bridge, not 127.0.0.1.
+- `update` and both installers fail closed: no `checksums.txt`, no SHA-256 line for exactly that binary, or a mismatch means nothing is installed (they used to warn and install anyway). `install.sh` matches the asset name exactly and refuses when neither `sha256sum` nor `shasum` exists.
 
 ## v1.1.72
 

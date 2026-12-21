@@ -76,3 +76,66 @@ class TestRestart:
         monkeypatch.setattr(subprocess, "run", lambda cmd, env: seen.update(cmd=cmd, env=env) or Done())
         assert updater.restart(["main.py"]) == 3
         assert "_PYI_ARCHIVE_FILE" not in seen["env"] and seen["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+
+
+class TestFailClosed:
+    """No published checksum, an unreadable one, or a mismatch: nothing is installed."""
+
+    BIN = b"new-binary-bytes"
+
+    def _release(self, monkeypatch, tmp_path, checksums: str | None):  # noqa: ANN001, ANN202
+        import hashlib
+        import io
+        exe = tmp_path / "stealthops.exe"
+        exe.write_bytes(b"old-binary")
+        assets = [{"name": updater._asset_name(), "browser_download_url": "https://dl.example/bin", "size": 16}]
+        if checksums is not None:
+            assets.append({"name": "checksums.txt", "browser_download_url": "https://dl.example/sums"})
+        monkeypatch.setattr(updater, "_fetch_latest", lambda: {"tag_name": "v99.0.0", "assets": assets})
+        monkeypatch.setattr(updater, "_current_exe", lambda: exe)
+        monkeypatch.setattr(updater.sys, "frozen", True, raising=False)
+        monkeypatch.setattr(updater, "_write_state", lambda state: None)
+        good = hashlib.sha256(self.BIN).hexdigest()
+        body = {"https://dl.example/bin": self.BIN,
+                "https://dl.example/sums": (checksums or "").replace("GOOD", good).encode()}
+
+        class Resp(io.BytesIO):
+            def __enter__(self):  # noqa: ANN204
+                return self
+
+            def __exit__(self, *a):  # noqa: ANN002, ANN204
+                return False
+
+        def fake_urlopen(req, timeout=None):  # noqa: ANN001, ANN202
+            return Resp(body[req.full_url])
+        monkeypatch.setattr(updater.urllib.request, "urlopen", fake_urlopen)
+        return exe
+
+    def test_no_checksums_file_installs_nothing(self, monkeypatch, tmp_path, capsys) -> None:  # noqa: ANN001
+        exe = self._release(monkeypatch, tmp_path, None)
+        updater.do_update(use_color=False)
+        assert exe.read_bytes() == b"old-binary"
+        assert "no checksums.txt" in capsys.readouterr().out
+
+    def test_no_line_for_asset_installs_nothing(self, monkeypatch, tmp_path, capsys) -> None:  # noqa: ANN001
+        exe = self._release(monkeypatch, tmp_path, "GOOD  " + updater._asset_name() + ".sig\n")
+        updater.do_update(use_color=False)
+        assert exe.read_bytes() == b"old-binary"
+        assert "nothing was installed" in capsys.readouterr().out
+
+    def test_mismatch_installs_nothing(self, monkeypatch, tmp_path, capsys) -> None:  # noqa: ANN001
+        exe = self._release(monkeypatch, tmp_path, "0" * 64 + "  " + updater._asset_name() + "\r\n")
+        updater.do_update(use_color=False)
+        assert exe.read_bytes() == b"old-binary"
+        assert "mismatch" in capsys.readouterr().out
+
+    def test_verified_download_installs(self, monkeypatch, tmp_path, capsys) -> None:  # noqa: ANN001
+        exe = self._release(monkeypatch, tmp_path, "GOOD  " + updater._asset_name() + "\r\n")
+        updater.do_update(use_color=False)
+        assert exe.read_bytes() == self.BIN
+        assert "SHA256 verified" in capsys.readouterr().out
+
+    def test_parse_checksums_exact_name(self) -> None:
+        text = f"{'a' * 64}  stealthops-linux-x64.sig\n{'b' * 64} *stealthops-linux-x64\r\n"
+        assert updater.parse_checksums(text, "stealthops-linux-x64") == "b" * 64
+        assert updater.parse_checksums("nothex  stealthops-linux-x64", "stealthops-linux-x64") is None

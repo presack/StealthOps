@@ -179,6 +179,35 @@ def cleanup_old_binary() -> None:
             pass
 
 
+def parse_checksums(text: str, asset_name: str) -> str | None:
+    """The SHA-256 listed for exactly `asset_name` in a sha256sum-style file, or None."""
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == asset_name:
+            digest = parts[0].lower()
+            if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+                return digest
+    return None
+
+
+def expected_checksum(assets: dict, asset_name: str) -> tuple[str | None, str]:
+    """(sha256, "") from the release's checksums.txt, or (None, why not)."""
+    entry = assets.get("checksums.txt")
+    if not entry:
+        return None, "the release has no checksums.txt, so the download can't be verified"
+    try:
+        req = urllib.request.Request(entry["browser_download_url"],
+                                     headers={"User-Agent": f"StealthOps/{__version__}"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            text = resp.read(1_000_000).decode("utf-8", "replace")
+    except Exception as exc:
+        return None, f"could not download checksums.txt ({exc})"
+    digest = parse_checksums(text, asset_name)
+    if not digest:
+        return None, f"checksums.txt has no SHA-256 for {asset_name}"
+    return digest, ""
+
+
 def do_update(use_color: bool = True) -> str | None:
     """Interactive update: fetch latest GitHub release and replace the running binary."""
     if not getattr(sys, "frozen", False):
@@ -217,21 +246,13 @@ def do_update(use_color: bool = True) -> str | None:
     asset_url = assets[asset_name]["browser_download_url"]
     asset_size = assets[asset_name].get("size", 0)
 
-    expected_sha256: str | None = None
-    if "checksums.txt" in assets:
-        try:
-            req = urllib.request.Request(
-                assets["checksums.txt"]["browser_download_url"],
-                headers={"User-Agent": f"StealthOps/{__version__}"},
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                for line in resp.read().decode().splitlines():
-                    parts = line.split()
-                    if len(parts) == 2 and parts[1] == asset_name:
-                        expected_sha256 = parts[0]
-                        break
-        except Exception:
-            pass
+    # Fail closed: no published checksum for this binary means nothing is installed.
+    expected_sha256, checksum_error = expected_checksum(assets, asset_name)
+    if not expected_sha256:
+        print(f"[update] error: {checksum_error}; nothing was installed")
+        print(f"[update] download it yourself from https://github.com/presack/StealthOps/releases/tag/{tag}")
+        print("")
+        return
 
     size_str = f"{asset_size / 1_048_576:.1f} MB" if asset_size else "unknown size"
     print(f"[update] downloading {tag} ({size_str})...")
@@ -259,14 +280,13 @@ def do_update(use_color: bool = True) -> str | None:
         print("")
         return
 
-    if expected_sha256:
-        actual = hashlib.sha256(tmp_path.read_bytes()).hexdigest()
-        if actual != expected_sha256:
-            tmp_path.unlink(missing_ok=True)
-            print("[update] error: SHA256 mismatch — download may be corrupted, try again")
-            print("")
-            return
-        print("[update] SHA256 verified")
+    actual = hashlib.sha256(tmp_path.read_bytes()).hexdigest()
+    if actual != expected_sha256:
+        tmp_path.unlink(missing_ok=True)
+        print("[update] error: SHA256 mismatch (download corrupted or altered); nothing was installed")
+        print("")
+        return
+    print("[update] SHA256 verified")
 
     old_path = Path(str(current) + ".old")
     try:

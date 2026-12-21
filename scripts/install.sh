@@ -103,12 +103,16 @@ CHECKSUM_URL="$(_asset_url "checksums.txt" "$RELEASE_JSON")"
 
 # ── Download checksums ────────────────────────────────────────────────────────
 
-EXPECTED_SHA=""
-if [ -n "$CHECKSUM_URL" ]; then
-  step "Fetching checksums..."
-  CHECKSUMS="$(curl -fsSL -H "User-Agent: StealthOps-Installer" "$CHECKSUM_URL")" || true
-  EXPECTED_SHA="$(echo "$CHECKSUMS" | grep "$ASSET" | awk '{print $1}')"
-fi
+# Fail closed: without a published checksum for exactly this asset nothing is installed.
+[ -n "$CHECKSUM_URL" ] || die "Release $TAG has no checksums.txt; refusing to install an unverified binary."
+step "Fetching checksums..."
+CHECKSUMS="$(curl -fsSL -H "User-Agent: StealthOps-Installer" "$CHECKSUM_URL")" \
+  || die "Could not download checksums.txt; refusing to install an unverified binary."
+EXPECTED_SHA="$(printf '%s\n' "$CHECKSUMS" | tr -d '\r' | awk -v asset="$ASSET" '{ name = $2; sub(/^\*/, "", name) } name == asset { print tolower($1); exit }')"
+case "$EXPECTED_SHA" in
+  [0-9a-f]*) [ "${#EXPECTED_SHA}" -eq 64 ] || die "checksums.txt has no valid SHA-256 for $ASSET; refusing to install." ;;
+  *) die "checksums.txt has no SHA-256 for $ASSET; refusing to install an unverified binary." ;;
+esac
 
 # ── Download binary ───────────────────────────────────────────────────────────
 
@@ -121,26 +125,21 @@ curl -fsSL --progress-bar -H "User-Agent: StealthOps-Installer" "$ASSET_URL" -o 
 
 # ── SHA256 verification ───────────────────────────────────────────────────────
 
-if [ -n "$EXPECTED_SHA" ]; then
-  if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL_SHA="$(sha256sum "$TMP_FILE" | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL_SHA="$(shasum -a 256 "$TMP_FILE" | awk '{print $1}')"
-  else
-    warn "No sha256sum or shasum found — skipping verification"
-    ACTUAL_SHA="$EXPECTED_SHA"
-  fi
-
-  if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-    printf "  \033[31mERROR: SHA256 mismatch for %s\033[0m\n" "$ASSET" >&2
-    printf "    expected: %s\n" "$EXPECTED_SHA" >&2
-    printf "    got:      %s\n" "$ACTUAL_SHA" >&2
-    exit 1
-  fi
-  ok "SHA256 verified"
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(sha256sum "$TMP_FILE" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(shasum -a 256 "$TMP_FILE" | awk '{print $1}')"
 else
-  warn "No checksum available — skipping verification"
+  die "Neither sha256sum nor shasum is installed, so the download can't be verified; install coreutils and retry."
 fi
+
+if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+  printf "  \033[31mERROR: SHA256 mismatch for %s (nothing installed)\033[0m\n" "$ASSET" >&2
+  printf "    expected: %s\n" "$EXPECTED_SHA" >&2
+  printf "    got:      %s\n" "$ACTUAL_SHA" >&2
+  exit 1
+fi
+ok "SHA256 verified"
 
 # ── Install ───────────────────────────────────────────────────────────────────
 
