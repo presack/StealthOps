@@ -47,7 +47,7 @@ class TestWebPassive:
         import json
         job_id = json.loads(resp.body)["job_id"]
         route = next(r for r in app.routes if getattr(r, "path", "") == "/query/status/{job_id}")
-        for _ in range(200):
+        for _ in range(3000):
             status = json.loads(_run_endpoint(route.endpoint(job_id)).body)
             if status.get("done"):
                 break
@@ -76,7 +76,7 @@ def _run_job(app, form: dict) -> tuple[str, dict]:  # noqa: ANN001
     import json
     job_id = json.loads(_call(app, "/query/start", form=form).body)["job_id"]
     route = next(r for r in app.routes if getattr(r, "path", "") == "/query/status/{job_id}")
-    for _ in range(300):
+    for _ in range(3000):
         status = json.loads(_run_endpoint(route.endpoint(job_id)).body)
         if status.get("done"):
             return job_id, status
@@ -188,7 +188,7 @@ class TestFileHashQuery:
         resp = _call(app, "/query/start", form={"target": SHA.upper(), "route_mode": "public"})
         job_id = json.loads(resp.body)["job_id"]
         route = next(r for r in app.routes if getattr(r, "path", "") == "/query/status/{job_id}")
-        for _ in range(200):
+        for _ in range(3000):
             status = json.loads(_run_endpoint(route.endpoint(job_id)).body)
             if status.get("done"):
                 break

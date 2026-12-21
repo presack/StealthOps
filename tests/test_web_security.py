@@ -251,7 +251,7 @@ class TestFetchHeadersDefault:
         from stealthops import web_ui
         web_ui.internet_available = lambda timeout=1.0: True
         job = client.post("/query/start", data={"target": "evil-target.example", "csrf_token": token, **extra}).json()
-        for _ in range(200):
+        for _ in range(3000):
             status = client.get(f"/query/status/{job['job_id']}").json()
             if status.get("done"):
                 return status

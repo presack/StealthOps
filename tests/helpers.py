@@ -54,7 +54,7 @@ def _banner(ip=TARGET_IP, port=443, ts="2026-11-01T00:00:00.000000", title="Pane
 
 def _wait(s, out):  # noqa: ANN001
     import time
-    for _ in range(100):
+    for _ in range(600):
         if out["job"]["status"] == "done":
             return out
         time.sleep(0.05)

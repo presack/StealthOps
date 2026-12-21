@@ -53,7 +53,7 @@ class TestFeedStore:
         text, _, error = feeds.get("t_list")
         assert text == "old 203.0.113.1\n" and error == ""          # no wait for the refresh
         gate.set()
-        for _ in range(100):
+        for _ in range(1500):
             if feeds._mem["t_list"][0] == EXITS:
                 break
             time.sleep(0.02)

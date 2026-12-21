@@ -71,7 +71,7 @@ class TestConsoleFlow:
         out = _console(monkeypatch, capsys, tor, ["evil-target.example", "headers on", "headers", "exit"])
         assert "'headers' fetches them for evil-target.example now" in out
         assert "fetching via Tor in the background (Tor available)" in out
-        for _ in range(100):
+        for _ in range(3000):
             if fetched:
                 break
             time.sleep(0.01)

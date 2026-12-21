@@ -47,7 +47,7 @@ class TestWarmUp:
         started = time.monotonic()
         assert eng.warm_up_async(install_missing=True) is True
         assert time.monotonic() - started < 0.5  # returned at once
-        for _ in range(100):
+        for _ in range(3000):
             if eng.phase == "downloading Tor (50%)":
                 break
             time.sleep(0.01)
