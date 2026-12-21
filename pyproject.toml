@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "stealthops"
 dynamic = ["version"]
-description = "Privacy-first infrastructure investigation for threat intel and incident response: 25 intel sources, pivots, cases and an MCP server for AI agents. Tor wherever the target could see you."
+description = "Privacy-first infrastructure-investigation workbench for threat intel and incident response: 25 intel sources, pivots, cases and an MCP server for AI agents. Tor wherever the target could see you."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

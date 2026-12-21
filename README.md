@@ -1,6 +1,6 @@
 # StealthOps
 
-Privacy-first infrastructure investigation for threat intelligence and incident response analysts. DNS, RDAP/WHOIS, mail authentication, Microsoft 365 / Google Workspace tenant discovery, cloud hosting attribution and 25 enrichment providers, plus pivots (reverse NS/MX/WHOIS, TXT tokens, certificate transparency, Shodan, Censys, urlscan, malware samples), a local case store with STIX export, and an MCP server that lets an AI assistant investigate under rules the server enforces, not the prompt. Tor wherever the target could see you.
+A privacy-first infrastructure-investigation workbench for threat intelligence and incident response analysts. DNS, RDAP/WHOIS, mail authentication, Microsoft 365 / Google Workspace tenant discovery, cloud hosting attribution and 25 enrichment providers, plus pivots (reverse NS/MX/WHOIS, TXT tokens, certificate transparency, Shodan, Censys, urlscan, malware samples), a local case store with STIX export, and an MCP server that lets an AI assistant investigate under rules the server enforces, not the prompt. Tor wherever the target could see you.
 
 ![Web dashboard](https://raw.githubusercontent.com/presack/StealthOps/main/assets/screenshot-web-result.png)
 

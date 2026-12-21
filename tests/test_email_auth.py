@@ -176,3 +176,55 @@ class TestNullMx:
         assert "null MX (RFC 7505)" in text and "None: 0" not in text
         from stealthops.bulk import flatten_result
         assert flatten_result(DOMAIN, {"mx": mx})["MX Hosts"] == "null MX (no mail)"
+
+
+class TestNoPtrRecord:
+    """An IP without a PTR record is a normal answer: no error lines in the report."""
+
+    def _nx(self, monkeypatch) -> None:  # noqa: ANN001
+        def fake_dns(self, name, rtype):  # noqa: ANN001, ANN202
+            if rtype == "PTR":
+                raise DnsNameError(f"NXDOMAIN: {name} does not exist")
+            return [], None
+        monkeypatch.setattr(StealthQueryEngine, "_dns", fake_dns)
+
+    def test_address_lookup_reports_no_ptr_without_error(self, netjail, monkeypatch) -> None:  # noqa: ANN001
+        self._nx(monkeypatch)
+        address = make_engine("public").address_lookup("1.0.0.1", {})
+        assert "address_lookup_error" not in address
+        assert address["reverse_dns"].startswith("none")
+
+    def test_report_has_no_ptr_error(self, netjail, monkeypatch) -> None:  # noqa: ANN001
+        self._nx(monkeypatch)
+        from stealthops.formatter import format_cli_report
+        engine = make_engine("public")
+        address = engine.address_lookup("1.0.0.1", {})
+        dns = {"domain": "1.0.0.1", "ptr": []}
+        text = format_cli_report({"address": address, "dns": dns, "mx": {"domain": "1.0.0.1", "mx": []},
+                                  "whois": {}, "network_whois": {}, "headers": {"skipped": True}})
+        assert "Reverse DNS: none" in text
+        assert "ptr_error" not in text and "Address Lookup Error" not in text
+
+    def test_ip_report_hides_empty_domain_sections(self) -> None:
+        from stealthops.formatter import format_cli_report
+        base = {"address": {"query": "1.0.0.1", "addresses": ["1.0.0.1"], "reverse_dns": "none"},
+                "dns": {"domain": "1.0.0.1", "ptr": []}, "mx": {"domain": "1.0.0.1", "mx": []},
+                "whois": {"whois_error": "unable to derive domain for whois from IP target"},
+                "network_whois": {"asn": 64500}, "headers": {"skipped": True}}
+        text = format_cli_report(base)
+        for gone in ("=== WHOIS", "=== DNS SUMMARY", "=== MX RECORDS", "=== NS RECORDS", "=== TXT RECORDS",
+                     "unable to derive domain"):
+            assert gone not in text, gone
+        assert "=== NETWORK WHOIS" in text
+
+    def test_ip_with_derived_domain_keeps_its_sections(self) -> None:
+        from stealthops.formatter import format_cli_report
+        text = format_cli_report({
+            "address": {"query": "1.0.0.1", "canonical_name": "host.evil-target.example",
+                        "derived_domain": "evil-target.example"},
+            "dns": {"domain": "1.0.0.1", "ns": ["ns1.evil-target.example"], "txt": []},
+            "mx": {"domain": "1.0.0.1", "mx": []},
+            "whois": {"domain_whois_record": "Domain Name: EVIL-TARGET.EXAMPLE"},
+            "network_whois": {}, "headers": {"skipped": True}})
+        assert "=== WHOIS" in text and "=== NS RECORDS" in text and "ns1.evil-target.example" in text
+        assert "=== TXT RECORDS" not in text and "=== DNS SUMMARY" not in text

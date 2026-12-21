@@ -128,6 +128,9 @@ def default_block_non_tor(route_mode: str, requested: bool | None = None) -> boo
     return normalize_route_mode(route_mode) == "strict"
 
 
+NO_PTR_NOTE = "none (no PTR record for this address)"
+
+
 class DnsNameError(Exception):
     """Authoritative NXDOMAIN — not a transport failure, so never retried."""
 

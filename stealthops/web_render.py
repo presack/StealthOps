@@ -846,7 +846,13 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
         and not whois_record
     )
 
-    if ip_reverse_lookup_failed:
+    if is_ip_query and address_data.get("reverse_dns") and not address_error:
+        address_panel_html = (
+            "<p class='text-slate-100 text-sm'>" + html.escape(query_value) + "</p>"
+            "<p class='text-slate-300 text-sm mt-1'>No reverse DNS name: the address has no PTR record "
+            "(common, and not an error).</p>"
+        )
+    elif ip_reverse_lookup_failed:
         address_panel_html = (
             "<p class='text-slate-100 text-sm'><span class='text-amber-300'>lookup failed</span> "
             + html.escape(query_value)

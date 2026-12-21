@@ -148,7 +148,7 @@ if (-not $Notes) {
 $Summary = if ($Notes) { "$Notes`n`n---`n" } else { "" }
 $ReleaseNotes = @"
 $Summary
-StealthOps ${Version}: privacy-first infrastructure investigation for threat intel and incident response. Tor wherever the target could see you.
+StealthOps ${Version}: a privacy-first infrastructure-investigation workbench for threat intel and incident response. Tor wherever the target could see you.
 
 **Install (Windows — no admin required)**
 

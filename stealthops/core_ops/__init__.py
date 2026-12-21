@@ -615,6 +615,8 @@ class StealthQueryEngine(
         if is_ip and not passive:
             try:
                 dns_data["ptr"] = self._route_dns(self._reverse_name(lookup_target), "PTR")
+            except DnsNameError:
+                dns_data["ptr"] = []  # no PTR record: the address section says so
             except Exception as ptr_exc:
                 dns_data["ptr_error"] = self._short_error(ptr_exc)
 

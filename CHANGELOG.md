@@ -2,6 +2,12 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
+## Unreleased
+
+- Tagline: "Privacy-first infrastructure-investigation workbench for threat intel and incident response".
+- Console `web` works in pip / pipx installs (it started the server from a `main.py` those installs don't have, and the server died silently while the console printed its address); the console now reports a web server that stops at startup, with the reason.
+- IP lookups without a PTR record say `Reverse DNS: none (no PTR record for this address)` instead of reporting `ptr_error: domain does not exist` and an address lookup error; the web panel says the same. IP reports also leave out the domain-only sections (WHOIS, DNS summary, MX, NS, TXT) unless the IP's reverse DNS name gives them something to show; NETWORK WHOIS covers the IP.
+
 ## v1.1.71
 
 - README: a graphic of the services StealthOps works with (each company's own icon where its rules allow, names otherwise), built from the provider list by `scripts/integrations_graphic.py`; icon sources and the reasons for name-only entries in `assets/logos/SOURCES.md`.

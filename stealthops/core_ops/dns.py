@@ -17,6 +17,7 @@ from stealthops.core_ops._common import (
     DNS_LIFETIME_SECONDS,
     DOH_TIMEOUT_SECONDS,
     DnsNameError,
+    NO_PTR_NOTE,
     _DNS_TYPE_CODES,
     _DOH_URL,
 )
@@ -314,7 +315,11 @@ class DnsMixin:
                         result["aliases"] = [str(v).rstrip(".") for v in ptr_values[1:]]
                 else:
                     result["canonical_name"] = domain
-                    result["address_lookup_error"] = "host not found"
+                    result["reverse_dns"] = NO_PTR_NOTE
+            except DnsNameError:
+                # No PTR record is a normal answer for many addresses, not a failure.
+                result["canonical_name"] = domain
+                result["reverse_dns"] = NO_PTR_NOTE
             except Exception as exc:
                 result["canonical_name"] = domain
                 result["address_lookup_error"] = self._short_error(exc)

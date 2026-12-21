@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import os
 import shlex
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
 from stealthops.winconsole import read_line
@@ -71,10 +73,13 @@ def run_web_background(
     tor_update = args.tor_update
 
     _main_py = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py")
+    web_args = ["--web", "--host", host, "--port", port, "--tor-update", tor_update]
     if getattr(sys, "frozen", False):
-        cmd = [sys.executable, "--web", "--host", host, "--port", port, "--tor-update", tor_update]
+        cmd = [sys.executable, *web_args]
+    elif os.path.isfile(_main_py):
+        cmd = [sys.executable, _main_py, *web_args]           # source checkout
     else:
-        cmd = [sys.executable, _main_py, "--web", "--host", host, "--port", port, "--tor-update", tor_update]
+        cmd = [sys.executable, "-m", "stealthops", *web_args]  # pip / pipx install: no main.py
 
     if args.tor_update_manifest:
         cmd.extend(["--tor-update-manifest", args.tor_update_manifest])
@@ -83,12 +88,34 @@ def run_web_background(
     if getattr(args, "mode", None):
         cmd.extend(["--mode", args.mode])
 
-    return subprocess.Popen(
+    proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
+    # Keep only the last few stderr lines in memory (never on disk: request lines can name
+    # targets), so a server that dies at startup can say why.
+    proc.stderr_tail = collections.deque(maxlen=8)  # type: ignore[attr-defined]
+
+    def _drain() -> None:
+        for raw in iter(proc.stderr.readline, b""):
+            proc.stderr_tail.append(raw.decode("utf-8", "replace").rstrip())  # type: ignore[attr-defined]
+
+    threading.Thread(target=_drain, daemon=True, name="web-stderr").start()
+    return proc
+
+
+def web_start_failure(proc: subprocess.Popen, wait: float = 2.0) -> str | None:
+    """None while the background web server is still up after `wait` seconds, else a short reason."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            time.sleep(0.1)  # let the drain thread pick up the last lines
+            tail = [line for line in getattr(proc, "stderr_tail", []) if line.strip()]
+            return f"exit code {proc.returncode}" + (f": {tail[-1]}" if tail else "")
+        time.sleep(0.1)
+    return None
 
 
 class ConsoleSession(
@@ -470,6 +497,13 @@ class ConsoleSession(
         print(f"Starting web server in background on {host}:{port}")
         print("")
         self.web_process = run_web_background(self.args, host_override=host, port_override=port)
+        failure = web_start_failure(self.web_process)
+        if failure:
+            print(f"[web] the web server stopped at startup ({failure})")
+            print(f"      run it in the foreground to see the full error:  stealthops --web --port {port}")
+            print("")
+            self.web_process = None
+            return _HANDLED
         print(f"[web] pid={self.web_process.pid} url=http://{host}:{port}")
         print("")
         return _HANDLED

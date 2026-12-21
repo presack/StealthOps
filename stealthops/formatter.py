@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import ipaddress
 import os
 import re
 import sys
@@ -101,6 +102,7 @@ def human_label(key: str) -> str:
         "aliases": "Aliases",
         "addresses": "Addresses",
         "address_lookup_error": "Address Lookup Error",
+        "reverse_dns": "Reverse DNS",
         "status_code": "Status Code",
         "final_url": "Final URL",
         "tor_routed": "Tor Routed",
@@ -210,19 +212,31 @@ def format_cli_report(result: dict, full: bool = False) -> str:
         lines.append("[passive-only] third-party sources only: live DNS, MX, PTR and HTTP headers were not queried")
         lines.append("")
     lines.append("=== ADDRESS LOOKUP ===  [source: resolver + DNS records]")
-    for field in ["query", "canonical_name", "derived_domain", "aliases", "addresses", "address_lookup_error"]:
+    for field in ["query", "canonical_name", "derived_domain", "aliases", "addresses", "reverse_dns", "address_lookup_error"]:
         if field in address_data:
             value = address_data[field]
             if isinstance(value, list):
                 value = ", ".join(str(v) for v in value) if value else "-"
             lines.append(f"{human_label(field)}: {value}")
 
-    lines.append("")
-    lines.append("=== WHOIS ===  [source: whois <domain>]")
+    # IP targets: the domain-only sections (WHOIS, DNS summary, MX, NS, TXT) are shown only when
+    # they hold something, e.g. a domain derived from the PTR name.  NETWORK WHOIS covers the IP.
+    try:
+        ipaddress.ip_address(str(address_data.get("query") or "").strip())
+        ip_target = True
+    except ValueError:
+        ip_target = False
+
     whois_record = str(whois_data.get("domain_whois_record", "")).strip()
     whois_error = str(whois_data.get("whois_error", "")).strip()
     whois_sparse = str(whois_data.get("whois_sparse_warning", "")).strip()
-    if whois_record:
+    show_whois = not ip_target or bool(whois_record or address_data.get("derived_domain"))
+    if show_whois:
+        lines.append("")
+        lines.append("=== WHOIS ===  [source: whois <domain>]")
+    if not show_whois:
+        pass
+    elif whois_record:
         lines.extend(whois_record.splitlines())
     elif whois_error:
         lines.append(f"WHOIS Error: {whois_error}")
@@ -234,30 +248,35 @@ def format_cli_report(result: dict, full: bool = False) -> str:
     if scope_warning:
         lines.append(f"[!] Registration scope: {scope_warning}")
 
-    lines.append("")
-    lines.append("=== DNS SUMMARY ===  [source: dns query A/AAAA]")
-    lines.append(f"domain: {dns_data.get('domain', '-')}")
-    lines.append(f"A: {', '.join(dns_data.get('a', [])) or '-'}")
-    lines.append(f"AAAA: {', '.join(dns_data.get('aaaa', [])) or '-'}")
+    if not ip_target:
+        lines.append("")
+        lines.append("=== DNS SUMMARY ===  [source: dns query A/AAAA]")
+        lines.append(f"domain: {dns_data.get('domain', '-')}")
+        lines.append(f"A: {', '.join(dns_data.get('a', [])) or '-'}")
+        lines.append(f"AAAA: {', '.join(dns_data.get('aaaa', [])) or '-'}")
     dnssec = result.get("dnssec")
-    if isinstance(dnssec, dict):
+    if isinstance(dnssec, dict) and not ip_target:
         lines.append(f"DNSSEC: {dnssec.get('status') or dnssec.get('error') or '-'}"
                      + (f" ({dnssec['zone']})" if dnssec.get("zone") and dnssec.get("zone") != dns_data.get("domain") else ""))
 
-    lines.append("")
-    lines.append("=== MX RECORDS ===  [source: dns query MX]")
-    lines.append(f"Domain: {mx_data.get('domain', '-')}")
     mx_records = mx_data.get("mx", [])
-    if mx_data.get("null_mx"):
+    show_mx = not ip_target or bool(mx_records or mx_data.get("null_mx"))
+    if show_mx:
+        lines.append("")
+        lines.append("=== MX RECORDS ===  [source: dns query MX]")
+        lines.append(f"Domain: {mx_data.get('domain', '-')}")
+    if not show_mx:
+        pass
+    elif mx_data.get("null_mx"):
         lines.append("- null MX (RFC 7505): the domain accepts no mail")
     elif mx_records:
         for entry in mx_records:
             lines.append(f"- {entry.get('priority', '-')}: {entry.get('host', '-')}")
     else:
         lines.append("- none")
-    if "mx_warning" in mx_data:
+    if show_mx and "mx_warning" in mx_data:
         lines.append(f"mx_warning: {mx_data.get('mx_warning')}")
-    if "mx_error" in mx_data:
+    if show_mx and "mx_error" in mx_data:
         lines.append(f"mx_error: {mx_data.get('mx_error')}")
 
     tenant_data = result.get("tenant")
@@ -315,23 +334,16 @@ def format_cli_report(result: dict, full: bool = False) -> str:
                 value = ", ".join(str(v) for v in value) if value else "-"
             lines.append(f"{human_label(field)}: {value}")
 
-    lines.append("")
-    lines.append("=== NS RECORDS ===  [source: dns query NS]")
-    ns_records = dns_data.get("ns", [])
-    if ns_records:
-        for value in ns_records:
-            lines.append(f"- {value}")
-    else:
-        lines.append("- none")
-
-    lines.append("")
-    lines.append("=== TXT RECORDS ===  [source: dns query TXT]")
-    txt_records = dns_data.get("txt", [])
-    if txt_records:
-        for value in txt_records:
-            lines.append(f"- {value}")
-    else:
-        lines.append("- none")
+    for title, key in (("NS RECORDS", "ns"), ("TXT RECORDS", "txt")):
+        records = dns_data.get(key, [])
+        if ip_target and not records:
+            continue
+        lines.append("")
+        lines.append(f"=== {title} ===  [source: dns query {key.upper()}]")
+        if records:
+            lines.extend(f"- {value}" for value in records)
+        else:
+            lines.append("- none")
 
     lines.append("")
     lines.extend(format_headers_section(headers_data))
