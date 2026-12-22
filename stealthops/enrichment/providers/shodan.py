@@ -137,7 +137,6 @@ def run(target: str, key: str) -> dict[str, Any]:
         extra["certificates"] = certificates[:10]
     if sslbl_matches:
         extra["sslbl_matches"] = sslbl_matches
-        extra["risk"] = "high"
     if sslbl_error:
         extra["sslbl_error"] = f"partial: {sslbl_error}"
     return {

@@ -233,8 +233,6 @@ def _summarize(target_type: str, argument: str, commands: list[str], checks: lis
         out["plan_usage"] = plan
     out["verdict"] = verdict(out)
     out["checks"] = checks          # per-command detail (records, passed counts) for MCP / JSON
-    if out["failed_count"]:
-        out["risk_level"] = "high" if listed else "medium"
     return out
 
 

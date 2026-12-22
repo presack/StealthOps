@@ -19,7 +19,9 @@ class TestSpamhausDrop:
     def test_ip_listed_most_specific_first(self, netjail):  # noqa: ANN001
         netjail.responder = lambda m, url, kw: make_response(url, 200, DROP_V4, content_type="application/json")
         out = spamhaus.run("198.51.100.7", "")
-        assert out["listed"] is True and out["risk_level"] == "high" and out["entries_checked"] == 2
+        assert out["listed"] is True and out["entries_checked"] == 2
+        from stealthops import flags
+        assert flags.provider_flags("spamhaus", out)[0]["text"].startswith("listed on DROP")
         assert [m["sblid"] for m in out["drop_matches"]] == ["SBL000001", "SBL000002"]
         spamhaus.run("198.51.100.8", "")
         assert len(netjail.calls) == 1  # the list is downloaded once
@@ -115,7 +117,10 @@ class TestAbuseCh:
         assert out["threatfox_iocs"][0]["link"] == "https://threatfox.abuse.ch/ioc/42/"
         assert out["urlhaus_host"]["url_count"] == 2 and out["urlhaus_online_urls"] == 1
         assert out["feodo_listed"] is True and out["feodo"]["malware"] == "ExampleBot"
-        assert out["risk_level"] == "high" and out["listed"] is True and out["calls_made"] == 2
+        assert out["listed"] is True and out["calls_made"] == 2
+        from stealthops import flags
+        texts = [f["text"] for f in flags.provider_flags("abusech", out)]
+        assert any(t.startswith("ThreatFox:") for t in texts) and any(t.startswith("Feodo Tracker") for t in texts)
         found = {(e["type"], e["value"]) for e in ent.extract("abusech", out)}
         assert ("url", "http://198.51.100.7/a.sh") in found
 
@@ -123,7 +128,9 @@ class TestAbuseCh:
         self._serve(netjail, tf={"query_status": "no_result", "data": "Your search did not yield any results"},
                     uh={"query_status": "no_results"})
         out = abusech.run(TARGET_DOMAIN, "k")
-        assert out["threatfox_ioc_count"] == 0 and out["risk_level"] == "low" and "feodo_listed" not in out
+        assert out["threatfox_ioc_count"] == 0 and "feodo_listed" not in out
+        from stealthops import flags
+        assert flags.provider_flags("abusech", out) == []
         assert "error" not in out
 
     def test_url_payloads(self, netjail):  # noqa: ANN001
@@ -189,7 +196,9 @@ class TestSslbl:
             return make_response(url, 200, host)
         netjail.responder = responder
         out = shodan.run("203.0.113.10", "k")
-        assert out["certificates"][0]["sha1"] == "c" * 40 and out["risk"] == "high"
+        assert out["certificates"][0]["sha1"] == "c" * 40
+        from stealthops import flags
+        assert "SSLBL" in flags.provider_flags("shodan", out)[0]["text"]
         assert out["sslbl_matches"][0]["reason"] == "ExampleRAT C&C" and out["sslbl_matches"][0]["port"] == 443
 
 

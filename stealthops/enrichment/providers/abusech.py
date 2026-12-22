@@ -213,12 +213,8 @@ def run(target: str, key: str) -> dict[str, Any]:
                                                         "as_number", "as_name", "country") if hit.get(k) is not None}
 
     out["calls_made"] = calls
-    high = (any((i.get("confidence") or 0) >= 75 for i in out.get("threatfox_iocs") or [])
-            or (out.get("urlhaus_online_urls") or 0) > 0 or out.get("feodo_listed")
-            or (out.get("urlhaus_url") or {}).get("status") == "online")
     seen = bool(out.get("threatfox_iocs") or out.get("urlhaus_urls") or out.get("urlhaus_url") or out.get("feodo"))
     out["listed"] = seen
-    out["risk_level"] = "high" if high else ("medium" if seen else "low")
     if errors and len(errors) >= calls and not seen:
         out["error"] = "; ".join(errors)
     return out

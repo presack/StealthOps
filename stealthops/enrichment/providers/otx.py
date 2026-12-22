@@ -282,14 +282,8 @@ def run(target: str, key: str) -> dict[str, Any]:
         out["otx_city"] = data.get("city")
         rep_val = int(reputation) if reputation is not None else 0
 
-    if rep_val < 0:
-        out["risk_level"] = "high"
-    elif out["curated_pulse_count"] > 0:
-        out["risk_level"] = "medium"
-    else:
-        out["risk_level"] = "low"
-        if pulse_count:
-            out["risk_note"] = "pulses are uncurated or automated aggregators; count alone is not a verdict"
+    if pulse_count and not out["curated_pulse_count"] and rep_val >= 0:
+        out["pulse_note"] = "pulses are uncurated or automated aggregators; count alone is not a verdict"
     return out
 
 

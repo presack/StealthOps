@@ -50,6 +50,39 @@ def sample_link(sha256: str) -> str:
     return f"{WEB}/sample/{sha256}"
 
 
+# Spam bots (Phorpiex and the like) look up and connect to the mail servers of every domain on their
+# recipient list, so a sandbox run "contacts" hundreds of unrelated domains: any organisation with real
+# mailboxes then turns up in a domain search as if it were part of the operation.  The report that
+# matched is read (one call per flagged sample) and marked when it has that shape.
+SPAMBOT_MIN_CONTACTS = 100      # domains (or hosts, for IP targets) contacted in the matching report
+SPAMBOT_CHECK_MAX = 5           # malicious / suspicious samples checked per lookup, newest first
+SPAMBOT_MAIL_SHARE = 0.10       # share of mail-server names, when no mail-traffic signature fired
+_MAIL_HOST_RE = re.compile(r"(^|\.)(mx|mail|smtp|aspmx|mta|mx\d+|mail\d+|smtp\d+|mx-\w+)[\d-]*\.|"
+                           r"mail\.protection\.outlook\.com$|googlemail\.com$|\.mxmail\.|\.mx\.", re.I)
+_MAIL_SIGNALS = ("mail related port", "mail protocols", "smtp", "sends emails", "spam")
+SPAMBOT_NOISE = "spam_bot_recipient_list"
+
+
+def recipient_list_shape(report: dict[str, Any], target: str, target_type: str) -> dict[str, Any] | None:
+    """{domains_contacted, hosts_contacted, mail_server_names, mail_signal} when a sandbox report looks like a
+    spam bot working through its recipient list (many contacts, mail traffic), else None."""
+    domains = [str(d).lower() for d in report.get("domains") or []]
+    hosts = [str(h) for h in report.get("hosts") or []]
+    contacts = hosts if target_type == "ip" else domains
+    if len(contacts) < SPAMBOT_MIN_CONTACTS:
+        return None
+    texts = [str(s.get(k) or "") for s in report.get("signatures") or [] if isinstance(s, dict)
+             for k in ("name", "description")]
+    texts += [str(m.get("technique") or "") for m in report.get("mitre_attcks") or [] if isinstance(m, dict)]
+    mail_signal = any(word in t.lower() for t in texts for word in _MAIL_SIGNALS)
+    mail_names = sum(1 for d in domains if _MAIL_HOST_RE.search(d))
+    if not (mail_signal or (domains and mail_names >= len(domains) * SPAMBOT_MAIL_SHARE)):
+        return None
+    target = target.lower()
+    return {"domains_contacted": len(domains), "hosts_contacted": len(hosts), "mail_server_names": mail_names,
+            "mail_signal": mail_signal, "target_in_report": target in (hosts if target_type == "ip" else domains)}
+
+
 def _search_row(r: dict[str, Any]) -> dict[str, Any]:
     sha = str(r.get("sha256") or "").lower()
     row = {
@@ -57,7 +90,7 @@ def _search_row(r: dict[str, Any]) -> dict[str, Any]:
         "threat_score": r.get("threat_score"), "family": r.get("vx_family"),
         "name": str(r.get("submit_name") or "")[:200] or None, "type": r.get("type_short") or r.get("type"),
         "environment": r.get("environment_description"), "sha256": sha or None,
-        "link": sample_link(sha) if sha else None,
+        "link": sample_link(sha) if sha else None, "report_id": r.get("job_id"),
     }
     return {k: v for k, v in row.items() if v not in (None, "", [])}
 
@@ -81,11 +114,15 @@ def run(target: str, key: str) -> dict[str, Any]:
     rows = [r for r in (body or {}).get("result") or [] if isinstance(r, dict)]
     samples = [_search_row(r) for r in rows]
     samples.sort(key=lambda r: str(r.get("analysed") or ""), reverse=True)
+    _mark_recipient_lists(samples, normalized, target_type, key, calls, out)
+    out["calls_made"] = len(calls)
     malicious = [r for r in samples if r.get("verdict") == "malicious"]
+    flagged = [r for r in samples if r.get("noise") == SPAMBOT_NOISE]
     families: dict[str, int] = {}
     for r in samples:
-        if r.get("family"):
+        if r.get("family") and r.get("noise") != SPAMBOT_NOISE:
             families[r["family"]] = families.get(r["family"], 0) + 1
+    samples.sort(key=lambda r: r.get("noise") == SPAMBOT_NOISE)  # stable: newest first, noise last
     out.update({
         "sample_count": int((body or {}).get("count") or len(samples)),
         "malicious_count": len(malicious),
@@ -96,14 +133,49 @@ def run(target: str, key: str) -> dict[str, Any]:
     if out["sample_count"] >= 50 and len(samples) >= 50:
         out["note"] = ("search answers at most 50 samples: popular names and shared IPs are contacted by many "
                        "unrelated samples")
-    if malicious:
-        out["risk"] = "medium"
+    if flagged:
+        out["recipient_list_samples"] = len(flagged)
+        out["recipient_list_families"] = sorted({r["family"] for r in flagged if r.get("family")})
+    if malicious and all(r.get("noise") == SPAMBOT_NOISE for r in malicious):
+        out["recipient_note"] = ("every malicious sample is a spam bot that contacted hundreds of domains: this name "
+                                 "was on its recipient list, not part of its infrastructure")
     return out
+
+
+def _mark_recipient_lists(samples: list[dict[str, Any]], target: str, target_type: str, key: str,
+                          calls: list[str], out: dict[str, Any]) -> None:
+    """Read the matching report of up to SPAMBOT_CHECK_MAX malicious / suspicious samples; mark spam-bot runs."""
+    checked = 0
+    errors = []
+    for row in samples:
+        if row.get("verdict") not in ("malicious", "suspicious") or not row.get("report_id"):
+            continue
+        if checked >= SPAMBOT_CHECK_MAX:
+            out["recipient_check_note"] = f"spam-bot check ran on the newest {SPAMBOT_CHECK_MAX} flagged samples"
+            break
+        checked += 1
+        report, error = _request("GET", f"/report/{row['report_id']}/summary", key, calls)
+        if error or not isinstance(report, dict):
+            errors.append(f"{row.get('sha256', '?')[:12]}: {error or 'no summary'}")
+            continue
+        shape = recipient_list_shape(report, target, target_type)
+        if shape:
+            row["noise"] = SPAMBOT_NOISE
+            row["noise_reason"] = (f"spam bot: contacted {shape['domains_contacted']} domains / "
+                                   f"{shape['hosts_contacted']} hosts with mail traffic; this name was likely "
+                                   "on its recipient list")
+            row["domains_contacted"] = shape["domains_contacted"]
+    if errors:
+        out["recipient_check_error"] = "partial: " + "; ".join(errors[:3])
 
 
 def summary(payload: dict[str, Any]) -> str:
     if payload.get("error"):
         return f"Hybrid Analysis: {payload['error']}"
+    if "sample_count" in payload and payload.get("recipient_list_samples"):
+        return (f"Hybrid Analysis: {payload.get('sample_count', 0)} sandbox samples contacted it "
+                f"({payload.get('malicious_count', 0)} malicious, {payload['recipient_list_samples']} of them "
+                "spam bots with it on a recipient list)")
     if "sample_count" in payload:
         fams = ", ".join(list(payload.get("families") or {})[:3])
         return (f"Hybrid Analysis: {payload.get('sample_count', 0)} sandbox samples contacted it "

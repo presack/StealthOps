@@ -1,4 +1,4 @@
-"""Report formatting: service envelopes, CONTEXT section, enrichment consensus."""
+"""Report formatting: service envelopes, CONTEXT section, provider flags."""
 
 from __future__ import annotations
 
@@ -61,10 +61,11 @@ class TestContext:
         assert "CONTEXT" not in format_cli_report({"address": {"query": "198.51.100.7"}})
 
 
-def test_consensus_without_scores_is_unknown() -> None:
-    from stealthops.formatter import build_enrichment_consensus
-    lines = build_enrichment_consensus({"providers": {"ipinfo": {"city": "Sydney", "org": "AS13335 Cloudflare"}}})
-    assert "Overall Risk: unknown" in lines
+def test_no_flags_says_so_without_a_rating() -> None:
+    from stealthops.formatter import build_flag_lines
+    lines = build_flag_lines({"providers": {"ipinfo": {"city": "Sydney", "org": "AS13335 Cloudflare"}}})
+    assert lines[0].startswith("=== PROVIDER FLAGS ===") and "No provider flagged it (1 of 1 answered)" in lines
+    assert not any("risk" in line.lower() and "rate" not in line.lower() for line in lines)
 
 
 def test_generic_provider_summary_once() -> None:

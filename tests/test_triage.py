@@ -54,7 +54,7 @@ class TestTriageProvider:
         out = triage.run("evil-target.example", "tg-key")
         assert "query=domain%3Aevil-target.example" in seen["url"] and seen["h"]["Authorization"] == "Bearer tg-key"
         assert out["sample_count"] == 2 and out["high_score_count"] == 1 and out["families"] == {"examplerat": 1}
-        assert out["samples"][0]["link"] == "https://tria.ge/261201-abcd1234" and out["risk"] == "medium"
+        assert out["samples"][0]["link"] == "https://tria.ge/261201-abcd1234" and "risk" not in out
         assert ("hash", SHA) in {(e["type"], e["value"]) for e in ent.extract("triage", out)}
         assert "1 scored 8+" in triage.summary(out)
 

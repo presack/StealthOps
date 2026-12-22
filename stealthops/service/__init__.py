@@ -704,6 +704,10 @@ class StealthService(
                                     "rarely the actor's own infrastructure; check for compromise or abuse instead")
             common = dict(target_type=target_type, entities=entities, warnings=warnings, quota=quota,
                           skipped=skipped, cap=limit, offset=offset, defang=defang, noise=noise_block)
+            if not offset:
+                # Provider verdicts in the provider's own terms; StealthOps does not rate indicators.
+                from stealthops import flags as _flags
+                common["flags"] = _flags.collect({n: e.get("data") for n, e in results.items() if e.get("ok")})
             if popularity is not None:
                 common["popularity"] = popularity
             if target_type == "ip" and not offset:

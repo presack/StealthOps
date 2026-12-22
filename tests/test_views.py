@@ -175,3 +175,100 @@ class TestCoreSectionsAgree:
         assert "192.0.2.1, 192.0.2.2" in page and "[by AS number]" in page
         from stealthops.cloud_ranges import format_lines
         assert any("192.0.2.1, 192.0.2.2" in line for line in format_lines(section))
+
+
+# Providers whose site has no per-indicator page to link to (form-only or API-only search).
+NO_DEEP_LINK = {"dnsdumpster", "dnsdb", "validin"}
+
+LINK_CASES: list[tuple[str, dict, str, str]] = [
+    ("shodan", {"target_type": "domain", "domain": DOMAIN, "unique_hosts": 0}, DOMAIN,
+     f"https://www.shodan.io/domain/{DOMAIN}"),
+    ("shodan", {"target_type": "asn", "asn": "AS64500", "total_matches": 1}, "AS64500",
+     "https://www.shodan.io/search?query=asn%3AAS64500"),
+    ("shodan", {"target_type": "ip", "ip_str": IP, "ports": [22]}, IP, f"https://www.shodan.io/host/{IP}"),
+    ("viewdns", {"target_type": "ip", "reverseip_domain_count": 1}, IP, f"https://viewdns.info/reverseip/?host={IP}&t=1"),
+    ("viewdns", {"target_type": "domain", "registrar_name": "R"}, DOMAIN, f"https://viewdns.info/whois/?domain={DOMAIN}"),
+    ("spamhaus", {"target_type": "ip", "ip": IP, "listed": False}, IP, f"https://check.spamhaus.org/results/?query={IP}"),
+    ("urlscan", {"target_type": "domain", "query": f"domain:{DOMAIN}", "result_count": 0}, DOMAIN,
+     f"https://urlscan.io/search/#domain%3A{DOMAIN}"),
+    ("torproject", {"target_type": "ip", "ip": IP}, IP, f"https://metrics.torproject.org/rs.html#search/{IP}"),
+    ("abusech", {"target_type": "ip", "threatfox_ioc_count": 0, "feodo_listed": False}, IP,
+     f"https://threatfox.abuse.ch/browse.php?search=ioc%3A{IP}"),
+    ("abusech", {"target_type": "ip", "feodo_listed": True, "feodo": {"malware": "X"}}, IP,
+     f"https://feodotracker.abuse.ch/browse/host/{IP}/"),
+    ("abusech", {"target_type": "domain", "urlhaus_host": {"url_count": 1, "link": "https://urlhaus.abuse.ch/host/x/"}},
+     DOMAIN, "https://urlhaus.abuse.ch/host/x/"),
+    ("mxtoolbox", {"target_type": "domain", "argument": DOMAIN, "passed_count": 1}, DOMAIN,
+     f"https://mxtoolbox.com/SuperTool.aspx?action=mx%3A{DOMAIN}&run=toolpage"),
+    ("mxtoolbox", {"target_type": "ip", "argument": IP}, IP,
+     f"https://mxtoolbox.com/SuperTool.aspx?action=blacklist%3A{IP}&run=toolpage"),
+    ("greynoise", {"target_type": "ip", "ip": IP}, IP, f"https://viz.greynoise.io/ip/{IP}"),
+    ("ipinfo", {"target_type": "ip", "ip": IP}, IP, f"https://ipinfo.io/{IP}"),
+    ("spur", {"target_type": "ip", "ip": IP}, IP, f"https://spur.us/context/{IP}"),
+    ("abuseipdb", {"target_type": "ip", "ip_address": IP}, IP, f"https://www.abuseipdb.com/check/{IP}"),
+    ("securitytrails", {"target_type": "domain", "domain": DOMAIN}, DOMAIN,
+     f"https://securitytrails.com/domain/{DOMAIN}/dns"),
+    ("wayback", {"target_type": "domain", "domain": DOMAIN}, DOMAIN, f"https://web.archive.org/web/*/{DOMAIN}/*"),
+    ("ripestat", {"target_type": "ip", "ip": IP}, IP, f"https://stat.ripe.net/{IP}"),
+]
+
+
+class TestLinksOut:
+    @pytest.mark.parametrize("provider,payload,target,url", LINK_CASES)
+    def test_link(self, provider: str, payload: dict, target: str, url: str) -> None:
+        items = views.build(provider, dict(payload, source=provider), target)
+        links = [i["url"] for i in items if "url" in i]
+        assert links and links[-1] == url, links
+        assert web_render.is_provider_page(url)
+
+    def test_every_provider_with_a_page_is_covered(self) -> None:
+        covered = {c[0] for c in LINK_CASES} | {"virustotal", "censys", "otx", "crtsh", "mnemonic", "peeringdb",
+                                                "hybridanalysis", "triage"}  # link from the payload
+        assert set(PROVIDER_SPECS) - NO_DEEP_LINK <= covered
+
+    def test_target_reaches_console_and_web(self) -> None:
+        data = {"target": IP, "providers": {"abusech": {"source": "abusech", "target_type": "ip",
+                                                        "threatfox_ioc_count": 0}}}
+        assert f"ioc%3A{IP}" in EnrichmentRenderer(False).render(data)
+        page = web_render.render_results({"address": {"query": IP}, "enrichment": dict(data, enabled=True)}, False)
+        assert f"ioc%3A{IP}" in page
+
+
+class TestProviderFlags:
+    """StealthOps does not rate indicators: flags are each provider's own verdict, attributed and dated."""
+
+    def test_flags_are_provider_verdicts(self) -> None:
+        from stealthops import flags
+        found = flags.collect({
+            "virustotal": {"last_analysis_stats": {"malicious": 3, "suspicious": 1, "harmless": 60},
+                           "last_analysis": "2026-11-30T10:00:00"},
+            "abuseipdb": {"abuse_confidence_score": 40, "total_reports": 2},
+            "greynoise": {"target_type": "ip", "classification": "benign", "name": "Example Scanner"},
+            "hybridanalysis": {"sample_count": 5, "malicious_count": 5},
+            "censys": {"service_count": 50},
+        })
+        assert [(f["provider"], f["tone"]) for f in found] == [
+            ("virustotal", "bad"), ("abuseipdb", "warn"), ("greynoise", "good")]
+        assert found[0]["text"] == "3 malicious and 1 suspicious of 64 engines" and found[0]["date"] == "2026-11-30"
+
+    def test_console_section_replaces_consensus(self) -> None:
+        from stealthops.formatter import format_cli_report
+        text = format_cli_report({"address": {"query": IP}, "enrichment": {"enabled": True, "providers": {
+            "spamhaus": {"source": "spamhaus", "target_type": "ip", "ip": IP, "listed": True, "list": "DROP (IPv4)",
+                         "drop_matches": [{"cidr": "198.51.100.0/24", "sblid": "SBL000001"}]}}}})
+        assert "=== PROVIDER FLAGS ===" in text and "[Spamhaus DROP] listed on DROP (IPv4) (SBL000001)" in text
+        assert "CONSENSUS" not in text and "Overall Risk" not in text
+
+    def test_web_overview_lists_flags_without_chips(self) -> None:
+        page = web_render.render_results({"address": {"query": IP}, "enrichment": {"enabled": True, "providers": {
+            "abuseipdb": {"source": "abuseipdb", "target_type": "ip", "ip_address": IP,
+                          "abuse_confidence_score": 90, "total_reports": 4}}}}, False)
+        assert "Provider flags" in page and "AbuseIPDB: abuse confidence 90% (4 reports)" in page
+        assert ">high</span>" not in page
+
+    def test_bulk_column(self) -> None:
+        from stealthops import bulk
+        row = bulk.flatten_result(IP, {"address": {"query": IP}, "enrichment": {"providers": {
+            "virustotal": {"last_analysis_stats": {"malicious": 2, "harmless": 8}}}}})
+        assert row["Provider Flags"] == "virustotal: 2 malicious of 10 engines" and "AbuseIPDB Risk" not in row
+        assert len(bulk.TRIAGE_COLUMNS) == 28

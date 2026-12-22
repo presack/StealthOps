@@ -106,8 +106,9 @@ class EnrichmentRenderer:
                 lines.append(f"- {item['label']}: " + self._tone(str(item.get("text") or ""), item.get("tone"),
                                                                  use_color))
 
-    def view_render(self, provider: str, payload: dict, lines: list[str], use_color: bool) -> None:
-        self.render_items(provider, views.build(provider, payload), lines, use_color)
+    def view_render(self, provider: str, payload: dict, lines: list[str], use_color: bool,
+                    target: str | None = None) -> None:
+        self.render_items(provider, views.build(provider, payload, target), lines, use_color)
 
     def render(self, enrichment_data: dict) -> str:
         use_color = bool(enrichment_data.get("_use_color"))
@@ -132,5 +133,5 @@ class EnrichmentRenderer:
             lines.append("No provider results.")
             return "\n".join(lines)
         for provider in views.ordered(providers):
-            self.view_render(provider, providers.get(provider, {}), lines, use_color)
+            self.view_render(provider, providers.get(provider, {}), lines, use_color, enrichment_data.get("target"))
         return "\n".join(lines)

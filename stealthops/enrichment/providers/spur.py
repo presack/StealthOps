@@ -54,12 +54,6 @@ def run(target: str, key: str) -> dict[str, Any]:
     proxies = client.get("proxies") if isinstance(client, dict) else None
     if not isinstance(proxies, list):
         proxies = []
-    risk_level = "low"
-    high_markers = {"CALLBACK_PROXY", "TUNNEL"}
-    if any(str(r).upper() in high_markers for r in risks):
-        risk_level = "high"
-    elif risks or proxies:
-        risk_level = "medium"
     return {
         "source": "spur",
         "target_type": target_type,
@@ -86,11 +80,9 @@ def run(target: str, key: str) -> dict[str, Any]:
         "tunnel_type": tunnel_types[0] if tunnel_types else None,
         "tunnel_types": tunnel_types,
         "risks": risks,
-        "risk_level": risk_level,
     }
 
 
 def summary(payload: dict[str, Any]) -> str:
-    risk = payload.get("risk_level", "low")
     count = len(payload.get("risks", [])) if isinstance(payload.get("risks"), list) else 0
-    return f"spur risk={risk} markers={count}"
+    return f"spur risk_tags={count}"

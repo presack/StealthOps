@@ -111,7 +111,8 @@ class TestBenignScanners:
         from stealthops.enrichment.providers import greynoise
         netjail.responder = lambda m, url, kw: make_response(url, 200, {"ip": TARGET_IP, "noise": True, "riot": False,
                                                                         "classification": "benign", "name": "Shodan.io"})
-        assert greynoise.run(TARGET_IP, "k")["risk_level"] == "low"
+        from stealthops import flags
+        assert flags.provider_flags("greynoise", greynoise.run(TARGET_IP, "k"))[0]["tone"] == "good"
 
     def test_known_benign_scanner_flag(self, svc_keyed, monkeypatch) -> None:  # noqa: ANN001
         payloads = {"greynoise": {"classification": "benign", "name": "Shodan.io", "noise": True},

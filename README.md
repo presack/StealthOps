@@ -336,8 +336,8 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 |---|---|
 | Core | Target, Type, PTR/Hostname, Resolved IPs, ASN, Organization, Country, CIDR, City |
 | Domain | Registrar, Created, Expires, Domain Status, Nameservers, MX Hosts, M365 Tenant, M365 Auth |
-| Threat intel | VT Malicious, VT Reputation, AbuseIPDB Score, AbuseIPDB Risk, AbuseIPDB Categories, GreyNoise, Shodan, OTX Pulses, IPv4 Prefixes, MXToolbox (verdict: blocklist listings, problems) |
-| | Notes |
+| Threat intel | VT Malicious, VT Reputation, AbuseIPDB Score, AbuseIPDB Categories, GreyNoise, Shodan, OTX Pulses, IPv4 Prefixes, MXToolbox (verdict: blocklist listings, problems) |
+| | Provider Flags (each provider's own verdicts, e.g. `virustotal: 3 malicious of 94 engines`), Notes |
 
 ---
 

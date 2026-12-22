@@ -133,7 +133,6 @@ def run(target: str, key: str) -> dict[str, Any]:
         return {"source": "abuseipdb", "target_type": target_type, "error": short_http_error(response)}
     data = response.json().get("data", {})
     score = int(data.get("abuseConfidenceScore", 0) or 0)
-    risk_level = "high" if score >= 70 else ("medium" if score >= 20 else "low")
     digest = _digest_reports(data.get("reports"))
     return {
         "source": "abuseipdb",
@@ -151,15 +150,13 @@ def run(target: str, key: str) -> dict[str, Any]:
         "hostnames": data.get("hostnames") if isinstance(data.get("hostnames"), list) else [],
         "is_tor": data.get("isTor"),
         "report_window_days": 90,
-        "risk_level": risk_level,
         **digest,
     }
 
 
 def summary(payload: dict[str, Any]) -> str:
     score = payload.get("abuse_confidence_score")
-    risk = payload.get("risk_level", "low")
-    text = f"abuseipdb score={score} risk={risk}"
+    text = f"abuseipdb score={score} reports={payload.get('total_reports') or 0}"
     cats = list((payload.get("category_counts") or {}).items())[:3]
     if cats:
         text += " top=" + ", ".join(f"{name} x{count}" for name, count in cats)

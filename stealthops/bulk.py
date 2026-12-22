@@ -33,13 +33,13 @@ TRIAGE_COLUMNS = [
     "VT Malicious",
     "VT Reputation",
     "AbuseIPDB Score",
-    "AbuseIPDB Risk",
     "AbuseIPDB Categories",
     "GreyNoise",
     "Shodan",
     "OTX Pulses",
     "IPv4 Prefixes",
     "MXToolbox",
+    "Provider Flags",
     "Notes",
 ]
 
@@ -159,7 +159,6 @@ def flatten_result(target: str, result: dict) -> dict[str, str]:
         score = abuse.get("abuse_confidence_score")
         if score is not None:
             row["AbuseIPDB Score"] = str(score)
-        row["AbuseIPDB Risk"] = _safe(abuse.get("risk_level"))
         cats = abuse.get("category_counts") or {}
         if isinstance(cats, dict) and cats:
             row["AbuseIPDB Categories"] = ", ".join(f"{name} x{count}" for name, count in list(cats.items())[:4])
@@ -169,16 +168,14 @@ def flatten_result(target: str, result: dict) -> dict[str, str]:
     if mxt and not mxt.get("unsupported_target_type") and (mxt.get("verdict") or mxt.get("error")):
         row["MXToolbox"] = _safe(mxt.get("verdict") or f"error: {mxt['error']}")
 
-    # GreyNoise (IP: classification + risk, ASN: total host count)
+    # GreyNoise (IP: its classification, ASN: total host count)
     gn = providers.get("greynoise") or {}
     if gn and not gn.get("error") and not gn.get("unsupported_target_type"):
         if target_type == "asn":
             total = gn.get("total")
             row["GreyNoise"] = f"{total} hosts" if total is not None else ""
         else:
-            cls = _safe(gn.get("classification"))
-            risk = _safe(gn.get("risk_level"))
-            row["GreyNoise"] = f"{cls} ({risk})" if cls else ""
+            row["GreyNoise"] = _safe(gn.get("classification"))
 
     # Shodan (IP: open port count, ASN: total host count)
     shodan = providers.get("shodan") or {}
@@ -216,6 +213,8 @@ def flatten_result(target: str, result: dict) -> dict[str, str]:
         if pfx is not None:
             row["IPv4 Prefixes"] = str(pfx)
 
+    from stealthops import flags as _flags
+    row["Provider Flags"] = _safe("; ".join(f"{f['provider']}: {f['text']}" for f in _flags.collect(providers)))
     row["Notes"] = "; ".join(errors)
     return row
 

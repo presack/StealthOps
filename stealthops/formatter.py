@@ -197,14 +197,14 @@ def format_cli_report(result: dict, full: bool = False) -> str:
             asn_lines.extend(rdap_record.splitlines())
         if enrichment_data.get("enabled"):
             asn_lines.append("")
-            enrich_block = format_enrichment_report(dict(enrichment_data), full=full).splitlines()
+            flag_lines = build_flag_lines(enrichment_data)
+            if flag_lines:
+                asn_lines.extend(flag_lines + [""])
+            enrich_block = format_enrichment_report(dict(enrichment_data, target=enrichment_data.get("target") or
+                                                         f"AS{asn_num}"), full=full).splitlines()
             if enrich_block:
                 enrich_block[0] = "=== ENRICHMENT ===  [source: optional provider APIs]"
             asn_lines.extend(enrich_block)
-            consensus_lines = build_enrichment_consensus(enrichment_data)
-            if consensus_lines:
-                asn_lines.append("")
-                asn_lines.extend(consensus_lines)
         return "\n".join(asn_lines)
 
     lines: list[str] = []
@@ -362,14 +362,14 @@ def format_cli_report(result: dict, full: bool = False) -> str:
 
     if enrichment_data.get("enabled"):
         lines.append("")
-        enrich_block = format_enrichment_report(dict(enrichment_data), full=full).splitlines()
+        flag_lines = build_flag_lines(enrichment_data)
+        if flag_lines:
+            lines.extend(flag_lines + [""])
+        enrich_block = format_enrichment_report(dict(enrichment_data, target=enrichment_data.get("target") or
+                                                     (result.get("address") or {}).get("query")), full=full).splitlines()
         if enrich_block:
             enrich_block[0] = "=== ENRICHMENT ===  [source: optional provider APIs]"
         lines.extend(enrich_block)
-        consensus_lines = build_enrichment_consensus(enrichment_data)
-        if consensus_lines:
-            lines.append("")
-            lines.extend(consensus_lines)
 
     try:
         from stealthops.noise import report_context
@@ -385,173 +385,29 @@ def format_cli_report(result: dict, full: bool = False) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Enrichment consensus
+# Provider flags (StealthOps does not rate indicators: see stealthops.flags)
 # ---------------------------------------------------------------------------
 
-def build_enrichment_consensus(enrichment_data: dict) -> list[str]:
-    providers = enrichment_data.get("providers", {})
+_FLAG_COLORS = {"bad": "91", "warn": "93", "good": "92"}
+
+
+def build_flag_lines(enrichment_data: dict) -> list[str]:
+    """=== PROVIDER FLAGS ===: each provider's own verdict, attributed and dated; no combined score."""
+    from stealthops import flags, views
+    providers = enrichment_data.get("providers")
     if not isinstance(providers, dict) or not providers:
         return []
-
-    def provider_risk(provider: str, payload: dict) -> tuple[str, str]:
-        if not isinstance(payload, dict):
-            return "unknown", "non-dict payload"
-        if payload.get("error"):
-            return "unknown", f"{provider}: error present"
-        explicit = str(payload.get("risk_level", "")).strip().lower()
-        if explicit in {"high", "medium", "low"}:
-            return explicit, f"{provider}: risk_level={explicit}"
-
-        if provider == "virustotal":
-            stats = payload.get("last_analysis_stats", {})
-            mal = int(stats.get("malicious", 0) or 0) if isinstance(stats, dict) else 0
-            susp = int(stats.get("suspicious", 0) or 0) if isinstance(stats, dict) else 0
-            rep = int(payload.get("reputation", 0) or 0)
-            if mal > 0 or rep < 0:
-                return "high", f"{provider}: malicious={mal}, reputation={rep}"
-            if susp > 0:
-                return "medium", f"{provider}: suspicious={susp}"
-            return "low", f"{provider}: no malicious/suspicious detections"
-
-        if provider == "abuseipdb":
-            score = int(payload.get("abuse_confidence_score", 0) or 0)
-            if score >= 70:
-                return "high", f"{provider}: abuse_confidence_score={score}"
-            if score >= 20:
-                return "medium", f"{provider}: abuse_confidence_score={score}"
-            return "low", f"{provider}: abuse_confidence_score={score}"
-
-        if provider == "greynoise":
-            if str(payload.get("target_type")) == "asn":
-                risk = str(payload.get("risk_level", "low")).lower()
-                if risk in {"high", "medium", "low"}:
-                    return risk, f"{provider}: asn risk_level={risk}"
-                return "unknown", f"{provider}: asn stats incomplete"
-            cls = str(payload.get("classification", "")).lower()
-            if cls == "malicious":
-                return "high", f"{provider}: classification=malicious"
-            if bool(payload.get("noise")) and not bool(payload.get("riot")):
-                return "medium", f"{provider}: noise=true riot=false"
-            return "low", f"{provider}: no malicious/noise flags"
-
-        if provider == "censys":
-            if payload.get("domain"):
-                return "unknown", f"{provider}: domain counts are exposure, not risk"
-            if str(payload.get("target_type")) == "asn":
-                matches = int(payload.get("match_count", 0) or 0)
-                if matches >= 500:
-                    return "high", f"{provider}: asn match_count={matches}"
-                if matches >= 100:
-                    return "medium", f"{provider}: asn match_count={matches}"
-                return "low", f"{provider}: asn match_count={matches}"
-            services = int(payload.get("service_count", 0) or 0)
-            if services >= 20:
-                return "high", f"{provider}: service_count={services}"
-            if services >= 5:
-                return "medium", f"{provider}: service_count={services}"
-            return "low", f"{provider}: service_count={services}"
-
-        if provider == "shodan":
-            if str(payload.get("target_type")) == "domain":
-                return "unknown", f"{provider}: domain host counts are exposure, not risk"
-            if str(payload.get("target_type")) == "asn":
-                total = int(payload.get("total_matches", 0) or 0)
-                if total >= 500:
-                    return "high", f"{provider}: asn total_matches={total}"
-                if total >= 100:
-                    return "medium", f"{provider}: asn total_matches={total}"
-                return "low", f"{provider}: asn total_matches={total}"
-            vulns = int(payload.get("vuln_count", 0) or 0)
-            open_ports = int(payload.get("open_port_count", 0) or 0)
-            if vulns > 0 or open_ports >= 20:
-                return "high", f"{provider}: vuln_count={vulns}, open_port_count={open_ports}"
-            if open_ports >= 5:
-                return "medium", f"{provider}: open_port_count={open_ports}"
-            return "low", f"{provider}: open_port_count={open_ports}"
-
-        if provider == "mxtoolbox":
-            failed = int(payload.get("failed_count", 0) or 0)
-            warns = int(payload.get("warning_count", 0) or 0)
-            if failed > 0:
-                return "high", f"{provider}: failed_count={failed}"
-            if warns > 0:
-                return "medium", f"{provider}: warning_count={warns}"
-            return "low", f"{provider}: no failed/warning checks"
-
-        if provider == "spur":
-            risks = payload.get("risks", [])
-            count = len(risks) if isinstance(risks, list) else 0
-            if count >= 2:
-                return "high", f"{provider}: risks={count}"
-            if count == 1:
-                return "medium", f"{provider}: risks=1"
-            return "low", f"{provider}: no risks flagged"
-
-        if provider == "spamhaus":
-            listed = bool(payload.get("listed"))
-            asn = payload.get("asn")
-            if listed:
-                return "high", f"{provider}: ASN AS{asn} is listed in ASN-DROP"
-            return "low", f"{provider}: ASN AS{asn} not listed in ASN-DROP"
-
-        return "unknown", f"{provider}: insufficient scoring metadata"
-
-    assessed: list[tuple[str, str, str]] = []
-    for provider in sorted(providers.keys()):
-        payload = providers.get(provider, {})
-        level, reason = provider_risk(provider, payload if isinstance(payload, dict) else {})
-        assessed.append((provider, level, reason))
-
-    high = sum(1 for _, level, _ in assessed if level == "high")
-    medium = sum(1 for _, level, _ in assessed if level == "medium")
-    low = sum(1 for _, level, _ in assessed if level == "low")
-    unknown = sum(1 for _, level, _ in assessed if level == "unknown")
-
-    overall = "low"
-    if high >= 3:
-        overall = "critical"
-    elif high >= 1:
-        overall = "high"
-    elif medium >= 2:
-        overall = "medium"
-    elif not (low or medium):
-        overall = "unknown"  # nothing scored: no votes is not a "low risk" verdict
-
     use_color = bool(enrichment_data.get("_use_color"))
-
-    def risk_color(level: str) -> str:
-        if level in {"critical", "high"}:
-            return "91"
-        if level == "medium":
-            return "93"
-        if level == "low":
-            return "92"
-        return "97"
-
-    def colorize(text: str, level: str) -> str:
-        if not use_color:
-            return text
-        return _c(True, text, risk_color(level))
-
-    lines: list[str] = []
-    lines.append("=== ENRICHMENT CONSENSUS ===")
-    lines.append(f"Overall Risk: {colorize(overall, overall)}")
-    lines.append(
-        "Votes: "
-        + f"high={colorize(str(high), 'high')}, "
-        + f"medium={colorize(str(medium), 'medium')}, "
-        + f"low={colorize(str(low), 'low')}, "
-        + f"unknown={colorize(str(unknown), 'unknown')}"
-    )
-    lines.append("Drivers:")
-    drivers = [reason for _, level, reason in assessed if level in {"high", "medium"}]
-    if not drivers:
-        drivers = [reason for _, _, reason in assessed if reason]
-    for reason in drivers[:5]:
-        lines.append(f"- {reason}")
-    lines.append("Provider Votes:")
-    for provider, level, _ in assessed:
-        lines.append(f"- {provider}: {colorize(level, level)}")
+    found = flags.collect(providers, views.ordered(list(providers)))
+    ran = [n for n, p in providers.items() if isinstance(p, dict) and not p.get("error")]
+    lines = ["=== PROVIDER FLAGS ===  [what each provider says; StealthOps does not rate indicators]"]
+    if not found:
+        lines.append(f"No provider flagged it ({len(ran)} of {len(providers)} answered)")
+        return lines
+    for f in found:
+        text = f"[{views.display_name(f['provider'])}] {f['text']}" + (f"  ({f['date']})" if f.get("date") else "")
+        color = _FLAG_COLORS.get(f.get("tone") or "")
+        lines.append(_c(True, text, color) if use_color and color else text)
     return lines
 
 

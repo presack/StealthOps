@@ -215,9 +215,12 @@ def extract(source: str, payload: Any, exclude: Iterable[str] = ()) -> list[dict
         for row in payload.get("samples") or []:
             if isinstance(row, dict) and _HASH_RE.match(str(row.get("sha256") or "")):
                 verdict = f", {row['verdict']}" if row.get("verdict") else ""
-                found.append(_entity("hash", str(row["sha256"]).lower(), source,
-                                     f"sandbox sample that contacted this (Hybrid Analysis{verdict})",
-                                     first_seen=row.get("analysed"), link=row.get("link")))
+                item = _entity("hash", str(row["sha256"]).lower(), source,
+                               f"sandbox sample that contacted this (Hybrid Analysis{verdict})",
+                               first_seen=row.get("analysed"), link=row.get("link"))
+                if row.get("noise"):
+                    item["noise"] = row["noise"]  # spam bot: the target was on its recipient list
+                found.append(item)
     if source == "triage":
         for row in payload.get("samples") or []:
             if isinstance(row, dict) and _HASH_RE.match(str(row.get("sha256") or "")):

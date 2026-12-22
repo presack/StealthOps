@@ -101,10 +101,10 @@ def _more_button(count: int, extra_class: str = "") -> str:
             f"hover:text-cyan-300 block {extra_class}'>&#8595; Show {count} more</button>")
 
 
-def provider_view(provider: str, payload: Any) -> list[dict[str, Any]]:
+def provider_view(provider: str, payload: Any, target: str | None = None) -> list[dict[str, Any]]:
     """The provider's human view (stealthops.views.build): the same items the console renders."""
     from stealthops import views
-    return views.build(provider, payload)
+    return views.build(provider, payload, target)
 
 
 def _view_cell(text: str, row: dict, col: str) -> str:
@@ -645,39 +645,6 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
     if not headers_rows:
         headers_rows = "<tr><td class='py-1 pr-3' colspan='2'>No headers</td></tr>"
 
-    def classify_risk(payload: dict) -> str:
-        risk = str(payload.get("risk_level", "")).strip().lower()
-        if risk in {"high", "medium", "low"}:
-            return risk
-        if "error" in payload:
-            return "unknown"
-        if "abuse_confidence_score" in payload:
-            score = int(payload.get("abuse_confidence_score", 0) or 0)
-            if score >= 75:
-                return "high"
-            if score >= 25:
-                return "medium"
-            return "low"
-        if "last_analysis_stats" in payload and isinstance(payload.get("last_analysis_stats"), dict):
-            stats = payload.get("last_analysis_stats", {})
-            malicious = int(stats.get("malicious", 0) or 0)
-            suspicious = int(stats.get("suspicious", 0) or 0)
-            if malicious > 0:
-                return "high"
-            if suspicious > 0:
-                return "medium"
-            return "low"
-        return "unknown"
-
-    def risk_chip(level: str) -> str:
-        if level == "high":
-            return "<span class='text-[10px] px-2 py-0.5 rounded-full bg-red-900/40 text-red-300 border border-red-700'>high</span>"
-        if level == "medium":
-            return "<span class='text-[10px] px-2 py-0.5 rounded-full bg-amber-900/40 text-amber-300 border border-amber-700'>medium</span>"
-        if level == "low":
-            return "<span class='text-[10px] px-2 py-0.5 rounded-full bg-emerald-900/40 text-emerald-300 border border-emerald-700'>low</span>"
-        return ""  # providers that don't score risk get no chip (an "unknown" badge on each was noise)
-
     def render_enrichment_value(provider_name: str, field_key: str, value: object) -> str:
         if value is None or value == "":
             return "<span class='text-slate-500'>-</span>"
@@ -863,8 +830,7 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
             if views.is_not_applicable(payload):
                 not_applicable.append(views.display_name(provider))
                 continue
-            text, tone = views.headline(provider, payload)
-            risk = classify_risk(payload if isinstance(payload, dict) else {})
+            text, tone = views.headline(provider, payload, query_value)
             tone_class = _VIEW_TONES.get(tone or "", "text-slate-100")
             overview_rows.append(
                 "<tr class='border-t border-slate-700/60'>"
@@ -873,8 +839,7 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                 f"hover:text-cyan-200 hover:underline cursor-pointer'>{html.escape(views.display_name(provider))}"
                 "</button></td>"
                 f"<td class='py-1.5 pr-3 align-top {tone_class}'>"
-                f"{html.escape(text or '-')}</td>"
-                f"<td class='py-1.5 align-top text-right'>{risk_chip(risk)}</td></tr>"
+                f"{html.escape(text or '-')}</td></tr>"
             )
         skipped_lines = (
             (f"<p class='text-xs text-slate-500 mt-2'>Not applicable to this target type: "
@@ -886,8 +851,23 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                 for item in other_skips
             )
         )
+        from stealthops import flags as _flags
+        flag_items = []
+        for f in _flags.collect(providers, order):
+            tone_class = _VIEW_TONES.get(f.get("tone") or "", "text-slate-100")
+            when = f" ({f['date']})" if f.get("date") else ""
+            flag_items.append(f"<li class='{tone_class}'>{html.escape(views.display_name(f['provider']))}: "
+                              f"{html.escape(f['text'] + when)}</li>")
+        flag_html = (
+            "<div class='mb-3'><p class='text-xs text-slate-400 mb-1'>Provider flags: what each provider says "
+            "(StealthOps does not rate indicators)</p>"
+            + ("<ul class='text-xs space-y-0.5'>" + "".join(flag_items) + "</ul>" if flag_items
+               else "<p class='text-xs text-slate-400'>No provider flagged it.</p>")
+            + "</div>"
+        )
         tab_panels.append(
             "<div data-enrich-tab-panel='overview'>"
+            + flag_html
             + ("<table class='w-full text-xs'><tbody>" + "".join(overview_rows) + "</tbody></table>"
                if overview_rows else "<p class='text-xs text-slate-400'>No provider results.</p>")
             + skipped_lines
@@ -897,7 +877,6 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
         for provider in order:
             payload = providers.get(provider, {})
             name = views.display_name(provider)
-            risk = classify_risk(payload if isinstance(payload, dict) else {})
             is_unsupported = views.is_not_applicable(payload)
             if is_unsupported:
                 btn_class = "px-3 py-1.5 text-xs rounded-md border border-slate-700/40 bg-slate-900/20 text-slate-600 italic cursor-default"
@@ -940,7 +919,7 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
             if is_unsupported:
                 panel_body = "<p class='text-xs text-slate-500 italic'>Not applicable for this target type.</p>"
             else:
-                panel_body = render_view(provider_view(provider, payload))
+                panel_body = render_view(provider_view(provider, payload, query_value))
                 if raw_rows:
                     panel_body += (
                         "<details class='mt-3 border-t border-slate-700/60 pt-2'>"
@@ -952,7 +931,7 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                 + html.escape(provider)
                 + "' class='hidden'>"
                 "<div class='flex items-center gap-2 mb-2'>"
-                f"<p class='text-sm font-semibold'>{html.escape(name)}</p>{risk_chip(risk)}"
+                f"<p class='text-sm font-semibold'>{html.escape(name)}</p>"
                 "</div>"
                 "<div class='p-3 rounded-lg bg-slate-900/60 border border-slate-700'>"
                 + panel_body

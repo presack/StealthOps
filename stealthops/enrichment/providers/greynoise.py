@@ -27,7 +27,6 @@ def run(target: str, key: str) -> dict[str, Any]:
             total = stats.get("total") if isinstance(stats, dict) else data.get("total")
             classifications = data.get("classifications", []) if isinstance(data, dict) else []
             malicious_count = _count_malicious(classifications)
-            risk_level = "high" if malicious_count > 0 else "low"
             return {
                 "source": "greynoise",
                 "target_type": target_type,
@@ -40,7 +39,6 @@ def run(target: str, key: str) -> dict[str, Any]:
                 "countries": metadata.get("countries") if isinstance(metadata, dict) else None,
                 "organizations": metadata.get("organizations") if isinstance(metadata, dict) else None,
                 "operating_systems": metadata.get("operating_systems") if isinstance(metadata, dict) else None,
-                "risk_level": risk_level,
                 "api_model": "v3_gnql_metadata",
             }
         last_error = short_http_error(response)
@@ -65,7 +63,6 @@ def run(target: str, key: str) -> dict[str, Any]:
         data = response.json()
         classifications = data.get("classifications", []) if isinstance(data, dict) else []
         malicious_count = _count_malicious(classifications)
-        risk_level = "high" if malicious_count > 0 else "low"
         return {
             "source": "greynoise",
             "target_type": target_type,
@@ -78,7 +75,6 @@ def run(target: str, key: str) -> dict[str, Any]:
             "countries": data.get("countries") if isinstance(data, dict) else None,
             "organizations": data.get("organizations") if isinstance(data, dict) else None,
             "operating_systems": data.get("operating_systems") if isinstance(data, dict) else None,
-            "risk_level": risk_level,
             "api_model": "v2_experimental_gnql_stats",
         }
 
@@ -107,7 +103,6 @@ def run(target: str, key: str) -> dict[str, Any]:
             "observed": False,
             "classification": None,
             "message": data.get("message") or "IP not observed by GreyNoise",
-            "risk_level": "low",
         }
     if response.status_code >= 400:
         return {"source": "greynoise", "target_type": target_type, "error": short_http_error(response)}
@@ -115,14 +110,6 @@ def run(target: str, key: str) -> dict[str, Any]:
     noise = bool(data.get("noise"))
     riot = bool(data.get("riot"))
     classification = str(data.get("classification") or "").strip().lower()
-    # benign = a known research/commercial scanner (Shodan, Censys, ...); riot =
-    # common business service.  Only unclassified scanning is "medium".
-    if classification == "malicious":
-        risk_level = "high"
-    elif classification == "benign" or riot:
-        risk_level = "low"
-    else:
-        risk_level = "medium" if noise else "low"
     return {
         "source": "greynoise",
         "target_type": target_type,
@@ -133,18 +120,15 @@ def run(target: str, key: str) -> dict[str, Any]:
         "name": data.get("name"),
         "last_seen": data.get("last_seen"),
         "message": data.get("message"),
-        "risk_level": risk_level,
     }
 
 
 def summary(payload: dict[str, Any]) -> str:
     if str(payload.get("target_type")) == "asn":
         total = payload.get("total")
-        risk = payload.get("risk_level", "low")
-        return f"greynoise asn={payload.get('asn')} total={total} risk={risk}"
+        return f"greynoise asn={payload.get('asn')} total={total}"
     cls = payload.get("classification")
-    risk = payload.get("risk_level", "low")
-    return f"greynoise classification={cls} risk={risk}"
+    return f"greynoise classification={cls}"
 
 
 def _count_malicious(classifications: list) -> int:

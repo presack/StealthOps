@@ -122,8 +122,6 @@ def run(target: str, key: str) -> dict[str, Any]:
                families=dict(sorted(families.items(), key=lambda kv: -kv[1])[:10]), samples=samples[:ROW_CAP])
     if found.get("more"):
         out["note"] = f"more than {SEARCH_LIMIT} samples: the newest page is shown"
-    if high or families:
-        out["risk"] = "medium"
     return out
 
 

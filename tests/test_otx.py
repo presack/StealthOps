@@ -23,19 +23,21 @@ def _general(pulses, count=None, **extra):  # noqa: ANN001
 
 
 class TestOTX:
-    def test_aggregator_pulses_do_not_raise_risk(self, netjail) -> None:  # noqa: ANN001
+    def test_aggregator_pulses_are_not_a_flag(self, netjail) -> None:  # noqa: ANN001
         from stealthops.enrichment.providers import otx
         pulses = [_pulse(1, "Honeypot - Brute Force Indicators"), _pulse(2, "IOC Records Provided by Feed X")]
         netjail.responder = lambda m, url, kw: make_response(url, 200, _general(pulses, reputation=0))
         out = otx.run(TARGET_IP, "k")
-        assert out["risk_level"] == "low" and out["aggregator_pulse_count"] == 2 and out["risk_note"]
+        from stealthops import flags
+        assert flags.provider_flags("otx", out) == [] and out["aggregator_pulse_count"] == 2 and out["pulse_note"]
 
-    def test_curated_pulse_is_medium_and_ranked_first(self, netjail) -> None:  # noqa: ANN001
+    def test_curated_pulse_is_flagged_and_ranked_first(self, netjail) -> None:  # noqa: ANN001
         from stealthops.enrichment.providers import otx
         pulses = [_pulse(1, "Honeypot feed", subs=900), _pulse(2, "Emotet C2", malware=["Emotet"], subs=5)]
         netjail.responder = lambda m, url, kw: make_response(url, 200, _general(pulses))
         out = otx.run(TARGET_DOMAIN, "k")
-        assert out["risk_level"] == "medium" and out["pulses"][0]["name"] == "Emotet C2"
+        from stealthops import flags
+        assert flags.provider_flags("otx", out)[0]["text"] == "in 1 curated pulse" and out["pulses"][0]["name"] == "Emotet C2"
         assert out["pulses"][0]["link"] == "https://otx.alienvault.com/pulse/p0002"
         assert out["related_adversaries"] == ["APT Example"] and out["related_malware_families"] == ["Emotet"]
 

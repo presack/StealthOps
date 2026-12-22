@@ -624,11 +624,12 @@ class EnrichmentManager:
         requested = parse_enrichment_selection(raw_selection)
         if not requested:
             return {"enabled": False, "selection": [], "providers": {}}
-        target_type, _ = classify_target(target)
+        target_type, normalized_target = classify_target(target)
 
         resolved = self.resolve_requested(raw_selection)
         out: dict[str, Any] = {
             "enabled": True,
+            "target": normalized_target,
             "selection": requested,
             "resolved": resolved,
             "target_type": target_type,

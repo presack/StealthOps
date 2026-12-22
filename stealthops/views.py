@@ -70,7 +70,7 @@ LABELS: dict[str, str] = {
     "to_registry": "To registry", "periods": "Periods", "current": "Current", "lastseen": "Last seen",
     "date": "Date", "owner": "Owner", "mx": "Mail server", "ns": "Name server", "last_resolved": "Last resolved",
     "times_reported": "Times", "comment": "Comment", "author": "Author", "adversary": "Adversary",
-    "id": "ID", "uuid": "UUID", "dns": "DNS", "url_count": "URLs", "blacklists": "Blocklists",
+    "id": "ID", "uuid": "UUID", "spam_bot": "Spam bot", "dns": "DNS", "url_count": "URLs", "blacklists": "Blocklists",
     "tlsh": "TLSH", "ssdeep": "ssdeep", "imphash": "Imphash", "telfhash": "telfhash", "gimphash": "gimphash",
     "dhash_icon": "Icon dHash", "authentihash": "Authentihash", "vhash": "vhash",
     "rich_pe_header_hash": "Rich header hash", "jarm": "JARM", "ja3": "JA3", "ja4": "JA4",
@@ -83,7 +83,6 @@ _ACRONYMS = {"ip": "IP", "ips": "IPs", "asn": "ASN", "as": "AS", "url": "URL", "
              "whois": "WHOIS", "rdap": "RDAP", "ipv4": "IPv4", "ipv6": "IPv6", "os": "OS", "isp": "ISP",
              "ioc": "IOC", "iocs": "IOCs", "kev": "KEV", "jarm": "JARM", "pdns": "pDNS", "rir": "RIR"}
 
-TONE_FOR_RISK = {"high": "bad", "medium": "warn", "low": "good"}
 
 # Providers whose calls cost the user money or scarce quota: the view says what this lookup spent.
 _METERED: dict[str, tuple[str, str]] = {
@@ -323,9 +322,6 @@ def generic_view(provider: str, payload: dict) -> list[dict]:
             v.values(label(key), value)
         else:
             v.fact(label(key), cell(key, value))
-    risk = str(payload.get("risk_level") or payload.get("risk") or "")
-    if payload.get("summary") and risk in TONE_FOR_RISK:
-        v.headline(f"Risk: {risk}", TONE_FOR_RISK[risk])
     _footer(provider, payload, v)
     return v.items
 
@@ -438,6 +434,8 @@ def _shodan(p: dict) -> View:
         v.fact("Top organizations", facet("top_orgs"))
         v.fact("Top countries", facet("top_countries"))
         v.table("Hosts (sample)", p.get("sample_hosts"), ["ip", "port", "transport", "org", "country"])
+        if p.get("asn"):
+            v.link("Open in Shodan", f"https://www.shodan.io/search?query={quote('asn:' + str(p['asn']))}")
         return v
     if tt == "domain":
         if p.get("unique_hosts") is not None:
@@ -472,6 +470,9 @@ def _shodan(p: dict) -> View:
                  [h.get("ip") for h in p.get("cert_hosts") or [] if isinstance(h, dict)])
         v.values("Pivot searches (1 credit per page)", p.get("pivot_queries"))
         v.note("Not run", p.get("search_skipped"))
+        domain = p.get("domain") or p.get("_target")
+        if domain:
+            v.link("Open in Shodan", f"https://www.shodan.io/domain/{quote(str(domain))}")
         return v
     vulns = int(p.get("vuln_count") or 0)
     head = plural(p.get("open_port_count") or len(p.get("ports") or []), "open port")
@@ -512,13 +513,12 @@ def _spur(p: dict) -> View:
         bits.append(tunnel(p.get("tunnel_type"), p.get("tunnel_operator")))
     if p.get("infrastructure"):
         bits.append(str(p["infrastructure"]).lower().replace("_", " "))
-    risk = str(p.get("risk_level") or "low")
-    v.headline("; ".join(dict.fromkeys(bits)) or "No anonymization or proxy service seen", TONE_FOR_RISK.get(risk))
+    v.headline("; ".join(dict.fromkeys(bits)) or "No anonymization or proxy service seen", _flag_tone("spur", p))
     v.fact("Network", asn_text(p.get("as_number"), p.get("as_organization")))
     v.fact("WHOIS organization", p.get("whois_organization"))
     v.fact("Location", ", ".join(str(x) for x in (p.get("location_city"), p.get("location_state"),
                                                    p.get("location_country")) if x))
-    v.values("Risks", p.get("risks"))
+    v.values("Spur risk tags", p.get("risks"))
     v.fact("Clients seen", p.get("client_count"))
     v.values("Client types", p.get("client_types"))
     v.values("Client behaviours", p.get("client_behaviors"))
@@ -540,7 +540,7 @@ def _abuseipdb(p: dict) -> View:
             head += f" · last {fmt_date(p['last_reported_at'])}"
     else:
         head += " · no reports"
-    v.headline(head, TONE_FOR_RISK.get(str(p.get("risk_level") or "low")))
+    v.headline(head, _flag_tone("abuseipdb", p))
     v.fact("ISP", p.get("isp"))
     v.fact("Usage type", p.get("usage_type"))
     v.fact("Domain", p.get("domain"))
@@ -573,8 +573,8 @@ def _otx(p: dict) -> View:
     head = "No pulses" if str(count) in ("0", "") else (f"{count} pulses" if str(count) != "1" else "1 pulse")
     if str(count) not in ("0", ""):
         head += f" ({p.get('curated_pulse_count', 0)} curated, {p.get('aggregator_pulse_count', 0)} from aggregators)"
-    v.headline(head, TONE_FOR_RISK.get(str(p.get("risk_level") or "low")))
-    v.note("Note", p.get("risk_note"))
+    v.headline(head, _flag_tone("otx", p))
+    v.note("Note", p.get("pulse_note"))
     v.values("Malware families", p.get("related_malware_families"))
     v.values("Adversaries", p.get("related_adversaries"))
     if p.get("pulse_authors"):
@@ -610,7 +610,7 @@ def _greynoise(p: dict) -> View:
     v = View()
     if str(p.get("target_type")) == "asn":
         v.headline(f"{plural(p.get('total') or 0, 'scanning IP')} seen in this network",
-                   TONE_FOR_RISK.get(str(p.get("risk_level"))))
+                   _flag_tone("greynoise", p))
         for key in ("classifications", "actors", "tags", "countries", "organizations", "operating_systems"):
             v.values(label(key), p.get(key))
         return v
@@ -623,7 +623,7 @@ def _greynoise(p: dict) -> View:
         head = "Not seen scanning the internet"
     else:
         head = cls
-    v.headline(head, TONE_FOR_RISK.get(str(p.get("risk_level") or "low")))
+    v.headline(head, _flag_tone("greynoise", p))
     if cls:
         v.fact("Classification", cls, "bad" if cls == "malicious" else None)
     v.fact("Actor", p.get("name"))
@@ -686,6 +686,8 @@ def _urlscan(p: dict) -> View:
     v.table("Recent scans", p.get("recent_scans"), [("time", "Scanned"), ("url", "Page"), ("country", "Country"),
                                                      ("ip", "IP"), ("result_url", "Report")])
     v.fact("New scan submitted", p.get("submitted_result") or p.get("submitted_uuid"))
+    if p.get("query"):
+        v.link("Open in urlscan.io", f"https://urlscan.io/search/#{quote(str(p['query']), safe='')}")
     return v
 
 
@@ -761,6 +763,14 @@ def _viewdns(p: dict) -> View:
             v.note("Coverage", f"More {more} exist than one page returns")
     if p.get("pivot_lookups_skipped"):
         v.note("Not run", "reverse MX / NS / WHOIS lookups (VIEWDNS_ENABLE_PIVOTS=1 runs them)")
+    if str(p.get("target_type")) == "ip":
+        ip = p.get("ip") or p.get("_target")
+        if ip:
+            v.link("Open in ViewDNS", f"https://viewdns.info/reverseip/?host={quote(str(ip))}&t=1")
+    else:
+        domain = p.get("domain") or p.get("domain_name") or p.get("_target")
+        if domain:
+            v.link("Open in ViewDNS", f"https://viewdns.info/whois/?domain={quote(str(domain))}")
     return v
 
 
@@ -777,6 +787,8 @@ def _spamhaus(p: dict) -> View:
     v.note("Note", p.get("drop_note"))
     if p.get("entries_checked"):
         v.note("Coverage", f"{fmt_count(p['entries_checked'])} list entries checked")
+    if str(p.get("target_type")) == "ip" and (p.get("ip") or p.get("_target")):
+        v.link("Open in Spamhaus", f"https://check.spamhaus.org/results/?query={quote(str(p.get('ip') or p['_target']))}")
     return v
 
 
@@ -827,7 +839,7 @@ def _ripestat(p: dict) -> View:
         head = asn_text(p.get("asn"), p.get("holder"))
         if p.get("announced_prefix_count") is not None:
             head += f" · {plural(p['announced_prefix_count'], 'announced prefix', 'announced prefixes')}"
-        v.headline(head, "bad" if p.get("risk_level") == "high" else None)
+        v.headline(head, _flag_tone("ripestat", p))
         v.fact("Country", p.get("country"))
         v.fact("Registry", p.get("rir"))
         if p.get("is_announced") is not None:
@@ -913,6 +925,9 @@ def _torproject(p: dict) -> View:
     v.table("Relays", rows, [("nickname", "Nickname"), ("flags", "Flags"), ("network", "Network"),
                              ("country", "Country"), ("first_seen", "First seen"), ("last_seen", "Last seen"),
                              ("contact", "Contact"), ("link", "Link")])
+    ip = p.get("ip") or p.get("_target")
+    if ip:
+        v.link("Open in Tor Metrics", f"https://metrics.torproject.org/rs.html#search/{quote(str(ip))}")
     return v
 
 
@@ -944,9 +959,8 @@ def _abusech(p: dict) -> View:
         bits.append(f"on URLhaus ({uh_url.get('status') or 'listed'})")
     if p.get("feodo_listed"):
         bits.append("Feodo Tracker botnet C2")
-    risk = str(p.get("risk_level") or "low")
     if bits:
-        v.headline("Listed: " + ", ".join(bits), TONE_FOR_RISK.get(risk))
+        v.headline("Listed: " + ", ".join(bits), _flag_tone("abusech", p) or "bad")
     else:
         checked = ["ThreatFox", "URLhaus"] + (["Feodo Tracker"] if "feodo_listed" in p else [])
         v.headline("Not on " + ", ".join(checked[:-1]) + " or " + checked[-1], "good")
@@ -971,6 +985,13 @@ def _abusech(p: dict) -> View:
     v.table("URLhaus URLs", p.get("urlhaus_urls"), ["added", "status", "threat", "url", "link"],
             total=host.get("url_count"))
     v.table("Files served (URLhaus)", p.get("urlhaus_payloads"), ["first_seen", "file_type", "signature", "sha256"])
+    target = p.get("_target")
+    if feodo and target:
+        v.link("Open in Feodo Tracker", f"https://feodotracker.abuse.ch/browse/host/{quote(target)}/")
+    if host.get("link") or uh_url.get("link"):
+        v.link("Open in URLhaus", host.get("link") or uh_url.get("link"))
+    if target and not (feodo or host.get("link") or uh_url.get("link")):
+        v.link("Open in ThreatFox", f"https://threatfox.abuse.ch/browse.php?search={quote('ioc:' + target, safe='')}")
     return v
 
 
@@ -1026,23 +1047,71 @@ def _crtsh(p: dict) -> View:
     return v
 
 
+def _flag_tone(provider: str, p: dict) -> str | None:
+    """Headline colour: only from the provider's own verdicts (stealthops.flags), never a rating of ours."""
+    from stealthops import flags
+    return flags.tone(provider, {k: v for k, v in p.items() if k != "_target"})
+
+
+def _sample_evidence(p: dict) -> str:
+    """Hybrid Analysis headline: dated evidence, no verdict on the target.  Samples that are pages of the
+    target submitted for scanning and spam-bot runs (recipient lists) are counted separately."""
+    samples = [r for r in p.get("samples") or [] if isinstance(r, dict)]
+    n = p.get("sample_count") or len(samples)
+    if not n:
+        return "No sandbox samples mention it"
+    target = str(p.get("query") or "").partition(":")[2].lower() or str(p.get("_target") or "").lower()
+
+    def own_page(r: dict) -> bool:
+        name = str(r.get("name") or "").lower()
+        if not (target and name.startswith(("http://", "https://"))):
+            return False
+        host = name.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
+        return host == target or host.endswith("." + target)
+    pages = [r for r in samples if own_page(r)]
+    spam = [r for r in samples if r.get("noise") == "spam_bot_recipient_list"]
+    other_bad = [r for r in samples if r.get("verdict") == "malicious" and r not in spam and r not in pages]
+    parts = [plural(n, "sandbox sample")]
+    if other_bad:
+        dates = sorted(str(r.get("analysed") or "")[:10] for r in other_bad if r.get("analysed"))
+        when = (f", newest {dates[-1]}" if len(dates) > 1 else f", {dates[-1]}") if dates else ""
+        parts.append(f"{len(other_bad)} judged malicious by Hybrid Analysis{when}")
+    if spam:
+        parts.append(f"{len(spam)} spam bot{'s' if len(spam) != 1 else ''} (recipient list)")
+    if pages:
+        parts.append(f"{len(pages)} {'are pages' if len(pages) != 1 else 'is a page'} of this site submitted for scanning")
+    return " · ".join(parts)
+
+
 def _sandbox_search(p: dict, provider: str) -> View:
     v = View()
     n = p.get("sample_count") or 0
     if provider == "hybridanalysis":
-        bad = p.get("malicious_count") or 0
-        v.headline(f"{plural(n, 'sandbox sample')}" + (f" ({bad} malicious)" if n else " mention it"),
-                   "bad" if bad else ("warn" if n else "good"))
-        cols = ["analysed", "verdict", "threat_score", "family", "name", "sha256", "link"]
+        v.headline(_sample_evidence(p), None if n else "muted")
+        v.note("Note", p.get("recipient_note"))
+        cols = ["analysed", "verdict", "threat_score", "family", "name", "sha256", "spam_bot", "link"]
+        rows = []
+        for r in p.get("samples") or []:
+            if isinstance(r, dict):
+                rows.append(dict(r, spam_bot=(f"Yes: {r.get('domains_contacted')} domains contacted"
+                                              if r.get("noise") == "spam_bot_recipient_list" else "")))
+        p = dict(p, samples=rows)
+        if p.get("recipient_list_families"):
+            v.fact("Spam-bot families (recipient list)", ", ".join(p["recipient_list_families"]), "muted")
     else:
         hi = p.get("high_score_count") or 0
-        v.headline(f"{plural(n, 'sandbox sample')}" + (f" ({hi} scored 8+)" if n else " mention it"),
-                   "bad" if hi else ("warn" if n else "good"))
+        head = f"{plural(n, 'sandbox sample')}" + (f" ({hi} scored 8+ by Triage)" if n else " mention it")
+        dates = sorted(str(r.get("submitted") or "")[:10] for r in p.get("samples") or [] if isinstance(r, dict)
+                       and r.get("submitted"))
+        if dates:
+            head += f" · {dates[0]} to {dates[-1]}" if dates[0] != dates[-1] else f" · {dates[0]}"
+        v.headline(head, None if n else "muted")
         cols = ["submitted", "score", "family", "name", "link"]
     if p.get("families"):
         v.fact("Families", counted(p["families"]))
     v.table("Samples (newest first)", p.get("samples"), cols, total=n)
     v.note("Note", p.get("note"))
+    v.note("Coverage", p.get("recipient_check_note"))
     return v
 
 
@@ -1090,6 +1159,10 @@ def _mxtoolbox(p: dict) -> View:
         v.note(f"Not run: {cmd}", why)
     for what, err in (p.get("errors") or {}).items():
         v.note(f"Failed: {what}", err, "warn")
+    arg = p.get("argument") or p.get("_target")
+    if arg:
+        action = ("blacklist:" if str(p.get("target_type")) == "ip" else "mx:") + str(arg)
+        v.link("Open in MXToolbox", f"https://mxtoolbox.com/SuperTool.aspx?action={quote(action, safe='')}&run=toolpage")
     return v
 
 
@@ -1113,8 +1186,9 @@ def is_error_only(payload: Any) -> bool:
     return not any(payload.get(k) for k in _RESULT_WITH_ERROR)
 
 
-def build(provider: str, payload: Any) -> list[dict[str, Any]]:
-    """The human view of one provider's payload (items, see the module docstring)."""
+def build(provider: str, payload: Any, target: str | None = None) -> list[dict[str, Any]]:
+    """The human view of one provider's payload (items, see the module docstring).  `target` (the queried
+    indicator) lets a view link to the provider's page when the payload doesn't name the indicator."""
     if not isinstance(payload, dict):
         return [{"label": "Result", "text": str(payload), "tone": None}]
     if is_error_only(payload):
@@ -1127,7 +1201,7 @@ def build(provider: str, payload: Any) -> list[dict[str, Any]]:
     fn = _VIEWS.get(provider)
     if fn is None:
         return generic_view(provider, payload)
-    v = fn(payload)
+    v = fn(dict(payload, _target=str(target or "").strip()) if target else payload)
     _footer(provider, payload, v)
     if payload.get("error"):
         v.items.insert(1 if v.items and v.items[0].get("headline") else 0,
@@ -1139,9 +1213,9 @@ def is_not_applicable(payload: Any) -> bool:
     return isinstance(payload, dict) and humanize_error(payload.get("error")) == "Not applicable to this target type"
 
 
-def headline(provider: str, payload: Any) -> tuple[str, str | None]:
+def headline(provider: str, payload: Any, target: str | None = None) -> tuple[str, str | None]:
     """The view's one-line verdict and tone (overview tab)."""
-    items = build(provider, payload)
+    items = build(provider, payload, target)
     first = items[0] if items else {}
     if first.get("headline"):
         return str(first.get("text") or ""), first.get("tone")

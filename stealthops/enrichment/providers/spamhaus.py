@@ -106,7 +106,6 @@ def run(target: str, key: str) -> dict[str, Any]:
         "list": "ASN-DROP",
         "asn": int(normalized),
         "listed": listed,
-        "risk_level": "high" if listed else "low",
         "match_count": len(matches),
         "as_name": first.get("asname") if isinstance(first, dict) else None,
         "domain": first.get("domain") if isinstance(first, dict) else None,
@@ -133,7 +132,7 @@ def _ip(ip: str) -> dict[str, Any]:
         if addr in net:
             matches.append({"cidr": str(net), "sblid": row.get("sblid"), "rir": row.get("rir")})
     matches.sort(key=lambda m: -ipaddress.ip_network(m["cidr"]).prefixlen)  # most specific first
-    out.update(listed=bool(matches), risk_level="high" if matches else "low", entries_checked=len(rows))
+    out.update(listed=bool(matches), entries_checked=len(rows))
     if matches:
         out["drop_matches"] = matches
         out["drop_note"] = ("Spamhaus DROP: netblock hijacked or operated by criminals (its SBL record, sblid, "

@@ -119,9 +119,6 @@ def run(target: str, key: str | None = None) -> dict[str, Any]:
         if rows:
             out["transfers"] = rows
 
-    visible = out.get("is_visible")
-    announced = out.get("is_announced")
-    out["risk_level"] = "medium" if (visible is False or announced is False) else "low"
     return out
 
 

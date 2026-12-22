@@ -72,7 +72,9 @@ class TestAdapter:
                                        {"preference": "10", "host": "mx1.mail-host.example.net", "ip": "2001:db8::25"}]
         assert out["blocklists"]["ips_checked"] == [MAIL_IP] and out["blocklists"]["lists_checked"] == 91
         assert out["blocklists"]["listed"][0]["name"] == "Example DNSBL"
-        assert out["verdict"].startswith("listed on 1 of 91 blocklists") and out["risk_level"] == "high"
+        assert out["verdict"].startswith("listed on 1 of 91 blocklists") and "risk_level" not in out
+        from stealthops import flags
+        assert flags.provider_flags("mxtoolbox", out)[0]["tone"] == "bad"
         assert out["warnings"][0]["check"] == "dns" and out["email_service_provider"] == "Example Mail"
         assert any(f"/Lookup/blacklist/{MAIL_IP}/" in c.url for c in netjail.calls)
 

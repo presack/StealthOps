@@ -164,7 +164,8 @@ class TestTor:
         assert "2024-05-01" in text and "operator" in text
         none = EnrichmentRenderer(False).render({"selection": ["torproject"], "resolved": ["torproject"],
                                                  "providers": {"torproject": torproject.run("192.0.2.1", "")}})
-        assert none.count("\n- ") == 0 and "Not a Tor exit or relay" in none
+        assert none.count("\n- ") == 1 and "Not a Tor exit or relay" in none
+        assert "- Open in Tor Metrics: https://metrics.torproject.org/rs.html#search/192.0.2.1" in none
 
 
 class TestMnemonicZero:
