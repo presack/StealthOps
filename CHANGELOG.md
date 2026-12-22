@@ -2,7 +2,7 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
-## Unreleased
+## v1.1.75
 
 - Every provider with a page for the indicator now links to it: added Shodan (domain DNS page, ASN search), ViewDNS (reverse IP, WHOIS), Spamhaus (IP check), urlscan.io (the search that ran), Tor Metrics, abuse.ch (Feodo Tracker host, URLhaus host or URL, else the ThreatFox search) and MXToolbox (SuperTool). DNSDumpster, DNSDB and Validin have no per-indicator web page (their sites search through a form), so they have no link. Enrichment results carry the queried `target`.
 - StealthOps no longer rates indicators. The "Enrichment consensus" section (an overall risk built from our own rules, such as "20+ open services = high") and the per-provider `risk_level` / `risk` fields are gone. In their place, a **Provider flags** section (console, CLI, PDF, web Overview tab, MCP `lookup` `flags`, bulk CSV `Provider Flags` column, which replaces `AbuseIPDB Risk`) lists only what a provider itself says, attributed and dated: VirusTotal engine detections, AbuseIPDB confidence, GreyNoise classification, Spamhaus DROP, ThreatFox / URLhaus / Feodo Tracker, MXToolbox blocklists, curated OTX pulses, Spur risk tags, SSLBL certificates, urlscan.io verdicts, RPKI invalid, Tor exit. Evidence that can't carry a verdict on its own (sandbox samples that contacted a name, open ports, service counts, pulse counts) is shown as evidence, uncoloured, and you decide.
