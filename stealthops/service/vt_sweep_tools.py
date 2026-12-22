@@ -35,6 +35,7 @@ from stealthops.service._common import BULK_KEEP_JOBS, _VT_BUDGET_HINT, _utcnow
 SWEEP_MAX_TARGETS = 50
 SWEEP_MAX_PAGES = 250          # 10,000 items at 40 a page
 PAGE_SIZE = 40
+SECONDS_PER_CALL = 1.3         # measured: 100 relation pages in ~127 s on a key without a minute limit
 _store_lock = threading.Lock()
 
 
@@ -138,22 +139,39 @@ class VtSweepMixin:
             if reason:
                 return self._envelope("vt_relations_sweep", None, error=reason)
             pages = max(1, min(int(max_pages or 150), SWEEP_MAX_PAGES))
-            # Plan: one call per target for sure; full sweeps where the stored list suggests the size.
+            # Plan: one call per target for sure; full sweeps where the stored list gives the size.
+            # A target never swept has no known size until its page 1: count it at max_pages
+            # (an upper bound) and let the job record the real number after page 1.
             stored = {t: _load(f"{k}:{t}", relationship) for k, t in clean}
             first_calls = len(clean)
-            full_estimate = sum(min(pages, math.ceil(max(1, int((stored[t] or {}).get("total") or PAGE_SIZE))
-                                                       / PAGE_SIZE)) for _k, t in clean)
+            unknown = [t for _k, t in clean if not (stored[t] or {}).get("total")]
+            known_estimate = sum(min(pages, math.ceil(int(stored[t]["total"]) / PAGE_SIZE))
+                                 for _k, t in clean if t not in unknown)
+            full_estimate = known_estimate + pages * len(unknown)
             self._sync_vt_budget()
             remaining = (budget.snapshot("virustotal").get("remaining") or {}) if self.enforce_budgets else {}
             left = [v for w, v in remaining.items() if w in ("day", "month")]
             budget_left = min(left) if left else None
             limits = budget.limits_for("virustotal") if self.enforce_budgets else {}
+
+            def minutes(calls: int) -> float:
+                return round(calls / limits["minute"], 1) if limits.get("minute") else round(calls * SECONDS_PER_CALL / 60, 1)
             plan = {"virustotal": {"targets": len(clean), "calls_needed_min": first_calls,
-                                   "calls_needed_if_changed": full_estimate,
+                                   "calls_needed_if_changed": None if unknown else full_estimate,
+                                   "calls_needed_max": full_estimate,
                                    "budget_left": budget_left,
-                                   "fits": budget_left is None or (full_estimate if force else first_calls) <= budget_left,
-                                   "estimated_minutes_full": (round(full_estimate / limits["minute"], 1)
-                                                              if limits.get("minute") else None)}}
+                                   "fits": budget_left is None or ((known_estimate + len(unknown)) if force else first_calls) <= budget_left,
+                                   "estimated_minutes_full": None if unknown else minutes(full_estimate),
+                                   "estimated_minutes_max": minutes(full_estimate),
+                                   "estimate_basis": ("per-minute limit" if limits.get("minute")
+                                                      else f"~{SECONDS_PER_CALL} s per call (no per-minute limit)")}}
+            if unknown:
+                plan["virustotal"].update(size_unknown_targets=len(unknown),
+                                          size_note=(f"{len(unknown)} target(s) never swept: size unknown until page 1 "
+                                                     f"(up to max_pages={pages} calls each, {PAGE_SIZE} items a page); "
+                                                     "each row's calls_planned shows the real count once page 1 is in"))
+                warnings.append(f"first sweep of {len(unknown)} target(s): cost unknown until page 1, up to "
+                                f"{pages * len(unknown)} calls (calls_needed_max)")
             if not plan["virustotal"]["fits"] and mode == "refuse":
                 return self._envelope("vt_relations_sweep", None, error="budget_insufficient", plan=plan,
                                       warnings=warnings + [f"virustotal: {budget_left} calls left; nothing was run "
@@ -229,13 +247,24 @@ class VtSweepMixin:
         page_items = [i for i in first.get("items") or [] if item_key(i)]
         unseen_on_page = [i for i in page_items if item_key(i) not in known]
         row["total"] = total
+        if isinstance(total, int):
+            row["calls_planned"] = min(pages, max(1, math.ceil(total / PAGE_SIZE)))
         baseline = not (old or {}).get("ever_complete")   # no complete sweep yet: nothing counts as "new"
         if old and old.get("complete") and not force and total == old.get("total") and not unseen_on_page:
             row.update(status="unchanged", new=0, stored=len(known))
             old["checked_at"] = _utcnow()
             _save(store_key, relationship, old)
             return row, []
-        # Changed (or first sweep, or forced): page through everything.
+        # Changed (or first sweep, or forced): page through everything.  In refuse mode, a full
+        # sweep that the budget can't cover stops here, after one call, instead of halfway.
+        if not trim and self.enforce_budgets and row.get("calls_planned", 1) > 1:
+            rem = budget.snapshot("virustotal").get("remaining") or {}
+            left = [v for w, v in rem.items() if w in ("day", "month") and v is not None]
+            if left and min(left) < row["calls_planned"] - 1:
+                row.update(status="budget_insufficient", stored=len(known),
+                           note=(f"a full sweep needs {row['calls_planned'] - 1} more calls, {min(left)} left; "
+                                 "nothing stored (pass on_budget='trim' to sweep what fits)"))
+                return row, []
         seen: dict[str, Any] = {}
         for item in page_items:
             seen[item_key(item)] = _compact(item)

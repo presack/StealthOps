@@ -33,6 +33,7 @@ PROVIDER_PAGE_HOSTS = (
     "urlscan.io", "virustotal.com", "shodan.io", "censys.io", "otx.alienvault.com", "web.archive.org",
     "crt.sh", "abuseipdb.com", "greynoise.io", "securitytrails.com", "viewdns.info", "ripe.net",
     "dnsdumpster.com", "ipinfo.io", "spur.us", "validin.com", "mxtoolbox.com", "spamhaus.org",
+    "abuse.ch", "peeringdb.com", "hybrid-analysis.com", "tria.ge", "metrics.torproject.org", "mnemonic.no",
 )
 
 
@@ -86,6 +87,79 @@ def human_label(key: str) -> str:
 _EXT_ICON = ("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 16 16' "
              "fill='currentColor' class='inline ml-0.5 -mt-0.5' aria-hidden='true'><path d='M9 2h5v5h-1.5V4.6"
              "L7.3 9.8 6.2 8.7l5.2-5.2H9V2zM3 4h4v1.5H4.5v6h6V9H12v4H3V4z'/></svg>")
+
+
+_VIEW_TONES = {"bad": "text-red-300", "warn": "text-amber-300", "good": "text-emerald-300", "muted": "text-slate-400"}
+_EXPAND_JS = ("var g=this.closest('.xpand');g.querySelectorAll('.xmore').forEach(function(e){e.classList.remove('hidden')});"
+              "this.remove()")
+
+
+def _more_button(count: int, extra_class: str = "") -> str:
+    if count <= 0:
+        return ""
+    return (f"<button type='button' onclick=\"{_EXPAND_JS}\" class='text-cyan-400 text-[11px] mt-1 cursor-pointer "
+            f"hover:text-cyan-300 block {extra_class}'>&#8595; Show {count} more</button>")
+
+
+def provider_view(provider: str, payload: Any) -> list[dict[str, Any]]:
+    """The provider's human view (stealthops.views.build): the same items the console renders."""
+    from stealthops import views
+    return views.build(provider, payload)
+
+
+def _view_cell(text: str, row: dict, col: str) -> str:
+    if col in ("link", "result_url") and is_provider_page(text):
+        return ext_link(text, "open")
+    return linkify(text, row, col)
+
+
+def render_view(items: list[dict[str, Any]]) -> str:
+    """A provider view: the headline, then label / value rows; tables and long lists span the panel."""
+    from stealthops.views import DEFAULT_CAP
+    head = ""
+    rows = []
+    for item in items:
+        label = html.escape(str(item.get("label") or ""))
+        tone = _VIEW_TONES.get(item.get("tone") or "", "text-slate-100")
+        if item.get("headline"):
+            head = f"<p class='text-sm mb-2 {tone}'>{html.escape(str(item.get('text') or ''))}</p>"
+        elif "rows" in item:
+            total = item.get("total") or len(item["rows"])
+            count = (f"{len(item['rows'])} of {total:,}" if total > len(item["rows"]) else str(len(item["rows"])))
+            thead = "".join(f"<th class='text-left py-1 pr-3 text-slate-400 font-normal'>{html.escape(h)}</th>"
+                            for h in item["headers"])
+            body = []
+            for i, r in enumerate(item["rows"]):
+                hidden = " class='xmore hidden'" if i >= DEFAULT_CAP else ""
+                cells = "".join(
+                    f"<td class='py-1 pr-3 align-top {'whitespace-nowrap' if len(str(r.get(c) or '')) <= 24 else 'break-all'}'>"
+                    f"{_view_cell(str(r.get(c) or ''), r.get('_row') or r, c)}</td>"
+                    for c in item["columns"])
+                body.append(f"<tr{hidden}>{cells}</tr>")
+            rows.append("<tr><td colspan='2' class='py-1.5 align-top'><div class='xpand overflow-x-auto'>"
+                        f"<div class='text-slate-400 mb-1'>{label} <span class='text-slate-500'>({count})</span></div>"
+                        f"<table class='w-full text-xs'><thead><tr>{thead}</tr></thead><tbody>{''.join(body)}</tbody>"
+                        f"</table>{_more_button(len(item['rows']) - DEFAULT_CAP)}</div></td></tr>")
+        elif "values" in item:
+            values = item["values"]
+            total = item.get("total") or len(values)
+            count = f" <span class='text-slate-500'>({len(values)} of {total:,})</span>" if total > len(values) else (
+                f" <span class='text-slate-500'>({len(values)})</span>" if len(values) > 1 else "")
+            cap = DEFAULT_CAP if any(len(v) > 40 for v in values) else 20
+            entries = "".join(f"<li class='break-all{' xmore hidden' if i >= cap else ''}'>{linkify(v)}</li>"
+                              for i, v in enumerate(values))
+            rows.append(f"<tr><td class='py-1.5 pr-3 align-top text-slate-400 whitespace-nowrap'>{label}{count}</td>"
+                        f"<td class='py-1.5 align-top text-slate-100'><div class='xpand'><ul class='space-y-0.5'>"
+                        f"{entries}</ul>{_more_button(len(values) - cap)}</div></td></tr>")
+        elif "url" in item:
+            link = ext_link(item["url"], str(item.get("label") or "")) if is_provider_page(item["url"]) \
+                else html.escape(item["url"])
+            rows.append(f"<tr><td colspan='2' class='pt-2 align-top'>{link}</td></tr>")
+        else:
+            rows.append(f"<tr><td class='py-1.5 pr-3 align-top text-slate-400 whitespace-nowrap'>{label}</td>"
+                        f"<td class='py-1.5 align-top break-all {tone}'>{html.escape(str(item.get('text') or ''))}"
+                        "</td></tr>")
+    return head + "<table class='w-full text-xs'><tbody>" + "".join(rows) + "</tbody></table>"
 
 
 def render_kv_rows(data: dict) -> str:
@@ -355,64 +429,78 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
     if isinstance(tenant_data, dict):
         t_ms = tenant_data.get("microsoft") or {}
         t_g = tenant_data.get("google") or {}
-        t_rows: list[tuple[str, str, str]] = []  # (label, value, css)
+        # (level, label, value, css): level 0 = a provider heading with its status, 1 = detail under it
+        t_rows: list[tuple[int, str, str, str]] = []
         if t_ms.get("found"):
             status = "Tenant found"
             if t_ms.get("via_parent"):
                 status += f" (via parent domain {t_ms['via_parent']})"
-            t_rows.append(("Microsoft 365", status, "text-emerald-300"))
+            t_rows.append((0, "Microsoft 365 / Entra", status, "text-emerald-300"))
             if t_ms.get("tenant_id"):
-                t_rows.append(("Tenant ID", str(t_ms["tenant_id"]), "font-mono"))
+                t_rows.append((1, "Tenant ID", str(t_ms["tenant_id"]), "font-mono"))
             if t_ms.get("brand_name"):
-                t_rows.append(("Org name", str(t_ms["brand_name"]), ""))
+                t_rows.append((1, "Org name", str(t_ms["brand_name"]), ""))
             if t_ms.get("onmicrosoft_domain"):
-                t_rows.append(("Initial domain", str(t_ms["onmicrosoft_domain"]), "font-mono"))
+                t_rows.append((1, "Initial domain", str(t_ms["onmicrosoft_domain"]), "font-mono"))
             if t_ms.get("auth_type"):
                 auth = str(t_ms["auth_type"])
                 if t_ms.get("auth_host"):
                     auth += f" → {t_ms['auth_host']}"
-                t_rows.append(("Auth", auth, ""))
+                t_rows.append((1, "Auth", auth, ""))
             cloud_bits = [b for b in (t_ms.get("cloud"), f"region {t_ms['region']}" if t_ms.get("region") else "") if b]
             if cloud_bits:
-                t_rows.append(("Cloud", " · ".join(cloud_bits), ""))
+                t_rows.append((1, "Cloud", " · ".join(cloud_bits), ""))
         elif t_ms.get("consumer"):
-            t_rows.append(("Microsoft 365", "Consumer accounts (Microsoft account / login.live.com) — not an org tenant", "text-slate-400"))
+            t_rows.append((0, "Microsoft 365 / Entra", "Consumer accounts (Microsoft account / login.live.com), not an org tenant",
+                           "text-slate-400"))
         elif t_ms.get("error"):
-            t_rows.append(("Microsoft 365", f"Lookup failed — {t_ms['error']}", "text-amber-300"))
+            t_rows.append((0, "Microsoft 365 / Entra", f"Lookup failed: {t_ms['error']}", "text-amber-300"))
+        elif t_ms.get("dns_signals"):
+            t_rows.append((0, "Microsoft 365 / Entra", "No tenant; DNS signals found", "text-amber-300"))
         else:
-            t_rows.append(("Microsoft 365", "No tenant", "text-slate-400"))
-        if t_ms.get("dns_signals"):
-            t_rows.append(("M365 DNS signals", "; ".join(str(v) for v in t_ms["dns_signals"]), "text-slate-300"))
+            t_rows.append((0, "Microsoft 365 / Entra", "No tenant", "text-slate-400"))
+        for sig in t_ms.get("dns_signals") or []:
+            t_rows.append((1, "DNS signal", str(sig), "text-slate-300"))
         if t_g.get("workspace"):
-            t_rows.append(("Google Workspace", str(t_g["workspace"]).capitalize(), "text-emerald-300"))
-            if t_g.get("dns_signals"):
-                t_rows.append(("Google DNS signals", "; ".join(str(v) for v in t_g["dns_signals"]), "text-slate-300"))
+            t_rows.append((0, "Google Workspace", str(t_g["workspace"]).capitalize(), "text-emerald-300"))
+            for sig in t_g.get("dns_signals") or []:
+                t_rows.append((1, "DNS signal", str(sig), "text-slate-300"))
+        elif t_g.get("site_verification"):
+            t_rows.append((0, "Google", "Site verification only (not proof of Workspace)", "text-slate-300"))
+        elif tenant_data.get("dns_skipped"):
+            t_rows.append((0, "Google Workspace", "Not checked (passive only: needs live DNS)", "text-slate-400"))
         else:
-            t_rows.append(("Google Workspace", "No signals", "text-slate-400"))
-        if t_g.get("site_verification"):
-            t_rows.append(("Google site verification", ", ".join(str(v) for v in t_g["site_verification"]), "font-mono text-xs"))
+            t_rows.append((0, "Google Workspace", "No signals", "text-slate-400"))
+        for tok in t_g.get("site_verification") or []:
+            t_rows.append((1, "Site verification", str(tok), "font-mono text-xs"))
         t_aws = tenant_data.get("aws") or {}
         if t_aws.get("found"):
-            t_rows.append(("AWS", ", ".join(t_aws.get("regions") or []) or "Signals found", "text-emerald-300"))
+            t_rows.append((0, "AWS", "Signals found" + (f" ({', '.join(t_aws['regions'])})" if t_aws.get("regions") else ""),
+                           "text-emerald-300"))
             for item in t_aws.get("services") or []:
                 where = f" ({item['region']})" if item.get("region") else ""
-                t_rows.append((f"AWS {item.get('service')}", f"{item.get('host')}{where}", "font-mono text-xs"))
-            if t_aws.get("ses_verification"):
-                t_rows.append(("SES verification", ", ".join(str(v) for v in t_aws["ses_verification"]), "font-mono text-xs"))
-            other = [x for x in t_aws.get("dns_signals") or [] if not str(x).startswith(("CNAME", "TXT _amazonses"))]
-            if other:
-                t_rows.append(("AWS DNS signals", "; ".join(str(v) for v in other), "text-slate-300"))
+                t_rows.append((1, str(item.get("service")), f"{item.get('host')}{where}", "font-mono text-xs"))
+            for tok in t_aws.get("ses_verification") or []:
+                t_rows.append((1, "SES verification", str(tok), "font-mono text-xs"))
+            for sig in [x for x in t_aws.get("dns_signals") or [] if not str(x).startswith(("CNAME", "TXT _amazonses"))]:
+                t_rows.append((1, "DNS signal", str(sig), "text-slate-300"))
         elif "aws" in tenant_data:
-            t_rows.append(("AWS", "No DNS signals", "text-slate-400"))
-        for tok in [t for t in tenant_data.get("verification_tokens") or []
-                    if t.get("service") not in ("Google", "Microsoft 365")][:15]:
-            t_rows.append((f"{tok.get('service')} token", str(tok.get("record")), "font-mono text-xs"))
+            t_rows.append((0, "AWS", "No DNS signals", "text-slate-400"))
+        tokens = [t for t in tenant_data.get("verification_tokens") or []
+                  if t.get("service") not in ("Google", "Microsoft 365")][:15]
+        if tokens:
+            t_rows.append((0, "Other verification tokens", f"{len(tokens)} found (one account each: the same value "
+                           "on another domain is a strong link)", "text-emerald-300"))
+            for tok in tokens:
+                t_rows.append((1, str(tok.get("service")), str(tok.get("record")), "font-mono text-xs"))
         t_body = "".join(
-            "<tr>"
-            f"<td class='py-1 pr-3 text-slate-400 align-top whitespace-nowrap'>{html.escape(label)}</td>"
-            f"<td class='py-1 break-all {css}'>{html.escape(value)}</td>"
+            ("<tr class='border-t border-slate-700/60'>" if level == 0 and i else "<tr>")
+            + (f"<td class='pt-2 pb-1 pr-3 align-top whitespace-nowrap font-semibold text-slate-200'>{html.escape(label)}</td>"
+               if level == 0 else
+               f"<td class='py-0.5 pr-3 pl-6 align-top whitespace-nowrap text-xs text-slate-400'>{html.escape(label)}</td>")
+            + f"<td class='{'pt-2 pb-1' if level == 0 else 'py-0.5'} break-all {css}'>{html.escape(value)}</td>"
             "</tr>"
-            for label, value, css in t_rows
+            for i, (level, label, value, css) in enumerate(t_rows)
         )
         tenant_section_html = (
             "<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>"
@@ -425,31 +513,67 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
     mail_data = results.get("email_auth")
     dnssec_data = results.get("dnssec")
     if isinstance(mail_data, dict) or isinstance(dnssec_data, dict):
-        from stealthops.email_auth import format_lines as _mail_lines
-        m_lines = []
+        from stealthops.email_auth import MEANINGS as _MAIL_MEANINGS
+        from stealthops.email_auth import format_items as _mail_items
+        from stealthops.email_auth import meanings as _mail_meanings
+        m_items: list[dict[str, Any]] = []
+        glossary: dict[str, str] = {}
         if isinstance(dnssec_data, dict):
-            m_lines.append(f"DNSSEC: {dnssec_data.get('status') or dnssec_data.get('error') or '-'}")
+            m_items.append({"text": f"DNSSEC: {dnssec_data.get('status') or dnssec_data.get('error') or '-'}",
+                            "hint": _MAIL_MEANINGS["DNSSEC"], "indent": False})
+            glossary["DNSSEC"] = _MAIL_MEANINGS["DNSSEC"]
         if isinstance(mail_data, dict):
-            m_lines.extend([f"skipped: {mail_data['skipped']}"] if mail_data.get("skipped") else _mail_lines(mail_data, full=True))
+            if mail_data.get("skipped"):
+                m_items.append({"text": f"skipped: {mail_data['skipped']}", "hint": None, "indent": False})
+            else:
+                m_items.extend(_mail_items(mail_data, full=True))
+                glossary.update(_mail_meanings(mail_data))
         m_body = "".join(
-            f"<div class='{'text-slate-400 pl-4' if line.startswith('  ') else ''} break-all'>{html.escape(line.strip())}</div>"
-            for line in m_lines)
+            f"<div class='{'text-slate-400 pl-4 ' if item['indent'] else ''}break-all'>"
+            + (f"<span class='underline decoration-dotted decoration-slate-500 cursor-help' "
+               f"title='{html.escape(item['hint'], quote=True)}'>{html.escape(item['text'])}</span>"
+               if item.get("hint") else html.escape(item["text"]))
+            + "</div>"
+            for item in m_items)
+        glossary_html = ""
+        if glossary:
+            glossary_html = (
+                "<details class='mt-3 text-sm'><summary class='cursor-pointer text-cyan-300'>What do these mean?</summary>"
+                "<dl class='mt-2 space-y-1'>"
+                + "".join(f"<div><dt class='inline font-semibold text-slate-200'>{html.escape(term)}</dt>"
+                          f"<dd class='inline text-slate-400'> — {html.escape(text)}</dd></div>"
+                          for term, text in glossary.items())
+                + "</dl></details>")
         mail_section_html = (
             "<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>"
             "<h3 class='font-semibold mb-2' title='DNS TXT: SPF, _dmarc, _smtp._tls, _mta-sts, default._bimi; DNSSEC from the resolver'>"
             "Mail authentication &amp; DNSSEC</h3>"
-            f"<div class='text-sm font-mono space-y-0.5'>{m_body}</div></section>")
+            f"<div class='text-sm font-mono space-y-0.5'>{m_body}</div>{glossary_html}</section>")
 
     cloud_section_html = ""
     cloud_data = results.get("cloud_hosting")
     if isinstance(cloud_data, dict) and cloud_data.get("checked"):
         from stealthops.cloud_ranges import match_label as _cloud_label
-        c_rows = [(str(m.get("ip")), _cloud_label(m), "text-emerald-300" if not m.get("cdn") else "text-amber-300")
-                  for m in cloud_data.get("matches") or []]
+        # Same grouping and notes as the console (cloud_ranges.format_lines): one row per provider label.
+        matches = [m for m in cloud_data.get("matches") or [] if isinstance(m, dict)]
+        groups: dict[str, list[dict]] = {}
+        for m in matches:
+            groups.setdefault(_cloud_label(m), []).append(m)
+        c_rows = [(", ".join(str(m.get("ip")) for m in ms[:4]) + (f" (+{len(ms) - 4} more)" if len(ms) > 4 else ""),
+                   label, "text-amber-300" if any(m.get("cdn") for m in ms) else "text-emerald-300")
+                  for label, ms in groups.items()]
         if cloud_data.get("unmatched"):
             c_rows.append(("Not in cloud ranges", ", ".join(str(v) for v in cloud_data["unmatched"][:10]), "text-slate-400"))
-        if cloud_data.get("status") == "loading" and not cloud_data.get("matches"):
+        if any(m.get("basis") == "asn" for m in matches):
+            c_rows.append(("[by AS number]", "the AS may announce space it leases to others (weaker than a "
+                           "published list)", "text-slate-400"))
+        if any(m.get("shared_platform") for m in matches):
+            c_rows.append(("[shared platform]", "many unrelated sites share these addresses; co-hosted names are "
+                           "not related", "text-slate-400"))
+        if cloud_data.get("status") == "loading" and not matches:
             c_rows.append(("Status", "Range lists still downloading: refresh in a moment", "text-slate-400"))
+        if cloud_data.get("sources_unavailable"):
+            c_rows.append(("Lists unavailable", ", ".join(cloud_data["sources_unavailable"]), "text-slate-400"))
         c_body = "".join(
             "<tr>"
             f"<td class='py-1 pr-3 text-slate-400 align-top whitespace-nowrap font-mono'>{html.escape(label)}</td>"
@@ -552,13 +676,14 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
             return "<span class='text-[10px] px-2 py-0.5 rounded-full bg-amber-900/40 text-amber-300 border border-amber-700'>medium</span>"
         if level == "low":
             return "<span class='text-[10px] px-2 py-0.5 rounded-full bg-emerald-900/40 text-emerald-300 border border-emerald-700'>low</span>"
-        return "<span class='text-[10px] px-2 py-0.5 rounded-full bg-slate-900 text-slate-300 border border-slate-700'>unknown</span>"
+        return ""  # providers that don't score risk get no chip (an "unknown" badge on each was noise)
 
     def render_enrichment_value(provider_name: str, field_key: str, value: object) -> str:
         if value is None or value == "":
             return "<span class='text-slate-500'>-</span>"
         if isinstance(value, bool):
-            return "true" if value else "false"
+            return "Yes" if value else "No"
+        from stealthops.views import label as _label
 
         _expand_js = "var g=this.closest('.xpand');g.querySelectorAll('.xmore').forEach(function(e){{e.classList.remove('hidden')}});this.remove()"
 
@@ -667,7 +792,7 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                 f"class='text-cyan-400 text-[11px] mt-1 cursor-pointer hover:text-cyan-300 block'>&#8595; Show {more_count} more</button>"
             ) if more_count > 0 else ""
             header_cells = "".join(
-                f"<th class='text-left py-1 pr-3 text-slate-400'>{html.escape(str(col))}</th>"
+                f"<th class='text-left py-1 pr-3 text-slate-400'>{html.escape(_label(str(col)))}</th>"
                 for col in columns
             )
             return (
@@ -690,7 +815,7 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                 extra = " xmore hidden" if i >= cap else ""
                 rows.append(
                     f"<div class='flex gap-2{extra}'>"
-                    f"<span class='text-slate-400'>{html.escape(str(key))}:</span>"
+                    f"<span class='text-slate-400'>{html.escape(_label(str(key)))}:</span>"
                     f"<span class='text-slate-100 break-all'>{html.escape(str(value.get(key)))}</span>"
                     "</div>"
                 )
@@ -720,58 +845,60 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
     if enrichment_data.get("enabled"):
         providers = enrichment_data.get("providers", {})
         skipped = enrichment_data.get("skipped", [])
-        risk_counts = {"high": 0, "medium": 0, "low": 0, "unknown": 0}
-        for _, payload in providers.items():
-            level = classify_risk(payload if isinstance(payload, dict) else {})
-            risk_counts[level] = risk_counts.get(level, 0) + 1
+        from stealthops import views
 
         tab_buttons: list[str] = []
         tab_panels: list[str] = []
         tab_buttons.append(
-            "<button type='button' data-enrich-tab-btn='consensus' "
-            "class='px-3 py-1.5 text-xs rounded-md border border-cyan-600 bg-cyan-900/40 text-cyan-200'>Consensus</button>"
+            "<button type='button' data-enrich-tab-btn='overview' "
+            "class='px-3 py-1.5 text-xs rounded-md border border-cyan-600 bg-cyan-900/40 text-cyan-200'>Overview</button>"
         )
-        selection_text = ", ".join(enrichment_data.get("selection", []) or ["-"])
-        resolved_text = ", ".join(enrichment_data.get("resolved", []) or ["-"])
-        skipped_lines = ""
-        not_applicable = sorted(str(i.get("provider", "-")) for i in skipped
-                                if i.get("reason") == "unsupported_target_type")
-        other_skips = [i for i in skipped if i.get("reason") != "unsupported_target_type"]
-        if skipped:
-            skipped_lines = (
-                "<div class='mt-2 space-y-1'>"
-                + (f"<p class='text-xs text-slate-500'>Not applicable to this target type: "
-                   f"{html.escape(', '.join(not_applicable))}</p>" if not_applicable else "")
-                + "".join(
-                    "<p class='text-xs text-amber-300'>Skipped "
-                    + html.escape(str(item.get("provider", "-")))
-                    + ": "
-                    + html.escape(str(item.get("reason", "-")))
-                    + "</p>"
-                    for item in other_skips
-                )
-                + "</div>"
+        not_applicable = [views.display_name(str(i.get("provider", "-"))) for i in skipped
+                          if str(i.get("reason", "")).startswith("unsupported_target_type")]
+        other_skips = [i for i in skipped if not str(i.get("reason", "")).startswith("unsupported_target_type")]
+        order = views.ordered(providers)
+        overview_rows: list[str] = []
+        for provider in order:
+            payload = providers.get(provider, {})
+            if views.is_not_applicable(payload):
+                not_applicable.append(views.display_name(provider))
+                continue
+            text, tone = views.headline(provider, payload)
+            risk = classify_risk(payload if isinstance(payload, dict) else {})
+            tone_class = _VIEW_TONES.get(tone or "", "text-slate-100")
+            overview_rows.append(
+                "<tr class='border-t border-slate-700/60'>"
+                "<td class='py-1.5 pr-3 align-top whitespace-nowrap'>"
+                f"<button type='button' data-enrich-goto='{html.escape(provider)}' class='text-cyan-300 "
+                f"hover:text-cyan-200 hover:underline cursor-pointer'>{html.escape(views.display_name(provider))}"
+                "</button></td>"
+                f"<td class='py-1.5 pr-3 align-top {tone_class}'>"
+                f"{html.escape(text or '-')}</td>"
+                f"<td class='py-1.5 align-top text-right'>{risk_chip(risk)}</td></tr>"
             )
+        skipped_lines = (
+            (f"<p class='text-xs text-slate-500 mt-2'>Not applicable to this target type: "
+             f"{html.escape(', '.join(sorted(set(not_applicable))))}</p>" if not_applicable else "")
+            + "".join(
+                "<p class='text-xs text-amber-300 mt-1'>Skipped "
+                + html.escape(views.display_name(str(item.get("provider", "-"))))
+                + ": " + html.escape(str(item.get("reason", "-"))) + "</p>"
+                for item in other_skips
+            )
+        )
         tab_panels.append(
-            "<div data-enrich-tab-panel='consensus'>"
-            "<div class='grid grid-cols-2 md:grid-cols-4 gap-2 text-xs'>"
-            f"<div class='rounded-md border border-red-700 bg-red-900/30 p-2'><p class='text-red-300'>high</p><p class='text-lg font-semibold'>{risk_counts.get('high', 0)}</p></div>"
-            f"<div class='rounded-md border border-amber-700 bg-amber-900/30 p-2'><p class='text-amber-300'>medium</p><p class='text-lg font-semibold'>{risk_counts.get('medium', 0)}</p></div>"
-            f"<div class='rounded-md border border-emerald-700 bg-emerald-900/30 p-2'><p class='text-emerald-300'>low</p><p class='text-lg font-semibold'>{risk_counts.get('low', 0)}</p></div>"
-            f"<div class='rounded-md border border-slate-700 bg-slate-900/60 p-2'><p class='text-slate-300'>unknown</p><p class='text-lg font-semibold'>{risk_counts.get('unknown', 0)}</p></div>"
-            "</div>"
-            "<div class='mt-3 text-xs text-slate-300'>"
-            f"<p><span class='text-slate-400'>Selection:</span> {html.escape(selection_text)}</p>"
-            f"<p><span class='text-slate-400'>Resolved:</span> {html.escape(resolved_text)}</p>"
-            "</div>"
+            "<div data-enrich-tab-panel='overview'>"
+            + ("<table class='w-full text-xs'><tbody>" + "".join(overview_rows) + "</tbody></table>"
+               if overview_rows else "<p class='text-xs text-slate-400'>No provider results.</p>")
             + skipped_lines
             + "</div>"
         )
 
-        for provider in sorted(providers.keys()):
+        for provider in order:
             payload = providers.get(provider, {})
+            name = views.display_name(provider)
             risk = classify_risk(payload if isinstance(payload, dict) else {})
-            is_unsupported = isinstance(payload, dict) and str(payload.get("error", "")).startswith("unsupported_target_type")
+            is_unsupported = views.is_not_applicable(payload)
             if is_unsupported:
                 btn_class = "px-3 py-1.5 text-xs rounded-md border border-slate-700/40 bg-slate-900/20 text-slate-600 italic cursor-default"
             else:
@@ -780,10 +907,12 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                 "<button type='button' "
                 f"data-enrich-tab-btn='{html.escape(provider)}' "
                 f"class='{btn_class}'>"
-                + html.escape(provider)
+                + html.escape(name)
                 + "</button>"
             )
-            rows = []
+            # Every field the provider returned, bookkeeping included, folded away: nothing is out of
+            # reach, and the view above stays the reading surface.
+            raw_rows = []
             if isinstance(payload, dict):
                 for key in sorted(payload.keys()):
                     if key.startswith("_"):
@@ -791,21 +920,18 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                     value = payload.get(key)
                     if value in (None, "", []):
                         continue
-                    # Dict-list values render as a full table (see render_dict_list_table);
-                    # squeezing that into the narrow value column wastes space, so give it
-                    # its own full-width row with the label above instead of beside it.
                     is_wide_table = isinstance(value, list) and bool(value) and all(isinstance(v, dict) for v in value)
                     if is_wide_table:
-                        rows.append(
+                        raw_rows.append(
                             "<tr><td colspan='2' class='py-1.5 align-top text-xs'>"
-                            f"<div class='text-slate-400 mb-1'>{html.escape(str(key))}</div>"
+                            f"<div class='text-slate-400 mb-1'>{html.escape(views.label(key))}</div>"
                             + render_enrichment_value(provider, str(key), value)
                             + "</td></tr>"
                         )
                     else:
-                        rows.append(
+                        raw_rows.append(
                             "<tr>"
-                            f"<td class='py-1.5 pr-3 align-top text-slate-400 whitespace-nowrap'>{html.escape(str(key))}</td>"
+                            f"<td class='py-1.5 pr-3 align-top text-slate-400 whitespace-nowrap'>{html.escape(views.label(key))}</td>"
                             "<td class='py-1.5 align-top text-slate-100 text-xs'>"
                             + render_enrichment_value(provider, str(key), value)
                             + "</td>"
@@ -813,16 +939,20 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                         )
             if is_unsupported:
                 panel_body = "<p class='text-xs text-slate-500 italic'>Not applicable for this target type.</p>"
-            elif rows:
-                panel_body = "<table class='w-full text-xs'><tbody>" + "".join(rows) + "</tbody></table>"
             else:
-                panel_body = "<p class='text-xs text-slate-400'>No data returned.</p>"
+                panel_body = render_view(provider_view(provider, payload))
+                if raw_rows:
+                    panel_body += (
+                        "<details class='mt-3 border-t border-slate-700/60 pt-2'>"
+                        "<summary class='text-xs text-slate-400 cursor-pointer'>All fields</summary>"
+                        "<table class='w-full text-xs mt-2'><tbody>" + "".join(raw_rows) + "</tbody></table></details>"
+                    )
             tab_panels.append(
                 "<div data-enrich-tab-panel='"
                 + html.escape(provider)
                 + "' class='hidden'>"
                 "<div class='flex items-center gap-2 mb-2'>"
-                f"<p class='text-sm font-semibold'>{html.escape(provider)}</p>{risk_chip(risk)}"
+                f"<p class='text-sm font-semibold'>{html.escape(name)}</p>{risk_chip(risk)}"
                 "</div>"
                 "<div class='p-3 rounded-lg bg-slate-900/60 border border-slate-700'>"
                 + panel_body
@@ -1417,6 +1547,10 @@ def render_page(
               p.classList.toggle('hidden', !show);
             }});
           }}
+
+          group.querySelectorAll('[data-enrich-goto]').forEach(function(link) {{
+            link.addEventListener('click', function() {{ activate(link.getAttribute('data-enrich-goto') || ''); }});
+          }});
 
           let active = '';
           buttons.forEach(function(btn) {{

@@ -52,7 +52,7 @@ class TestAbuseIPDB:
         netjail.responder = lambda m, url, kw: make_response(url, 200, ABUSE_BODY)
         payload = abuseipdb.run(TARGET_IP, "k")
         text = format_enrichment_report({"target": TARGET_IP, "providers": {"abuseipdb": payload}})
-        assert "SSH brute force" in text and "Brute-Force x2" in text
+        assert "SSH brute force" in text and "Brute-Force ×2" in text
 
     def test_bulk_column(self) -> None:
         from stealthops.bulk import TRIAGE_COLUMNS, flatten_result

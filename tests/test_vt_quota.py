@@ -90,3 +90,37 @@ class TestVtQuota:
                                 {"index": 2, "error": "http 401: bad key"}])
         assert "key 0: 3000/3000 today (used up today)" in line and "key 1: 12/unlimited today" in line
         assert "key 2: http 401" in line
+
+
+class TestGroupKeys:
+    """B4 (v1.1.74): the account figure can lag the local ledger (cached reading); the budget takes the larger."""
+
+    def test_group_key_counts_local_calls(self, isolated_env, netjail, monkeypatch) -> None:  # noqa: ANN001
+        monkeypatch.setattr(virustotal, "quotas", REAL_QUOTAS)
+        monkeypatch.setenv("VIRUSTOTAL_API_KEY", KEY_A)
+        budget._reset_for_tests()
+        body = _quota_body(0, 3000)
+        body["data"]["api_requests_daily"]["group"] = {"used": 484, "allowed": 100_000_000}
+        _serve(netjail, {KEY_A: body})
+        for _ in range(244):
+            budget.record("virustotal")
+        manager = EnrichmentManager()
+        manager.ordered_keys("virustotal")
+        assert budget.limits_for("virustotal")["day"] == 3000          # 244 sent + 2,756 left, not 244 + 3,000
+        account = manager.vt_accounts()[0]
+        assert account["group_daily_used"] == 484 and account["group_daily_allowed"] == 100_000_000
+        line = vt_account_line([account], 244)
+        assert "(group 484 today)" in line and "244 sent from this machine today" in line
+        assert account["read_at"].endswith("Z")
+
+    def test_list_providers_labels_both_counts(self, svc_keyed, netjail, monkeypatch) -> None:  # noqa: ANN001
+        monkeypatch.setattr(virustotal, "quotas", REAL_QUOTAS)
+        monkeypatch.setenv("VIRUSTOTAL_API_KEY", KEY_A)
+        svc_keyed.manager.reload_keys()
+        budget._reset_for_tests()
+        _serve(netjail, {KEY_A: _quota_body(3, 3000)})
+        for _ in range(5):
+            budget.record("virustotal")
+        vt = svc_keyed.list_providers()["results"]["providers"]["virustotal"]
+        assert vt["usage"]["used_local"]["day"] == 5 and vt["usage"]["used_account"]["day"] == 3
+        assert "larger of the two" in vt["usage"]["note"]

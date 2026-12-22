@@ -86,7 +86,10 @@ def _timeout_text(exc: Exception, timeout: Any) -> str:
     read = timeout[1] if isinstance(timeout, tuple) else timeout
     if isinstance(exc, requests.Timeout) or "timed out" in str(exc).lower():
         return f"timed out after {read}s (Wayback CDX is slow or degraded; try again later)"
-    return short_http_error(exc) if hasattr(exc, "response") else str(exc)[:200]
+    # Every RequestException has a .response attribute (None for connection failures): only an
+    # actual response goes to short_http_error (it reads .text, which an exception lacks).
+    resp = getattr(exc, "response", None)
+    return short_http_error(resp) if resp is not None else f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
 def _retryable(resp: requests.Response | None, exc: Exception | None) -> bool:

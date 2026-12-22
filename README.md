@@ -306,7 +306,7 @@ stealthops --update
 stealthops --web
 ```
 
-Opens at `http://127.0.0.1:5000`. Enrichment defaults to **All applicable providers** (every provider with a key that supports the indicator: IP, domain, URL or ASN); untick it to choose providers. The free providers (crt.sh, ipinfo, PeeringDB, RIPEstat, Spamhaus, Tor relays, Wayback) run on every query either way. ASN queries show the RDAP autnum record; an MD5 / SHA-1 / SHA-256 file hash shows every malware source with a key side by side (as `file_lookup` in the console), with the full report under a fold (personal and training modes: SERVER_MODE users have their own keys, so hashes are refused there); a failed header fetch has a **Retry** link; provider report pages (urlscan results, VirusTotal, crt.sh certificates, ...) are links, while URLs that are themselves indicators are never made clickable. Header fetching, the one step the target itself sees, is off unless you tick **Fetch headers** (as in the console; results without headers have a **Fetch now** button). Switch between Public / Stealth / Strict routing, tick **Passive only** to keep every request off target-controlled infrastructure, and download PDF reports — all from the browser. Results show the same Context panel as the console. Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
+Opens at `http://127.0.0.1:5000`. Enrichment defaults to **All applicable providers** (every provider with a key that supports the indicator: IP, domain, URL or ASN); untick it to choose providers. The free providers (crt.sh, ipinfo, PeeringDB, RIPEstat, Spamhaus, Tor relays, Wayback) run on every query either way. ASN queries show the RDAP autnum record; an MD5 / SHA-1 / SHA-256 file hash shows every malware source with a key side by side (as `file_lookup` in the console), with the full report under a fold (personal and training modes: SERVER_MODE users have their own keys, so hashes are refused there); a failed header fetch has a **Retry** link; provider report pages (urlscan results, VirusTotal, crt.sh certificates, ...) are links, while URLs that are themselves indicators are never made clickable. Header fetching, the one step the target itself sees, is off unless you tick **Fetch headers** (as in the console; results without headers have a **Fetch now** button). Switch between Public / Stealth / Strict routing, tick **Passive only** to keep every request off target-controlled infrastructure, and download PDF reports — all from the browser. Results show the same Context panel as the console, and each provider tab the same summary as the console's enrichment output (an Overview tab lists every provider's verdict; **All fields** under each panel shows the raw answer). Includes a Settings page (⚙ icon) for managing API keys without touching the command line, and a Bulk page for triage CSV export.
 
 ![Web dashboard home](https://raw.githubusercontent.com/presack/StealthOps/main/assets/screenshot-web.png)
 
@@ -330,13 +330,13 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 
 **Web UI:** navigate to `/bulk`, paste indicators into the text box, select providers (VT + AbuseIPDB + GreyNoise + OTX pre-checked), and submit. A progress bar tracks completion; click Download CSV when done.
 
-**Triage columns** (27 total — blank where not applicable to the indicator type):
+**Triage columns** (28 total — blank where not applicable to the indicator type):
 
 | Group | Columns |
 |---|---|
 | Core | Target, Type, PTR/Hostname, Resolved IPs, ASN, Organization, Country, CIDR, City |
 | Domain | Registrar, Created, Expires, Domain Status, Nameservers, MX Hosts, M365 Tenant, M365 Auth |
-| Threat intel | VT Malicious, VT Reputation, AbuseIPDB Score, AbuseIPDB Risk, AbuseIPDB Categories, GreyNoise, Shodan, OTX Pulses, IPv4 Prefixes |
+| Threat intel | VT Malicious, VT Reputation, AbuseIPDB Score, AbuseIPDB Risk, AbuseIPDB Categories, GreyNoise, Shodan, OTX Pulses, IPv4 Prefixes, MXToolbox (verdict: blocklist listings, problems) |
 | | Notes |
 
 ---

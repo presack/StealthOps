@@ -33,6 +33,50 @@ SPF_SERVICES: dict[str, str] = {
     "privateemail.com": "Namecheap Private Email", "smtp2go.com": "SMTP2GO",
     "elasticemail.net": "Elastic Email", "yandex.net": "Yandex Mail", "mail.ru": "Mail.ru",
     "qq.com": "Tencent Mail",
+    # hosted SPF (macro includes such as %{i}._ip.%{h}._ehlo.%{d}._spf.vali.email): one include for all customers
+    "vali.email": "Valimail (hosted SPF)", "valimail.com": "Valimail (hosted SPF)",
+    "ondmarc.com": "Red Sift OnDMARC (hosted SPF)", "easydmarc.email": "EasyDMARC (hosted SPF)",
+    "powerspf.com": "PowerDMARC (hosted SPF)", "dmarcly.com": "DMARCLY (hosted SPF)",
+}
+
+# Plain-language meanings: shown as hints (console), tooltips and a glossary (web), `meanings` (MCP).
+MEANINGS: dict[str, str] = {
+    "posture": "How easily mail can be forged in this domain's name, from the DMARC policy and the SPF ending.",
+    "-all": "SPF fail: mail from servers not listed should be rejected.",
+    "~all": "SPF softfail: mail from servers not listed is accepted but marked suspicious.",
+    "?all": "SPF neutral: the record says nothing about servers not listed.",
+    "+all": "SPF pass for everyone: any server on the internet may send as this domain (a red flag).",
+    "no all term": "The SPF record has no ending: receivers treat unlisted servers as neutral.",
+    "p=none": "DMARC monitoring only: mail failing the checks is delivered as normal; reports are still sent.",
+    "p=quarantine": "DMARC quarantine: mail failing the checks goes to spam / junk.",
+    "p=reject": "DMARC reject: mail failing the checks is refused.",
+    "sp": "DMARC policy for subdomains (when absent, subdomains get the main policy p). sp=none leaves forged "
+          "mail from subdomains undisturbed.",
+    "pct": "Share of failing mail the DMARC policy applies to (100 = all).",
+    "adkim": "DKIM alignment: r = relaxed (same organizational domain is enough), s = strict (exact domain).",
+    "aspf": "SPF alignment: r = relaxed (same organizational domain is enough), s = strict (exact domain).",
+    "rua": "Where receivers send daily aggregate DMARC reports: often a reporting service, sometimes the "
+           "operator's own mailbox (a lead).",
+    "ruf": "Where receivers send per-message failure reports (few receivers still send them).",
+    "lookup terms": "SPF terms that each cost a DNS lookup (include, a, mx, ptr, exists, redirect). SPF allows "
+                    "10 in total, nested includes counted; more makes the record fail.",
+    "include": "Another domain's SPF record whose servers may also send: usually a mail service (shared by its "
+               "customers), sometimes the operator's own infrastructure.",
+    "macro": "An include with %{...} macros: a hosted SPF service answers per sending server; the include is the "
+             "same for all its customers.",
+    "redirect": "The whole SPF policy is taken from another domain's record.",
+    "ip": "Addresses allowed to send directly; own ranges (not a mail service) are leads.",
+    "TLS-RPT": "Where receivers report failed encrypted (TLS) deliveries to this domain's mail servers.",
+    "MTA-STS": "The domain asks senders to require encrypted delivery to its mail servers (policy file not "
+               "fetched: that would contact the domain).",
+    "BIMI": "A brand logo some mail clients show next to authenticated mail; VMC = a certificate for the logo.",
+    "DKIM": "The public key receivers use to check message signatures for this selector; 1024-bit keys are weak, "
+            "2048 is normal. The same key on another domain is a strong link.",
+    "DNSSEC": "Signed = the zone publishes signatures (a DS record at the parent); validated = the resolver checked "
+              "them for this answer.",
+    "Leads": "Values that point at the operator's own infrastructure rather than a shared mail service.",
+    "try": "An exact search for this record on other domains (record_search): the same custom record elsewhere is "
+           "a strong link.",
 }
 
 # DMARC / TLS-RPT report processors: a rua address there is the vendor's mailbox, not the operator's.
@@ -190,6 +234,8 @@ def posture(spf: dict | None, dmarc: dict | None) -> str:
     else:
         pct = dmarc.get("pct")
         base = f"DMARC p={dmarc['p']}" + (f" for {pct}% of failing mail" if pct and pct != "100" else "")
+        if dmarc.get("sp") == "none":
+            base += "; subdomains sp=none: forged mail from subdomains is not quarantined or rejected"
     if spf and spf.get("all") == "+all":
         base += "; SPF +all lets any server send as this domain"
     elif not spf:
@@ -226,6 +272,7 @@ def build(domain: str, apex_txt: list[Any], records: dict[str, Any]) -> dict[str
     out["posture"] = posture(out["spf"], out["dmarc"])
     out["leads"] = leads(out)
     out["record_searches"] = record_searches(out)
+    out["meanings"] = meanings(out)
     if records.get("errors"):
         out["errors"] = dict(records["errors"])
     return out
@@ -261,7 +308,8 @@ def leads(ea: dict[str, Any]) -> list[dict[str, Any]]:
     for host in list(spf.get("includes") or []) + ([spf["redirect"]] if spf.get("redirect") else []):
         service = service_for(host, SPF_SERVICES)
         if not _own(domain, host):
-            out.append({"kind": "domain", "value": host, "why": "authorized sender (SPF include)",
+            out.append({"kind": "domain", "value": host, "why": "authorized sender (SPF include)"
+                        + (", macro: per-sender check" if "%{" in host else ""),
                         **({"service": service} if service else {})})
     for host in (spf.get("a") or []) + (spf.get("mx") or []):
         if host and not _own(domain, host):
@@ -319,53 +367,114 @@ def entities(ea: dict[str, Any], target: str) -> list[dict[str, Any]]:
     return out
 
 
-def format_lines(ea: dict[str, Any], full: bool = False) -> list[str]:
-    lines = [f"Posture: {ea.get('posture') or '-'}"]
+def meanings(ea: dict[str, Any]) -> dict[str, str]:
+    """MEANINGS entries for the terms present in this result (DNSSEC is added by the renderers)."""
+    keys = ["posture"]
+    dmarc, spf = ea.get("dmarc") or {}, ea.get("spf") or {}
+    if dmarc:
+        keys += [f"p={dmarc.get('p')}"] + [k for k in ("sp", "pct", "adkim", "aspf") if k in dmarc]
+        keys += [k for k in ("rua", "ruf") if dmarc.get(k)]
+    if spf:
+        keys += [spf.get("all") or "no all term", "lookup terms"]
+        if spf.get("includes"):
+            keys.append("include")
+        if any("%{" in h for h in spf.get("includes") or []):
+            keys.append("macro")
+        if spf.get("redirect"):
+            keys.append("redirect")
+        if spf.get("ip4") or spf.get("ip6"):
+            keys.append("ip")
+    keys += [label for label, key in (("TLS-RPT", "tls_rpt"), ("MTA-STS", "mta_sts"), ("BIMI", "bimi"),
+                                      ("DKIM", "dkim")) if ea.get(key)]
+    if any(not i.get("service") and i["kind"] in ("email", "domain") for i in ea.get("leads") or []):
+        keys.append("Leads")
+    if ea.get("record_searches"):
+        keys.append("try")
+    return {k: MEANINGS[k] for k in keys if k in MEANINGS}
+
+
+def format_items(ea: dict[str, Any], full: bool = False) -> list[dict[str, Any]]:
+    """The section as items {text, hint, indent}: hint = the MEANINGS text for the line (web tooltip)."""
+    items: list[dict[str, Any]] = []
+
+    def add(text: str, hint: str | None = None, indent: bool = False) -> None:
+        items.append({"text": text, "hint": MEANINGS.get(hint or "", None), "indent": indent})
+    add(f"Posture: {ea.get('posture') or '-'}", "posture")
     dmarc = ea.get("dmarc")
     if dmarc:
         parts = [f"p={dmarc.get('p') or '-'}"] + [f"{k}={dmarc[k]}" for k in ("sp", "pct", "adkim", "aspf") if k in dmarc]
-        lines.append("DMARC: " + " | ".join(parts) + ("  (inherited from " + str(dmarc.get("record_name") or "")
-                                                    .replace("_dmarc.", "") + ")" if dmarc.get("via_parent") else ""))
+        add("DMARC: " + " | ".join(parts) + ("  (inherited from " + str(dmarc.get("record_name") or "")
+                                             .replace("_dmarc.", "") + ")" if dmarc.get("via_parent") else ""),
+            f"p={dmarc.get('p')}")
         for label in ("rua", "ruf"):
             for uri in dmarc.get(label) or []:
-                lines.append(f"  {label}: {uri.get('address') or uri.get('uri')}")
+                add(f"{label}: {uri.get('address') or uri.get('uri')}", label, True)
     else:
-        lines.append("DMARC: none")
+        add("DMARC: none")
     spf = ea.get("spf")
     if spf:
-        lines.append(f"SPF: {spf.get('all') or 'no all term'} | {spf.get('lookup_terms', 0)} lookup terms at top level"
-                     + (f" | {spf['multiple_records']} SPF records (invalid)" if spf.get("multiple_records") else ""))
+        add(f"SPF: {spf.get('all') or 'no all term'} | {spf.get('lookup_terms', 0)} lookup terms at top level"
+            + (f" | {spf['multiple_records']} SPF records (invalid)" if spf.get("multiple_records") else ""),
+            spf.get("all") or "no all term")
         for host in spf.get("includes") or []:
-            lines.append(f"  include: {host}")
+            service = service_for(host, SPF_SERVICES)
+            add(f"include: {host}" + (f"  ({service})" if service else ""), "macro" if "%{" in host else "include", True)
         if spf.get("redirect"):
-            lines.append(f"  redirect: {spf['redirect']}")
+            add(f"redirect: {spf['redirect']}", "redirect", True)
         ranges = (spf.get("ip4") or []) + (spf.get("ip6") or [])
         if ranges:
             shown = ranges if full else ranges[:8]
-            lines.append("  ip: " + ", ".join(shown) + (f" (+{len(ranges) - len(shown)} more)" if len(ranges) > len(shown) else ""))
+            add("ip: " + ", ".join(shown) + (f" (+{len(ranges) - len(shown)} more)" if len(ranges) > len(shown) else ""),
+                "ip", True)
     else:
-        lines.append("SPF: none")
+        add("SPF: none")
     if ea.get("tls_rpt"):
-        lines.append("TLS-RPT: " + ", ".join(u.get("address") or u.get("uri") for u in ea["tls_rpt"].get("rua") or []))
+        add("TLS-RPT: " + ", ".join(u.get("address") or u.get("uri") for u in ea["tls_rpt"].get("rua") or []), "TLS-RPT")
     if ea.get("mta_sts"):
-        lines.append(f"MTA-STS: present (id={ea['mta_sts'].get('id') or '-'}; policy file not fetched)")
+        add(f"MTA-STS: present (id={ea['mta_sts'].get('id') or '-'}; policy file not fetched)", "MTA-STS")
     if ea.get("bimi"):
-        lines.append(f"BIMI: logo {ea['bimi'].get('logo_url') or '-'}"
-                     + (" | VMC " + ea["bimi"]["certificate_url"] if ea["bimi"].get("certificate_url") else ""))
+        add(f"BIMI: logo {ea['bimi'].get('logo_url') or '-'}"
+            + (" | VMC " + ea["bimi"]["certificate_url"] if ea["bimi"].get("certificate_url") else ""), "BIMI")
     for item in ea.get("dkim") or []:
         if item.get("found") is False:
-            lines.append(f"DKIM {item['selector']}: not found")
+            add(f"DKIM {item['selector']}: not found", "DKIM")
         elif item.get("revoked"):
-            lines.append(f"DKIM {item['selector']}: key revoked (empty p=)")
+            add(f"DKIM {item['selector']}: key revoked (empty p=)", "DKIM")
         else:
-            lines.append(f"DKIM {item['selector']}: {item.get('key_type')} {item.get('key_bits') or '?'} bits"
-                         + (" (testing)" if item.get("testing") else "")
-                         + (f" | key sha256 {item['key_sha256']}" if item.get("key_sha256") else ""))
+            add(f"DKIM {item['selector']}: {item.get('key_type')} {item.get('key_bits') or '?'} bits"
+                + (" (testing)" if item.get("testing") else "")
+                + (f" | key sha256 {item['key_sha256']}" if item.get("key_sha256") else ""), "DKIM")
     own = [i for i in ea.get("leads") or [] if not i.get("service") and i["kind"] in ("email", "domain")]
     if own:
-        lines.append("Leads (not a shared mail service): " + ", ".join(i["value"] for i in own[:10]))
+        add("Leads (not a shared mail service): " + ", ".join(i["value"] for i in own[:10]), "Leads")
     for query in ea.get("record_searches") or []:
-        lines.append(f'  try: record txt "{query["value"]}"   ({query["why"]})')
+        add(f'try: record txt "{query["value"]}"   ({query["why"]})', "try", True)
     for key, err in (ea.get("errors") or {}).items():
-        lines.append(f"{key}_error: {err}")
+        add(f"{key}_error: {err}")
+    return items
+
+
+# The terms people most often forget get a short inline meaning in the console report.
+_INLINE = {"-all": "fail: unlisted senders rejected", "~all": "softfail: unlisted senders accepted, marked",
+           "?all": "neutral: no statement", "+all": "anyone may send: red flag",
+           "none": "monitoring only", "quarantine": "failing mail to spam", "reject": "failing mail refused"}
+
+
+def format_lines(ea: dict[str, Any], full: bool = False) -> list[str]:
+    lines = []
+    for item in format_items(ea, full):
+        text = item["text"]
+        if text.startswith("DMARC: p="):
+            p = text[len("DMARC: p="):].split(" ", 1)[0]
+            if p in _INLINE:
+                text = text.replace(f"p={p}", f"p={p} ({_INLINE[p]})", 1)
+        elif text.startswith("SPF: ") and text.split(" ", 2)[1] in _INLINE:
+            term = text.split(" ", 2)[1]
+            text = text.replace(term, f"{term} ({_INLINE[term]})", 1)
+        lines.append(("  " if item["indent"] else "") + text)
+    if full:
+        present = meanings(ea)
+        if present:
+            lines.append("What these mean:")
+            lines.extend(f"  {term}: {text}" for term, text in present.items() if term != "posture")
     return lines

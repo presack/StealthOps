@@ -102,3 +102,60 @@ class TestGradeRows:
         graded = bt.grade_rows(rows, 3, {}, 50)
         assert graded["grades"]["a.example"]["grade"] == "dns_timing_batch"
         assert bt.grade_rows(rows, 2, {}, 50)["grades"]["a.example"]["grade"] == "pair_only"
+
+
+class TestCctldAndPairSize:
+    """B1/B2 (v1.1.74): no NS in the WHOIS history -> pair from passive DNS; unknown pair size is null."""
+
+    def _stub_cctld(self, svc, monkeypatch, provider="dnsdb", complete=True, count=7):  # noqa: ANN001, ANN202
+        empty = {"summary": {"snapshots": 3}, "periods": []}     # VT history without registrar/dates/NS
+        monkeypatch.setattr(svc, "_whois_history_view", lambda d, *a, **k: empty)
+        first = {"one-cc.example": "2026-09-25", "two-cc.example": "2026-09-26", "three-cc.example": "2026-09-25"}
+
+        def dns_history(name, **kw):  # noqa: ANN001, ANN202
+            day = first[name] + "T08:00:00Z"
+            if provider == "dnsdb":
+                rows = [{"rrname": name + ".", "rrtype": "NS", "rdata": [PAIR[1] + ".", PAIR[0] + "."], "first_seen": day},
+                        {"rrname": name + ".", "rrtype": "NS", "rdata": OTHER, "first_seen": "2026-11-01T00:00:00Z"}]
+                if name == "three-cc.example":
+                    rows = [dict(rows[0], rdata=OTHER)]
+                return {"results": {"dnsdb": {"ok": True, "data": {"rrsets": rows}}}}
+            rows = [{"query": name, "rrtype": "NS", "answer": ns, "first_seen": day} for ns in PAIR]
+            return {"results": {"mnemonic": {"ok": True, "data": {"records": rows}}}}
+        monkeypatch.setattr(svc, "dns_history", dns_history)
+        monkeypatch.setattr(svc, "reverse_lookup", lambda kind, hosts, **kw: {"domain_count": count, "complete": complete})
+
+    def test_pair_from_passive_dns_grades_dns_timing(self, svc_keyed, monkeypatch):  # noqa: ANN001
+        self._stub_cctld(svc_keyed, monkeypatch)
+        out = svc_keyed.registration_batches(["one-cc.example", "two-cc.example", "three-cc.example"], wait_seconds=10)
+        rows = {r["target"]: r for r in out["rows"]}
+        assert rows["one-cc.example"]["grade"] == "dns_timing_batch"
+        assert rows["one-cc.example"]["name_servers"] == sorted(PAIR)
+        assert "passive DNS" in rows["one-cc.example"]["ns_source"] and "ccTLD" in rows["one-cc.example"]["note"]
+        assert rows["three-cc.example"]["grade"] == "none"          # a different first pair
+        assert any("ns_from_passive_dns" in w for w in out["warnings"])
+
+    def test_mnemonic_rows_one_ns_each(self, svc_keyed, monkeypatch):  # noqa: ANN001
+        self._stub_cctld(svc_keyed, monkeypatch, provider="mnemonic")
+        out = svc_keyed.registration_batches(["one-cc.example", "two-cc.example"], wait_seconds=10)
+        assert {r["grade"] for r in out["rows"]} == {"dns_timing_batch"}
+
+    def test_unsettled_pair_size_is_null_not_zero(self, svc_keyed, monkeypatch):  # noqa: ANN001
+        self._stub_cctld(svc_keyed, monkeypatch, complete=False, count=0)
+        out = svc_keyed.registration_batches(["one-cc.example", "two-cc.example"], wait_seconds=10)
+        row = out["rows"][0]
+        assert row["pair_domain_count"] is None and row["pair_small"] is None
+        assert "lower bound" in row["pair_note"]
+
+    def test_unsettled_pair_size_keeps_lower_bound(self, svc_keyed, monkeypatch):  # noqa: ANN001
+        self._stub_cctld(svc_keyed, monkeypatch, complete=False, count=9)
+        out = svc_keyed.registration_batches(["one-cc.example", "two-cc.example"], wait_seconds=10)
+        row = out["rows"][0]
+        assert row["pair_domain_count"] is None and row["pair_domain_count_at_least"] == 9
+
+    def test_no_ns_anywhere_says_so(self, svc_keyed, monkeypatch):  # noqa: ANN001
+        monkeypatch.setattr(svc_keyed, "_whois_history_view", lambda d, *a, **k: {"summary": {}, "periods": []})
+        monkeypatch.setattr(svc_keyed, "dns_history", lambda name, **kw: {"results": {}})
+        out = svc_keyed.registration_batches(["one-cc.example", "two-cc.example"], wait_seconds=10)
+        assert "can't be grouped" in out["rows"][0]["note"]
+        assert any("no_name_servers" in w for w in out["warnings"])

@@ -228,3 +228,68 @@ class TestNoPtrRecord:
             "network_whois": {}, "headers": {"skipped": True}})
         assert "=== WHOIS" in text and "=== NS RECORDS" in text and "ns1.evil-target.example" in text
         assert "=== TXT RECORDS" not in text and "=== DNS SUMMARY" not in text
+
+
+class TestMeaningsAndHostedSpf:
+    """Plain-language meanings (console hints, web tooltips + glossary, MCP) and hosted-SPF macro includes."""
+    HOSTED = '"v=spf1 include:%{i}._ip.%{h}._ehlo.%{d}._spf.vali.email include:spf.mailjet.com ~all"'
+    QUARANTINE = "v=DMARC1; p=quarantine; sp=none; pct=100; adkim=r; aspf=r; rua=mailto:agg@reports.vali.email"
+
+    def _ea(self):  # noqa: ANN202
+        return email_auth.build(DOMAIN, [self.HOSTED], {"dmarc": {"txt": [f'"{self.QUARANTINE}"']}})
+
+    def test_hosted_spf_macro_is_a_service_not_a_lead(self) -> None:
+        ea = self._ea()
+        include = next(i for i in ea["leads"] if i["value"].startswith("%{i}"))
+        assert include["service"] == "Valimail (hosted SPF)" and "macro" in include["why"]
+        assert not ea["record_searches"]                       # every include is a shared service
+        assert not any(line.startswith("Leads") for line in email_auth.format_lines(ea))
+
+    def test_posture_flags_subdomains_without_policy(self) -> None:
+        assert "subdomains sp=none" in self._ea()["posture"]
+
+    def test_meanings_only_for_present_terms(self) -> None:
+        m = self._ea()["meanings"]
+        assert {"~all", "p=quarantine", "sp", "macro", "rua", "lookup terms"} <= set(m)
+        assert "-all" not in m and "BIMI" not in m
+
+    def test_console_hints_and_full_glossary(self) -> None:
+        lines = email_auth.format_lines(self._ea())
+        assert any("p=quarantine (failing mail to spam)" in line for line in lines)
+        assert any("~all (softfail: unlisted senders accepted, marked)" in line for line in lines)
+        assert not any(line == "What these mean:" for line in lines)
+        assert "What these mean:" in email_auth.format_lines(self._ea(), full=True)
+
+    def test_web_tooltips_and_glossary(self) -> None:
+        from stealthops.web_render import render_results
+        result = {"address": {"query": DOMAIN, "addresses": []}, "dns": {"domain": DOMAIN, "txt": []},
+                  "mx": {"domain": DOMAIN, "mx": []}, "whois": {}, "network_whois": {}, "headers": {"skipped": True},
+                  "email_auth": self._ea(), "dnssec": {"zone": DOMAIN, "status": "signed and validated"}}
+        page = render_results(result, False)
+        assert "cursor-help" in page and "title='SPF softfail" in page
+        assert "What do these mean?" in page and "Signed = the zone publishes" in page
+
+
+class TestCloudSignalsWebLayout:
+    def test_providers_are_headings_with_indented_details(self) -> None:
+        from stealthops.web_render import render_results
+        tenant = {
+            "microsoft": {"found": True, "tenant_id": "00000000-0000-0000-0000-000000000001", "brand_name": "Example Org",
+                          "onmicrosoft_domain": "exampleorg.onmicrosoft.com", "auth_type": "Managed",
+                          "dns_signals": ["MX *.mail.protection.outlook.com"]},
+            "google": {"workspace": None, "site_verification": ["google-site-verification=abc"]},
+            "aws": {"found": True, "regions": ["us-east-1"], "services": [{"service": "CloudFront", "host": "d1.cloudfront.net"}]},
+            "verification_tokens": [{"service": "Atlassian", "record": "atlassian-domain-verification=xyz"}],
+        }
+        result = {"address": {"query": DOMAIN, "addresses": []}, "dns": {"domain": DOMAIN, "txt": []},
+                  "mx": {"domain": DOMAIN, "mx": []}, "whois": {}, "network_whois": {}, "headers": {"skipped": True},
+                  "tenant": tenant}
+        page = render_results(result, False)
+        section = page[page.index(">Cloud tenant<"):]
+        section = section[:section.index("</section>")]
+        for heading in ("Microsoft 365 / Entra", "Google", "AWS", "Other verification tokens"):
+            assert f"font-semibold text-slate-200'>{heading}</td>" in section
+        for detail in ("Tenant ID", "Org name", "DNS signal", "Site verification", "CloudFront", "Atlassian"):
+            assert f"pl-6 align-top whitespace-nowrap text-xs text-slate-400'>{detail}</td>" in section
+        assert "Site verification only (not proof of Workspace)" in section
+        assert section.count("border-t border-slate-700/60") == 3   # a divider before each group after the first

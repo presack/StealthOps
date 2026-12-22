@@ -587,19 +587,30 @@ _LONG_TEXT_KEYS = {"call", "why", "note", "description", "rule", "title", "summa
 
 
 def _cell(key: Any, value: Any, width: int) -> str:
-    """One key=value cell.  Pivot values (file hashes) are never cut: a cut hash can't be copied into
-    the next command; URLs and explanatory text get more room than ordinary fields."""
-    text = " ".join(str(value).split())
+    """One 'Label: value' cell (labels and value formats shared with the provider views).  Pivot values
+    (file hashes) are never cut: a cut hash can't be copied into the next command; URLs and explanatory
+    text get more room than ordinary fields."""
+    from stealthops import views
     k = str(key)
+    text = " ".join((views.cell(k, value) if isinstance(value, bool) or views._DATE_KEYS.search(k)
+                     else str(value)).split())
+    name = views.label(k)
     if _FULL_HASH_RE.fullmatch(text) or k in _PIVOT_HASH_KEYS:
-        return f"{key}={text}"
+        return f"{name}: {text}"
     if text.startswith(("http://", "https://")):
         width = max(width, 160)
     elif k in _LONG_TEXT_KEYS or k.endswith("_note"):
         width = max(width, 200)
     elif k == "name":
         width = max(width, 90)
-    return f"{key}={_short(text, width)}"
+    return f"{name}: {_short(text, width)}"
+
+
+# Bookkeeping left out of pivot output (kept in the data; `json on` shows it).  `query` and `link`
+# stay: on a pivot they say what was searched and where to see it.
+_PIVOT_HIDDEN = {"source", "target_type", "summary", "calls_made", "auth_model", "organization_id_used", "api_mode",
+                 "key_fallback_used", "key_attempts", "result_keys", "pages_fetched", "max_results_used",
+                 "include_expired", "transient", "category_counts_basis", "report_window_days"}
 
 
 def _data_lines(data: Any, full: bool, indent: str = "  ") -> list[str]:
@@ -607,13 +618,14 @@ def _data_lines(data: Any, full: bool, indent: str = "  ") -> list[str]:
     if not isinstance(data, dict):
         return [f"{indent}{_short(data)}"] if data not in (None, "", [], {}) else []
     out: list[str] = []
+    from stealthops.views import HIDDEN, label
     scalars = [_cell(k, v, 40) for k, v in data.items()
                if not isinstance(v, (dict, list)) and v not in (None, "") and not str(k).startswith("_")
-               and k != "source"]
+               and k not in _PIVOT_HIDDEN]
     if scalars:
         out.append(indent + "  ".join(scalars))
     for key, value in data.items():
-        if str(key).startswith("_") or value in (None, [], {}):
+        if str(key).startswith("_") or value in (None, [], {}) or (key in HIDDEN and key not in ("query", "link")):
             continue
         if key == "pivot_queries" and isinstance(value, list):
             # suggested similar_samples calls: show them as console commands
@@ -626,7 +638,7 @@ def _data_lines(data: Any, full: bool, indent: str = "  ") -> list[str]:
         if isinstance(value, list):
             rows = value if full else value[:10]
             more = "" if full or len(value) <= 10 else f" (first 10 of {len(value)}; 'full' shows all)"
-            out.append(f"{indent}{key}: {len(value)}{more}")
+            out.append(f"{indent}{label(key)} ({len(value)}){more}:")
             for row in rows:
                 if isinstance(row, dict):
                     cells = [_cell(k, v, 50) for k, v in row.items()
@@ -638,10 +650,10 @@ def _data_lines(data: Any, full: bool, indent: str = "  ") -> list[str]:
         elif isinstance(value, dict):
             inner = [_cell(k, v, 40) for k, v in value.items() if not isinstance(v, (dict, list)) and v not in (None, "")]
             if inner:
-                out.append(f"{indent}{key}: {'  '.join(inner[:8])}")
+                out.append(f"{indent}{label(key)}: {'  '.join(inner[:8])}")
             grouped = {k: v for k, v in value.items() if isinstance(v, list) and v and isinstance(v[0], dict)}
             if grouped:  # e.g. per-port history spans: {"443/tcp": [{first_seen, last_seen, title, ...}]}
-                out.append(f"{indent}{key}:")
+                out.append(f"{indent}{label(key)}:")
                 for sub, rows in grouped.items():
                     # time spans (oldest first) show the newest; other lists their first rows
                     spans = any("first_seen" in r or "last_seen" in r for r in rows if isinstance(r, dict))
@@ -859,6 +871,14 @@ def _wayback_lines(tool: str, data: dict[str, Any], full: bool) -> list[str]:
     return out
 
 
+def _source_name(source: Any) -> str:
+    """A result source as people read it: the provider's name, or the key in words (file_summary -> File summary)."""
+    from stealthops import views
+    from stealthops.enrichment.manager import PROVIDER_SPECS
+    key = str(source)
+    return views.display_name(key) if key in PROVIDER_SPECS else views.label(key)
+
+
 def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool = False) -> str:
     """Console rendering of any service-layer result (reverse/record/ct/shodan/urlscan ...):
     header, scalar extras, per-source data, entities, warnings and paging hints."""
@@ -876,7 +896,8 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
     if isinstance(result.get("export"), dict):
         info = result["export"]
         lines.append(f"saved: {info.get('path')}  ({info.get('entity_count')} entities, {info.get('bytes')} bytes)")
-    extras = [f"{k}: {_short(v)}" for k, v in result.items()
+    from stealthops.views import cell as _vcell, label as _vlabel
+    extras = [f"{_vlabel(k)}: {_short(_vcell(k, v))}" for k, v in result.items()
               if k not in _ENVELOPE_STANDARD and not k.startswith("_") and not isinstance(v, dict)
               and v not in (None, "", []) and not (isinstance(v, list) and isinstance(v[0], dict))]
     lines.extend(extras)
@@ -891,7 +912,7 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
         state = "error" if entry.get("error") and not entry.get("ok") else "ok"
         cached = " (cached)" if entry.get("cached_at") else ""
         lines.append("")
-        lines.append(f"[{source}] {state}{cached}" + (f": {entry['error']}" if entry.get("error") else ""))
+        lines.append(f"[{_source_name(source)}] {state}{cached}" + (f": {entry['error']}" if entry.get("error") else ""))
         if tool == "otx_pulse" and isinstance(entry.get("data"), dict) and entry["data"].get("pulse"):
             lines.extend(_otx_pulse_lines(entry["data"], full))
         elif tool == "whois_history" and isinstance(entry.get("data"), dict) and entry["data"].get("summary"):

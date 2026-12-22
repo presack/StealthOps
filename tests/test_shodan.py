@@ -267,7 +267,9 @@ class TestDomainOverview:
         netjail.responder = self._responder
         payload = shodan.run(TARGET_DOMAIN, "k")
         text = format_enrichment_report({"target": TARGET_DOMAIN, "providers": {"shodan": payload}})
-        assert self.ORIGIN_IP in text and "CDN: " in text and "2 CVEs" in text and "non-web services" in text
+        assert "CDN" in text and "2: CVE-" in text and "Non-web services" in text
+        assert self.ORIGIN_IP in format_enrichment_report({"target": TARGET_DOMAIN, "providers": {"shodan": payload}},
+                                                          full=True)
 
     def test_budget_spent_falls_back_to_count(self, netjail, svc_keyed, monkeypatch) -> None:  # noqa: ANN001
         monkeypatch.setenv("STEALTHOPS_BUDGET_SHODAN_SEARCH", "month=0")

@@ -39,6 +39,7 @@ TRIAGE_COLUMNS = [
     "Shodan",
     "OTX Pulses",
     "IPv4 Prefixes",
+    "MXToolbox",
     "Notes",
 ]
 
@@ -162,6 +163,11 @@ def flatten_result(target: str, result: dict) -> dict[str, str]:
         cats = abuse.get("category_counts") or {}
         if isinstance(cats, dict) and cats:
             row["AbuseIPDB Categories"] = ", ".join(f"{name} x{count}" for name, count in list(cats.items())[:4])
+
+    # MXToolbox: its verdict line (blocklist listings first)
+    mxt = providers.get("mxtoolbox") or {}
+    if mxt and not mxt.get("unsupported_target_type") and (mxt.get("verdict") or mxt.get("error")):
+        row["MXToolbox"] = _safe(mxt.get("verdict") or f"error: {mxt['error']}")
 
     # GreyNoise (IP: classification + risk, ASN: total host count)
     gn = providers.get("greynoise") or {}

@@ -159,11 +159,12 @@ class TestTor:
         text = EnrichmentRenderer(False).render({"selection": ["torproject"], "resolved": ["torproject"],
                                                  "providers": {"torproject": torproject.run("203.0.113.20", "")}})
         assert "Selection:" not in text and "checked" not in text and "tor_exit" not in text
-        assert "- Tor EXIT relay: ExampleRelay  (Exit, Running, Valid)" in text
-        assert "AS64500 Example Hosting  seen 2024-05-01 .. 2026-01-01" in text and "contact: operator" in text
+        assert "[Tor relays] Tor exit relay: traffic from this IP comes from Tor users" in text
+        assert "ExampleRelay" in text and "Exit, Running, Valid" in text and "AS64500 (Example Hosting)" in text
+        assert "2024-05-01" in text and "operator" in text
         none = EnrichmentRenderer(False).render({"selection": ["torproject"], "resolved": ["torproject"],
                                                  "providers": {"torproject": torproject.run("192.0.2.1", "")}})
-        assert none.count("\n- ") == 1 and "not a Tor exit or relay" in none
+        assert none.count("\n- ") == 0 and "Not a Tor exit or relay" in none
 
 
 class TestMnemonicZero:

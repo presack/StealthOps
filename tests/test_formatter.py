@@ -22,8 +22,8 @@ class TestFormatEnvelope:
     def test_sections(self) -> None:
         text = format_envelope(ENVELOPE)
         assert text.startswith("=== REVERSE LOOKUP ===  [ns1.host.example]")
-        assert "kind: ns" in text and "complete: False" in text
-        assert "[dnsdb] ok (cached)" in text and "[viewdns] error: budget_exhausted" in text
+        assert "Kind: ns" in text and "Complete: No" in text
+        assert "[DNSDB] ok (cached)" in text and "[ViewDNS] error: budget_exhausted" in text
         assert "=== ENTITIES ===  [2 of 120]" in text
         assert "[2026-01-02 .. 2026-02-03]" in text and "(noise: known_junk_domain)" in text
         assert "[!] INCOMPLETE: row limit" in text and "type 'more' (offset 50)" in text
@@ -71,4 +71,4 @@ def test_generic_provider_summary_once() -> None:
     from stealthops.formatter import format_enrichment_report
     text = format_enrichment_report({"enabled": True, "providers": {
         "ipinfo": {"summary": "ipinfo city=Sydney", "source": "ipinfo", "target_type": "ip", "city": "Sydney"}}})
-    assert text.count("summary: ipinfo city=Sydney") == 1 and "- source:" not in text and "- city: Sydney" in text
+    assert "summary" not in text.lower() and "- Source" not in text and "[IPinfo] Sydney" in text

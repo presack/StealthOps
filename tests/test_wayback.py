@@ -104,7 +104,8 @@ class TestDegraded:
         out = wayback.run(DOMAIN, "")
         assert out["error"] == "wayback_unavailable" and out["transient"] is True
         lines = format_enrichment_report({"providers": {"wayback": out}, "selection": [], "resolved": []})
-        assert "timeline_error" in lines and "url_discovery_error" in lines
+        assert "Wayback unavailable" in lines and "Failed: Timeline" in lines and "Failed: URL discovery" in lines
+        assert "ConnectionError: boom" in lines
 
     def test_never_archived(self, netjail):  # noqa: ANN001
         _serve(netjail, "", timeline=[])
@@ -132,6 +133,6 @@ class TestCachingAndRender:
         _serve(netjail, _url_lines(40))
         out = wayback.run(DOMAIN, "")
         text = format_enrichment_report({"providers": {"wayback": out}, "selection": [], "resolved": []}, full=full)
-        assert "- urls (40, first capture | status | type):" in text
-        assert f"http://{DOMAIN}/p39" in text if full else "(+15 more, use `full`)" in text
+        assert "- URLs (40):" in text and "First capture" in text
+        assert f"http://{DOMAIN}/p39" in text if full else "30 more (`full` shows them)" in text
         json.dumps(out)

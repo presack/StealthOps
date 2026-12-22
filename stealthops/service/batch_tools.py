@@ -57,6 +57,39 @@ def _rows_with_first_seen(node: Any, out: list[str]) -> None:
             _rows_with_first_seen(value, out)
 
 
+def _ns_from_pdns(results: dict[str, Any], domain: str, window: int = 3) -> tuple[list[str], str | None]:
+    """The NS pair a domain was first delegated to, from a dns_history result: the earliest-seen
+    NS rrset of the name itself (DNSDB rows carry the whole rrset in rdata; Mnemonic has one
+    row per name server, so every NS first seen within `window` days of the earliest counts)."""
+    rows: list[tuple[str, list[str]]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if str(node.get("rrtype") or "").upper() == "NS" and node.get("first_seen"):
+                name = str(node.get("rrname") or node.get("query") or "").lower().rstrip(".")
+                if name == domain:
+                    values = node.get("rdata") if isinstance(node.get("rdata"), list) else [node.get("answer")]
+                    ns = [str(v).lower().rstrip(".") for v in values if v]
+                    if ns:
+                        rows.append((str(node["first_seen"]), ns))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+    walk(results)
+    if not rows:
+        return [], None
+    rows.sort(key=lambda r: r[0])
+    first, first_ns = rows[0]
+    if len(first_ns) > 1:          # a whole rrset (DNSDB)
+        return list(_pair_key(first_ns)), first[:10]
+    start = _day(first)
+    ns = [n for seen, values in rows if len(values) == 1
+          and (seen == first or (start and _day(seen) and (_day(seen) - start).days <= window)) for n in values]
+    return list(_pair_key(ns)), first[:10]
+
+
 def _registration(view: dict[str, Any]) -> dict[str, Any]:
     """Registration facts from a whois_history view: creation, NS pair at registration, registrar
     while on that pair, re-registration."""
@@ -134,7 +167,8 @@ def grade_rows(rows: list[dict[str, Any]], window: int, pair_sizes: dict[tuple[s
         g = graded.get(r["target"]) or {"grade": "none", "siblings": [], "sibling_count": 0}
         size = pair_sizes.get(_pair_key(r.get("name_servers") or []))
         if size:
-            g = {**g, **{k: v for k, v in size.items() if k in ("pair_domain_count", "pair_count_complete",
+            g = {**g, **{k: v for k, v in size.items() if k in ("pair_domain_count", "pair_domain_count_at_least",
+                                                                 "pair_count_complete",
                                                                  "pair_small", "pair_note")}}
         graded[r["target"]] = g
     groups: dict[str, list[str]] = {}
@@ -310,6 +344,14 @@ class RegistrationBatchMixin:
             _SUBCALL.reset(token)
         seen: list[str] = []
         _rows_with_first_seen(pdns.get("results") or {}, seen)
+        if not row.get("name_servers") and not trimmed:
+            ns, ns_seen = _ns_from_pdns(pdns.get("results") or {}, domain)
+            if ns:
+                row["name_servers"] = ns
+                row["ns_source"] = f"passive DNS (first NS rrset, seen {ns_seen})"
+                row["note"] = ("no name servers in the VirusTotal WHOIS history (usual for ccTLDs such as .de): NS "
+                               "pair from passive DNS" + ("; no creation date, so graded on DNS timing"
+                                                          if not row.get("created") else ""))
         if seen:
             row["dns_first_seen"] = min(seen)[:10]
             row["dns_source"] = ", ".join(sorted(p for p, r in (pdns.get("results") or {}).items()
@@ -320,6 +362,9 @@ class RegistrationBatchMixin:
             row["errors"] = errors
         if not row.get("created") and not row.get("dns_first_seen"):
             row["note"] = "no creation date and no passive-DNS sighting: graded on NS pair / registrar only"
+        if not row.get("name_servers"):
+            row["note"] = ("no name servers from the WHOIS history or passive DNS: can't be grouped with other "
+                           "domains (grade none)")
         return {k: v for k, v in row.items() if v not in (None, [], {}) or k == "snapshots"}
 
     def _pair_size(self, pair: tuple[str, ...], small_max: int) -> dict[str, Any]:
@@ -339,11 +384,19 @@ class RegistrationBatchMixin:
             size["pair_small"] = count <= small_max
         elif count is not None and count > small_max:
             size["pair_small"] = False
+        if not complete and size.get("pair_small") is None:
+            # A cut-off count is a lower bound, never a size: 0 here means "unknown", not "empty".
+            size["pair_domain_count"] = None
+            size["pair_small"] = None
+            if count:
+                size["pair_domain_count_at_least"] = count
         if size.get("pair_small") is False:
             size["pair_note"] = (f"{count}{'+' if not complete else ''} domains share this NS pair in passive DNS: "
                                  "a pair match alone says little")
         elif size.get("pair_small") is None:
-            size["pair_note"] = "pair size not settled (a name hit the row limit)"
+            size["pair_note"] = ("pair size unknown: a name server hit the passive-DNS row limit, so the shared "
+                                 "count is only a lower bound; treat the pair as not small (big DNS hosts such "
+                                 "as Cloudflare reuse pairs across many accounts)")
         return size
 
 
@@ -367,4 +420,6 @@ def batch_extras(job: dict[str, Any], page: list[dict[str, Any]]) -> dict[str, A
         counts[g["grade"]] = counts.get(g["grade"], 0) + 1
     return {"window_days": job["window_days"], "small_pair_max": job["small_pair_max"],
             "grade_counts": counts, "batches": graded["batches"], "grade_note": GRADE_NOTE,
-            "re_registered": [r["target"] for r in rows if r.get("re_registered")]}
+            "re_registered": [r["target"] for r in rows if r.get("re_registered")],
+            "ns_from_passive_dns": [r["target"] for r in rows if r.get("ns_source")],
+            "no_name_servers": [r["target"] for r in rows if not r.get("name_servers")]}

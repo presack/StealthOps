@@ -124,6 +124,13 @@ def key_help_lines(width: int = 100) -> list[str]:
     return lines
 
 
+def _iso(epoch: float | None) -> str:
+    """UTC ISO time of a quota reading (now when epoch is None)."""
+    from datetime import datetime, timezone
+    when = datetime.fromtimestamp(epoch, timezone.utc) if epoch else datetime.now(timezone.utc)
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 @dataclass(frozen=True)
 class ProviderSpec:
     name: str
@@ -729,11 +736,12 @@ class EnrichmentManager:
             ck = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
             hit = None if fresh else cache.get(ck, "vt:quota", ttl=VT_QUOTA_TTL)
             if hit:
-                info = dict(hit[0])
+                info = dict(hit[0], read_at=_iso(hit[1]))
             else:
                 info = self._redacted(virustotal.quotas(key))
                 if not info.get("error"):
                     cache.put(ck, "vt:quota", info)
+                    info["read_at"] = _iso(None)
             out.append({"index": i, **info})
         return out
 
@@ -763,10 +771,18 @@ class EnrichmentManager:
         if not known or len(known) < len(accounts):
             return  # a key we couldn't read: keep the configured limits
         used = budget.usage("virustotal")
-        limits = {"day": used.get("day", 0) + sum(max(0, a["daily_allowed"] - a["daily_used"]) for a in known)}
+
+        def limit(window: str, allowed_key: str, used_key: str) -> int:
+            # Calls the keys have left = allowed - max(what VT counted, what this machine sent):
+            # the account figure is cached up to VT_QUOTA_TTL, so calls since the read are missing
+            # from it.  The ledger can't be split per key: with several keys this errs on "less left".
+            local = used.get(window, 0)
+            allowed = sum(a[allowed_key] for a in known)
+            account = sum(a.get(used_key) or 0 for a in known)
+            return local + max(0, allowed - max(account, local))
+        limits = {"day": limit("day", "daily_allowed", "daily_used")}
         if all(isinstance(a.get("monthly_allowed"), int) and isinstance(a.get("monthly_used"), int) for a in known):
-            limits["month"] = used.get("month", 0) + sum(max(0, a["monthly_allowed"] - a["monthly_used"])
-                                                         for a in known)
+            limits["month"] = limit("month", "monthly_allowed", "monthly_used")
         if all(a.get("public") for a in known):
             limits["minute"] = virustotal.PUBLIC_MINUTE * len(known)
         budget.set_runtime_limits("virustotal", limits)

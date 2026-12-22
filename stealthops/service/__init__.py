@@ -489,11 +489,25 @@ class StealthService(
             if self.manager._keys.get("censys"):
                 providers["censys"]["account"] = self._censys_budget_sync()
             if self.manager._keys.get("virustotal"):
+                self.manager.vt_accounts(fresh=True)   # free read: no stale "used" next to the ledger
                 self.manager.ordered_keys("virustotal")
                 providers["virustotal"]["accounts"] = [
                     {k: a.get(k) for k in ("index", "daily_used", "daily_allowed", "monthly_used", "monthly_allowed",
-                                           "public", "error") if a.get(k) is not None}
+                                           "group_daily_used", "group_daily_allowed", "public", "read_at", "error")
+                     if a.get(k) is not None}
                     for a in self.manager.vt_accounts()]
+                local = budget.usage("virustotal")
+                providers["virustotal"]["usage"] = {
+                    "used_local": {"day": local.get("day", 0), "month": local.get("month", 0)},
+                    "used_account": {"day": sum(a.get("daily_used") or 0 for a in providers["virustotal"]["accounts"]),
+                                     "month": sum(a.get("monthly_used") or 0
+                                                  for a in providers["virustotal"]["accounts"])},
+                    "note": ("used_local = calls StealthOps sent from this machine (all its processes, UTC day; "
+                             "budget.used is the same ledger); used_account = what VirusTotal reports for the keys "
+                             "(read now; lookups reuse a reading for up to 10 min, see read_at). The account is "
+                             "higher when the keys are also used elsewhere; group_daily_used is the whole group's "
+                             "day, shared with its other users. The budget takes the larger of the two."),
+                }
                 providers["virustotal"]["key_order"] = "most daily quota left first"
                 providers["virustotal"]["budget"] = budget.snapshot("virustotal")
             if self.manager._keys.get("shodan"):

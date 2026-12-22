@@ -112,7 +112,7 @@ def shodan_account_line(accounts: list[dict]) -> str | None:
     return ("  Shodan account: " + "; ".join(parts)) if parts else None
 
 
-def vt_account_line(accounts: list[dict]) -> str | None:
+def vt_account_line(accounts: list[dict], local_day: int | None = None) -> str | None:
     """VirusTotal keys for the providers command: daily quota used / allowed per key."""
     parts = []
     for a in accounts:
@@ -122,9 +122,12 @@ def vt_account_line(accounts: list[dict]) -> str | None:
         allowed = a.get("daily_allowed")
         label = "unlimited" if isinstance(allowed, int) and allowed >= 10_000_000 else allowed
         state = " (used up today)" if isinstance(allowed, int) and a.get("daily_used", 0) >= allowed else ""
+        group = f" (group {a['group_daily_used']} today)" if isinstance(a.get("group_daily_used"), int) else ""
         parts.append(f"key {a.get('index')}: {a.get('daily_used')}/{label} today"
-                     f"{' (public API)' if a.get('public') else ''}{state}")
-    return ("  VirusTotal keys: " + "; ".join(parts) + " (the key with the most quota left is used first)") if parts else None
+                     f"{' (public API)' if a.get('public') else ''}{state}{group}")
+    if parts and local_day is not None:
+        parts.append(f"{local_day} sent from this machine today")
+    return ("  VirusTotal keys (VT's count): " + "; ".join(parts) + " (the key with the most quota left is used first)") if parts else None
 
 
 def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, dict] | str | None:

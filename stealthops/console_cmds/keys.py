@@ -122,7 +122,9 @@ class KeyCommandsMixin:
         if self.enrichment_manager._keys.get("virustotal"):
             try:  # free quota read (cached 10 min): also sets the VirusTotal budget from the keys
                 self.enrichment_manager.ordered_keys("virustotal")
-                _vt_line = vt_account_line(self.enrichment_manager.vt_accounts())
+                from stealthops import budget
+                _vt_line = vt_account_line(self.enrichment_manager.vt_accounts(fresh=True),
+                                           budget.usage("virustotal").get("day", 0))
             except Exception:
                 _vt_line = None
         for line in self.enrichment_manager.format_provider_status_lines(use_color=self.use_color, key_data=_key_data):

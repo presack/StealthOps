@@ -316,7 +316,7 @@ class TestPlanningAndRendering:
         from stealthops.formatter import format_envelope
         out = format_envelope({"tool": "censys_history", "target": TARGET_IP, "results": {"censys": {"ok": True, "data": {
             "ports": {"443/tcp": [{"first_seen": "2026-11-01", "last_seen": "2026-11-02", "title": "Sign in"}]}}}}})
-        assert "443/tcp" in out and "title=Sign in" in out
+        assert "443/tcp" in out and "Title: Sign in" in out and "First seen: 2026-" in out
 
 
 class TestResearchFeedback:

@@ -82,3 +82,28 @@ class TestSweep:
         assert parse_pivot_command(["vtsweep", SHA, "force"]) == (
             "vt_relations_sweep", {"targets": SHA, "relationship": "itw_urls", "force": True, "wait_seconds": 120})
         assert parse_pivot_command(["job", "abc123"]) == ("bulk_status", {"job_id": "abc123"})
+
+
+class TestFirstSweepPlan:
+    def test_unknown_size_is_an_upper_bound_then_measured(self, netjail, svc_keyed, monkeypatch, tmp_path):  # noqa: ANN001
+        monkeypatch.setenv("STEALTHOPS_RELATIONS_DIR", str(tmp_path / "rel"))
+        svc = _keyed(monkeypatch, svc_keyed)
+        netjail.responder = _vt_pages([f"http://relay.example.com/k/{i}" for i in range(95)])
+        out = svc.vt_relations_sweep(SHA, max_pages=20, wait_seconds=10)
+        plan = out["plan"]["virustotal"]
+        assert plan["calls_needed_if_changed"] is None and plan["calls_needed_max"] == 20
+        assert plan["size_unknown_targets"] == 1 and plan["estimated_minutes_max"] is not None
+        assert any("cost unknown until page 1" in w for w in out["warnings"])
+        assert out["rows"][0]["calls_planned"] == 3 and out["rows"][0]["calls_made"] == 3
+        again = svc.vt_relations_sweep(SHA, wait_seconds=10)["plan"]["virustotal"]
+        assert again["calls_needed_if_changed"] == 3 and again["estimated_minutes_full"] is not None
+
+    def test_refuse_mode_stops_after_page_one(self, netjail, svc_keyed, monkeypatch, tmp_path):  # noqa: ANN001
+        monkeypatch.setenv("STEALTHOPS_RELATIONS_DIR", str(tmp_path / "rel"))
+        svc = _keyed(monkeypatch, svc_keyed)
+        monkeypatch.setenv("STEALTHOPS_BUDGET_VIRUSTOTAL", "day=3,minute=1000")
+        netjail.responder = _vt_pages([f"http://relay.example.com/k/{i}" for i in range(400)])
+        out = svc.vt_relations_sweep(SHA, wait_seconds=10)
+        row = out["rows"][0]
+        assert row["status"] == "budget_insufficient" and row["calls_made"] == 1 and row["calls_planned"] == 10
+        assert not list((tmp_path / "rel").glob("*.json"))

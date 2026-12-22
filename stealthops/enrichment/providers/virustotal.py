@@ -763,6 +763,12 @@ def quotas(key: str) -> dict[str, Any]:
     _, hourly_allowed = pair("api_requests_hourly")
     if daily_allowed is None:
         return {"error": "no daily quota in the answer"}
-    return {"daily_used": daily_used or 0, "daily_allowed": daily_allowed, "monthly_used": monthly_used,
-            "monthly_allowed": monthly_allowed, "hourly_allowed": hourly_allowed,
-            "public": daily_allowed <= PUBLIC_DAILY, "intelligence_searches": search_pair()}
+    out = {"daily_used": daily_used or 0, "daily_allowed": daily_allowed, "monthly_used": monthly_used,
+           "monthly_allowed": monthly_allowed, "hourly_allowed": hourly_allowed,
+           "public": daily_allowed <= PUBLIC_DAILY, "intelligence_searches": search_pair()}
+    # A key in a group (premium / enterprise): the group's day, shared with its other users.
+    group = (data.get("api_requests_daily") or {}).get("group") or {}
+    if isinstance(group.get("allowed"), int) and group["allowed"] > 0:
+        out["group_daily_used"] = group.get("used") if isinstance(group.get("used"), int) else None
+        out["group_daily_allowed"] = group["allowed"]
+    return out

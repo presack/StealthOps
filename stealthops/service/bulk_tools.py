@@ -320,6 +320,13 @@ class BulkToolsMixin:
             if kind_extra.get("re_registered"):
                 warnings.append(f"{len(kind_extra['re_registered'])} domain(s) were re-registered (re_registered): their "
                                 "creation date is the new registration's, older history belongs to another owner")
+            if kind_extra.get("ns_from_passive_dns"):
+                warnings.append(f"{len(kind_extra['ns_from_passive_dns'])} domain(s) had no name servers in the "
+                                "VirusTotal WHOIS history (common for ccTLDs): NS pair taken from passive DNS "
+                                "(ns_from_passive_dns); without a creation date they grade on DNS timing only")
+            if kind_extra.get("no_name_servers"):
+                warnings.append(f"{len(kind_extra['no_name_servers'])} domain(s) have no NS pair from any source "
+                                "(no_name_servers): graded none")
         if job.get("kind") == "whois_history":
             from stealthops.service.whois_history_tools import PIVOT_NOTE, bulk_extras
             page = [dict(r) for r in page]
