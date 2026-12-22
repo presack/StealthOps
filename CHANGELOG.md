@@ -2,7 +2,7 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
-## Unreleased
+## v1.1.74
 
 - `registration_batches`: when the VirusTotal WHOIS history has no name servers (usual for ccTLDs such as .de), the NS pair comes from passive DNS (the domain's first NS rrset), so those domains can grade as `dns_timing_batch` instead of `none`; rows say where the pair came from, and the job warns about domains with no pair from any source.
 - `registration_batches`: when a name server hits the passive-DNS row limit, `pair_domain_count` is `null` (with `pair_domain_count_at_least` when the partial count is above 0) instead of a misleading 0.
