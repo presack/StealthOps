@@ -94,7 +94,10 @@ class TestCoMove:
         assert ev["ip"] == "198.51.100.20" and ev["names"] == ["one.study.example", "two.study.example"]
         assert ev["strength"] == "coordinated" and ev["spread_hours"] == 3.5
         assert ev["moved_from"]["two.study.example"] == "192.0.2.11"
-        assert out["clusters"][0]["names"] == ["one.study.example", "two.study.example"]
+        assert out["clusters"] == []          # one shared move: below the default min_shared=2
+        assert out["pairs"][0]["shared_moves"] == 1 and out["pairs"][0]["linked"] is False
+        out1 = cm.analyze(rows, 6, min_shared=1)
+        assert out1["clusters"][0]["names"] == ["one.study.example", "two.study.example"]
         assert out["shared_ips_apart"][0]["not_in_any_event"] == ["three.study.example"]
         assert out["control_summary"]["in_any_event_window"] == []
 
@@ -119,6 +122,138 @@ class TestCoMove:
         assert svc.comove(["only.example"])["error"].startswith("give at least two")
         method, kw = parse_pivot_command(["comove", "a.example,b.example", "controls=c.example", "window=12"])
         assert method == "comove" and kw["window_hours"] == 12.0 and kw["controls"] == "c.example"
+
+
+class TestCoMoveFailuresAndParsing:
+    """Research round 6 (#5): a DNSDB failure was reported as "no A/AAAA history"."""
+
+    def test_multi_address_rrsets_end_to_end(self, svc_keyed, netjail, monkeypatch) -> None:  # noqa: ANN001
+        import json as _json
+        monkeypatch.setenv("DNSDB_API_KEY", "k")
+        svc_keyed._refresh_keys()
+
+        def saf(name, rrtype, ips, first, last):  # noqa: ANN001, ANN202
+            return {"obj": {"rrname": name + ".", "rrtype": rrtype, "rdata": ips, "count": 5,
+                            "time_first": first, "time_last": last, "bailiwick": name + "."}}
+
+        def responder(m, url, kw):  # noqa: ANN001, ANN202
+            from conftest import make_response
+            name = url.split("/rrset/name/")[1].split("/")[0]
+            if url.rstrip("/").endswith("/A") or "/A?" in url:
+                lines = [saf(name, "A", ["192.0.2.1", "192.0.2.2", "192.0.2.3"], 1767225600, 1767312000),
+                         saf(name, "A", ["198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.4"],
+                             1780000000, 1780100000)]
+            else:
+                lines = []
+            body = "\n".join(_json.dumps(x) for x in [{"cond": "begin"}, *lines, {"cond": "succeeded"}])
+            resp = make_response(url, 200, {})
+            resp._content = body.encode()
+            return resp
+        netjail.responder = responder
+        row = svc_keyed._comove_row("example-a.eu", "study", True)
+        assert row["status"] == "ok", row
+        assert row["ip_count"] == 7 and row["address_rows"] == 2
+
+    def test_dnsdb_failure_is_an_error_not_no_history(self, svc_keyed, netjail, monkeypatch) -> None:  # noqa: ANN001
+        from conftest import make_response
+        monkeypatch.setenv("DNSDB_API_KEY", "k")
+        svc_keyed._refresh_keys()
+        netjail.responder = lambda m, url, kw: make_response(url, 503, {"error": "busy"})
+        out = svc_keyed.dns_history("example-a.eu", scope="name", rrtype="A,AAAA", fresh=True)
+        assert out["results"]["dnsdb"]["error"]          # a failure, no longer "ok with no rows"
+        assert not out["results"]["dnsdb"].get("partial")
+        row = svc_keyed._comove_row("example-a.eu", "study", True)
+        assert row["status"] == "lookup_failed" and row.get("errors")
+        assert "no A/AAAA history" not in row["note"]
+
+    def test_one_typed_query_failing_is_partial(self, netjail, monkeypatch) -> None:  # noqa: ANN001
+        from stealthops.enrichment.providers import dnsdb
+        monkeypatch.setattr(dnsdb, "_lookup", lambda section, mode, value, key, limit, calls=None, rrtype="ANY":
+                            ([], "timeout", "v2") if rrtype == "A" else
+                            ([{"rrname": "example-a.eu.", "rrtype": "AAAA", "rdata": ["2001:db8::1"],
+                               "time_first": 1767225600, "time_last": 1767312000}], "", "v2"))
+        out = dnsdb.run("example-a.eu", "k", scope="name", rrtypes=["A", "AAAA"])
+        assert not out.get("error") and out["rrsets_error"].startswith("partial: A query failed")
+
+    def test_echoed_filter_is_not_data(self) -> None:
+        from stealthops.service._common import _has_list_data
+        assert not _has_list_data({"error": "x", "rrtype_filter": ["A", "AAAA"]})
+        assert _has_list_data({"error": "x", "rrsets": [{"rrtype": "A"}]})
+
+    def test_rows_without_dates_are_not_parsed_not_no_history(self, svc, monkeypatch) -> None:  # noqa: ANN001
+        monkeypatch.setattr(svc, "dns_history", lambda name, **kw: _pdns(
+            [{"rrname": name, "rrtype": "A", "rdata": ["192.0.2.1"]}]))
+        row = svc._comove_row("example-a.eu", "study", False)
+        assert row["status"] == "not_parsed" and "1 A/AAAA rows" in row["note"]
+
+
+def _move(name, ip, when):  # noqa: ANN001, ANN202
+    return {"ip": ip, "first_seen": when, "from": None}
+
+
+class TestCoMoveMinShared:
+    """Research round 6 (#6): one bridging name chained two eras into one cluster."""
+
+    def _rows(self):  # noqa: ANN202
+        rows = []
+        # era 1 (2024): a, b, c move together three times; era 2 (2026): d, e, f three times;
+        # "bridge" moved once with a and b (2024) and once with d and e (2026).
+        era1 = [("192.0.2.1", "2024-01-01 00:00:00Z"), ("192.0.2.2", "2024-03-01 00:00:00Z"),
+                ("192.0.2.3", "2024-05-01 00:00:00Z")]
+        era2 = [("198.51.100.1", "2026-01-01 00:00:00Z"), ("198.51.100.2", "2026-03-01 00:00:00Z"),
+                ("198.51.100.3", "2026-05-01 00:00:00Z")]
+        for n in ("a.example", "b.example", "c.example"):
+            rows.append({"target": n, "role": "study", "arrivals": [_move(n, ip, t) for ip, t in era1]})
+        for n in ("d.example", "e.example", "f.example"):
+            rows.append({"target": n, "role": "study", "arrivals": [_move(n, ip, t) for ip, t in era2]})
+        rows.append({"target": "bridge.example", "role": "study",
+                     "arrivals": [_move("bridge.example", "192.0.2.1", "2024-01-01 01:00:00Z"),
+                                  _move("bridge.example", "198.51.100.1", "2026-01-01 01:00:00Z")]})
+        # a control that moved with era 2 once
+        rows.append({"target": "ctrl.example", "role": "control",
+                     "arrivals": [_move("ctrl.example", "203.0.113.9", "2025-01-01 00:00:00Z")]})
+        return rows
+
+    def test_min_shared_separates_eras(self) -> None:
+        loose = cm.analyze(self._rows(), 6, min_shared=1)
+        assert len(loose["clusters"]) == 1 and loose["clusters"][0]["name_count"] == 7
+        assert loose["clusters"][0]["bridge_names"] == ["bridge.example"]
+        strict = cm.analyze(self._rows(), 6, min_shared=2)
+        assert sorted(c["names"] for c in strict["clusters"]) == [
+            ["a.example", "b.example", "c.example"], ["d.example", "e.example", "f.example"]]
+        assert all(c["weakest_link"] == 3 for c in strict["clusters"])
+
+    def test_pair_table(self) -> None:
+        out = cm.analyze(self._rows(), 6)
+        top = out["pairs"][0]
+        assert top["shared_moves"] == 3 and top["distinct_ips"] == 3 and top["linked"]
+        bridge = [p for p in out["pairs"] if p["names"] == ["a.example", "bridge.example"]][0]
+        assert bridge["shared_moves"] == 1 and not bridge["linked"]
+
+    def test_sensitivity_counts_controls(self) -> None:
+        rows = self._rows()
+        rows[-1]["arrivals"] = [_move("ctrl.example", ip, t.replace("00:00:00", "00:30:00")) for ip, t in
+                                [("198.51.100.1", "2026-01-01 00:00:00Z"), ("198.51.100.2", "2026-03-01 00:00:00Z")]]
+        cells = {(c["window_hours"], c["min_shared"]): c for c in cm.sensitivity(rows, 6)}
+        assert cells[(6, 2)]["controls_joining"] == 1 and cells[(6, 3)]["controls_joining"] == 0
+        assert cells[(6, 1)]["largest"] >= cells[(6, 3)]["largest"]
+        table = cm.sensitivity_table(cm.sensitivity(rows, 6))
+        assert [r["window_hours"] for r in table] == [1, 3, 6, 24]
+        assert table[2]["min_shared_2"].endswith("1 controls joining")
+
+    def test_reanalysis_job(self, svc, monkeypatch) -> None:  # noqa: ANN001
+        monkeypatch.setattr(svc, "dns_history", lambda name, **kw: _pdns(HISTORY.get(name, [])))
+        first = svc.comove(["one.study.example", "two.study.example"], window_hours=6, wait_seconds=10)
+        assert first["clusters"] == [] and first["min_shared"] == 2 and first["sensitivity"]
+        again = svc.comove(job_id=first["job"]["id"], min_shared=1, window_hours=6)
+        assert again["reanalysis_of"] == first["job"]["id"] and again["clusters"][0]["name_count"] == 2
+        assert svc.comove(job_id="nope")["error"].startswith("unknown comove job_id")
+
+    def test_console_options(self) -> None:
+        method, kw = parse_pivot_command(["comove", "a.example,b.example", "min=3"])
+        assert kw["min_shared"] == 3
+        method, kw = parse_pivot_command(["comove", "job=abc123", "min=1", "window=2"])
+        assert kw == {"job_id": "abc123", "min_shared": 1, "window_hours": 2.0}
 
 
 # ---------------------------------------------------------------- 3. TCI WHOIS

@@ -222,10 +222,14 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
     elif cmd in ("comove", "co-move"):
         opts = {k.lower(): v for k, v in (a.split("=", 1) for a in parts[1:] if "=" in a)}
         names = ",".join(refang(a) for a in parts[1:] if "=" not in a)
-        if not names:
-            return ("usage: comove <name1,name2,...> [controls=c1,c2] [window=6]   "
-                    "(did these names move to the same new IP together? hours)")
-        kwargs = {"names": names, "wait_seconds": 120}
+        if opts.get("job"):
+            kwargs = {"job_id": opts["job"]}
+        elif not names:
+            return ("usage: comove <name1,name2,...> [controls=c1,c2] [window=6] [min=2]   "
+                    "(did these names move to the same new IP together? hours; min = shared moves to link a "
+                    "pair)   comove job=<id> [window=] [min=]  re-groups a finished job without new queries")
+        else:
+            kwargs = {"names": names, "wait_seconds": 120}
         if opts.get("controls"):
             kwargs["controls"] = refang(opts["controls"])
         try:
@@ -233,6 +237,10 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
                 kwargs["window_hours"] = float(opts["window"])
         except ValueError:
             return "comove: window= must be a number of hours"
+        if opts.get("min"):
+            if not opts["min"].isdigit():
+                return "comove: min= must be a whole number (shared moves a pair needs to be linked)"
+            kwargs["min_shared"] = int(opts["min"])
         return "comove", kwargs
     elif cmd in ("samples", "contacts"):
         target = parts[1] if len(parts) == 2 else (last_target if len(parts) == 1 else "")

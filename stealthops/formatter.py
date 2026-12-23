@@ -99,6 +99,7 @@ def human_label(key: str) -> str:
         "whois_server": "WHOIS Server",
         "canonical_name": "Canonical Name",
         "derived_domain": "Derived Domain",
+        "ptr_note": "PTR Note",
         "aliases": "Aliases",
         "addresses": "Addresses",
         "address_lookup_error": "Address Lookup Error",
@@ -212,7 +213,7 @@ def format_cli_report(result: dict, full: bool = False) -> str:
         lines.append("[passive-only] third-party sources only: live DNS, MX, PTR and HTTP headers were not queried")
         lines.append("")
     lines.append("=== ADDRESS LOOKUP ===  [source: resolver + DNS records]")
-    for field in ["query", "canonical_name", "derived_domain", "aliases", "addresses", "reverse_dns", "address_lookup_error"]:
+    for field in ["query", "canonical_name", "derived_domain", "aliases", "addresses", "reverse_dns", "ptr_note", "address_lookup_error"]:
         if field in address_data:
             value = address_data[field]
             if isinstance(value, list):
@@ -419,7 +420,7 @@ _ENVELOPE_STANDARD = {
     "schema_version", "tool", "target", "target_type", "defanged", "route", "results", "entities",
     "entity_count", "warnings", "truncated", "truncated_fields", "next_offset", "quota", "generated_at",
     "error", "case", "skipped", "noise", "popularity", "summary", "detail", "sent", "cases", "export",
-    "active_case",
+    "active_case", "sensitivity_cells",
 }
 
 

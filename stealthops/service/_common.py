@@ -392,7 +392,10 @@ def _ct_link(item: dict) -> str:
 
 
 def _has_list_data(payload: Any) -> bool:
-    return isinstance(payload, dict) and any(isinstance(v, list) and v for v in payload.values())
+    """Did any data arrive?  Lists that echo the request (`rrtype_filter`, `*_filter`) don't count: a typed
+    DNSDB query that failed outright used to look like an empty partial answer."""
+    return isinstance(payload, dict) and any(isinstance(v, list) and v for k, v in payload.items()
+                                             if not str(k).endswith("_filter"))
 
 
 _PROVIDER_DOMAIN_FIELDS = ("domain_name", "apex_domain", "registered_domain")

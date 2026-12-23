@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.76).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.77).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -146,7 +146,7 @@ closed last time.
      partial failures are in `warnings`.
    - **Verdicts:** `lookup` returns `flags`: each provider's own verdict (VirusTotal detections, AbuseIPDB
      confidence, GreyNoise classification, Spamhaus / ThreatFox / URLhaus / Feodo / blocklist listings, curated OTX
-     pulses, Spur VPN / proxy exits and risk tags, Tor exit, ...), attributed and dated. StealthOps has no risk score of its own: never
+     pulses, Spur VPN / proxy / Tor tunnels and risk tags, Tor exit, ...), attributed and dated. StealthOps has no risk score of its own: never
      report one as if it came from the tool, and weigh evidence (sample contacts, open ports, counts) yourself.
    - **Noise:** entities with a `noise` tag (CDN or shared hosting, sandbox background traffic, spam-bot recipient
      lists, known junk names, freemail, ...) are listed last with `noise_reason`. They are context, not pivots.
@@ -172,7 +172,7 @@ closed last time.
 | Mail authentication | `email_auth` (DMARC / TLS-RPT report mailboxes, SPF includes and ranges, MTA-STS, BIMI, DKIM keys for `dkim_selectors`, DNSSEC; `leads` = values that aren't a shared mail service (hosted-SPF services such as Valimail are shared), `record_searches` = exact records worth a `record_search`, `meanings` = what each term means) | Tor, no key |
 | Historical DNS | `dns_history` (`scope` name/subdomains/both; a hostname's `both` = its own records + names under it, not the apex) | DNSDB / Validin; Mnemonic (free) without DNSDB |
 | Reverse NS/MX/CNAME/WHOIS | `reverse_lookup` (`kind="cname"`: every name whose CNAME pointed at one host, DNSDB) | DNSDB, ViewDNS, SecurityTrails |
-| **Co-movement** | `comove(names, controls=[...], window_hours=6)` → `bulk_status`: names first seen on the same new IP within the window; `coordinated` or `weak` (a control moved too, or CDN space) | passive DNS |
+| **Co-movement** | `comove(names, controls=[...], window_hours=6, min_shared=2)` → `bulk_status`: names first seen on the same new IP within the window; `coordinated` or `weak` (a control moved too, or CDN space); `pairs` with shared moves and period; clusters link pairs sharing ≥ `min_shared` moves; `sensitivity` table; `comove(job_id=..., min_shared=3)` re-groups without new queries | passive DNS |
 | **Who uses an IP** (VPN, proxy, residential proxy) | `lookup` (Spur block + `flags`); `bulk_lookup` for log lists (Spur is in the default set; `Spur` column); `spur_tag(<TAG>)` profiles one service (category, callback proxy, no-log, size) | Spur |
 | Shared TXT tokens | `record_search` | passive DNS |
 | Certificate transparency | `ct_search` | crt.sh, no key |
@@ -398,7 +398,13 @@ values such as registrar names before diffing.
 - **Reverse IP on cloud hosting is thin.** Passive DNS (`dns_history`) is the main source; the others cross-check.
 - **Shared hosting: co-movement over co-hosting.** Names on one shared IP say little; names that switched to the same
   new IP within hours say more. `comove` with 3-5 unrelated names from the same hoster as controls separates one
-  account moving its sites from a hoster-wide migration.
+  account moving its sites from a hoster-wide migration. Before reporting a cluster:
+  - read the `sensitivity` table: a cluster that keeps its size as the window shrinks and `min_shared` grows is
+    stable; one that only exists at `min_shared` 1, or that `controls_joining` > 0 at your setting, is an artifact;
+  - check `bridge_names`: one name that moved with two groups in different periods chains two eras into one
+    cluster; the pair table's periods show it;
+  - rerun the names in `rerun_names` (passive DNS failed for them; failures aren't cached). A row's `status`
+    tells `lookup_failed` from `no_history`.
 - **Reverse CNAME.** Resellers (IPTV panels, phishing-as-a-service, SaaS-fronted malware) point every customer
   hostname at one provider host: `reverse_lookup(kind="cname", query=<that host>)` lists the customers at once.
 - **Spur on hosting IPs** usually says only `datacenter`; its value is on the IPs people connect *from* (next section).
@@ -417,9 +423,15 @@ CSV has a `Spur` column).
 - **Residential or callback proxy** (`client_proxies`: proxy networks Spur saw on the IP; profile
   `isCallbackProxy`): on a home or mobile line this usually means a device there is enrolled in the proxy network,
   often without its owner knowing. **The IP's owner is not the actor**: never name the ISP subscriber. Logins from such IPs that match the victim's city are the AiTM / session-theft pattern.
-- **VPN entry IPs** (`tunnels[].entries`, entities tagged `anonymizer_infrastructure`): where users connect to that
-  VPN. They are the VPN's servers, not the actor's.
-- **Tor exits:** `tor` block and Spur both say so; the traffic is Tor users'.
+- **Entry or exit?** A tunnel that lists `entries` was seen at its exit (this IP is what logs show; the entries are
+  where users connect). One that lists `exits` was seen at its entry server: users connect here and their traffic
+  leaves at the exit IPs, so a log of a target site would show those instead. Both sides are the VPN's servers
+  (entities tagged `anonymizer_infrastructure`), not the actor's.
+- **VPN, not anonymizing** (`anonymous: false`, no operator, often with `services` such as OpenVPN): a VPN server
+  that isn't a commercial anonymity service: a home router, an office or a self-hosted VPN. On a residential line it
+  may be the subscriber's own.
+- **Tor:** Spur marks every Tor relay `TOR_PROXY`, exit or not; the `tor` block (Tor Project lists) says which. Only
+  an exit carries Tor users' traffic.
 - **No tunnel, no proxy, residential or mobile ISP:** the strongest access lead in a log; it may be the actor's own
   line (or a victim's). Record Spur's `data_date`: Spur sees the IP as of that day, not the day of the log entry.
 - `client_behaviors` / `risks` (e.g. `LOGIN_BRUTEFORCE`, `CALLBACK_PROXY`) are Spur's own observations: cite them

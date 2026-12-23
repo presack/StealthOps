@@ -156,6 +156,7 @@ def run(target: str, key: str, tags: bool = True) -> dict[str, Any]:
     services = payload.get("services") if isinstance(payload.get("services"), list) else []
     concentration = client.get("concentration") if isinstance(client.get("concentration"), dict) else None
     entries = list(dict.fromkeys(ip for t in tunnels for ip in t.get("entries") or []))
+    exits = list(dict.fromkeys(ip for t in tunnels for ip in t.get("exits") or []))
 
     out: dict[str, Any] = {
         "source": "spur",
@@ -187,6 +188,7 @@ def run(target: str, key: str, tags: bool = True) -> dict[str, Any]:
         "tunnel_type": tunnel_types[0] if tunnel_types else None,
         "tunnel_types": tunnel_types,
         "tunnel_entries": entries,
+        "tunnel_exits": exits,
         "anonymous": True if any(t.get("anonymous") for t in tunnels) else None,
         "risks": risks,
         "calls_made": 1,
@@ -222,8 +224,10 @@ def run(target: str, key: str, tags: bool = True) -> dict[str, Any]:
 
 
 def summary(payload: dict[str, Any]) -> str:
-    bits = [str(t) for t in payload.get("tunnel_types") or []]
+    from stealthops.flags import spur_names, spur_tunnel_text
+    names = spur_names(payload)
+    bits = [spur_tunnel_text(t, names) for t in payload.get("tunnels") or [] if isinstance(t, dict)]
     if payload.get("client_proxies"):
-        bits.append("client proxies")
+        bits.append("proxy networks seen")
     count = len(payload.get("risks", [])) if isinstance(payload.get("risks"), list) else 0
-    return f"spur {'/'.join(bits) or 'no tunnel'} risk_tags={count}"
+    return f"spur {'; '.join(bits) or 'no VPN, proxy or Tor'} risk_tags={count}"

@@ -831,6 +831,12 @@ class StealthService(
                 result.setdefault("warnings", []).append(
                     f"dnsdb: a subdomain query returned its limit of {dnsdb_data.get('subdomain_limit')} rows: "
                     "more subdomains or records may exist; pass subdomain_limit (up to 10000)")
+            if dnsdb_data.get("typed_limit_hit"):
+                hit = dnsdb_data["typed_limit_hit"]
+                result.setdefault("warnings", []).append(
+                    f"dnsdb: the {', '.join(hit.get('types') or [])} quer{'ies' if len(hit.get('types') or []) > 1 else 'y'} "
+                    f"returned the maximum of {hit.get('limit')} rrsets: older records of that type may be "
+                    "missing; pass a larger rrset_limit (up to 10000)")
             if dnsdb_data.get("fetch_limit_hit"):
                 result.setdefault("warnings", []).append(
                     f"dnsdb: the exact-name query returned its maximum of {dnsdb_data['fetch_limit_hit']} rrsets "

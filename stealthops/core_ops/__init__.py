@@ -179,6 +179,15 @@ class StealthQueryEngine(
         return out
 
     @staticmethod
+    def _public_host(host: str) -> bool:
+        """True when the name ends in an ICANN public suffix (PTRs to .local / .lan / bare names are not)."""
+        try:
+            from stealthops import psl
+            return psl.has_known_suffix(host)
+        except Exception:
+            return True
+
+    @staticmethod
     def _guess_domain_from_host(host: str) -> str:
         """Domain to use for registration lookups (Public Suffix List, incl. the
         registry-run private zones such as com.de / us.com)."""
@@ -466,7 +475,12 @@ class StealthQueryEngine(
             placeholder_dns = self._empty_dns_payload(lookup_target)
             address_data = self.address_lookup(lookup_target, placeholder_dns)
             canonical = str(address_data.get("canonical_name", "")).strip().rstrip(".")
-            if canonical and canonical != lookup_target:
+            if canonical and canonical != lookup_target and not self._public_host(canonical):
+                # PTR names like fileserver.local or router.lan: nothing to look up on the internet.
+                address_data["ptr_note"] = "PTR name is not a public DNS name (local/private suffix): not looked up"
+                dns_target = lookup_target
+                whois_target = ""
+            elif canonical and canonical != lookup_target:
                 dns_target = canonical
                 whois_target = self._guess_domain_from_host(canonical)
                 address_data["derived_domain"] = whois_target

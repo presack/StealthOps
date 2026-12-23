@@ -138,28 +138,71 @@ def _otx(p: dict) -> list[Flag]:
 
 def _spur_name(tag: Any, profiles: dict[str, str]) -> str:
     tag = str(tag or "")
-    return profiles.get(tag.upper()) or tag.replace("_", " ").title()
+    return profiles.get(tag.upper()) or tag.replace("_", " ").title().replace("Vpn", "VPN")
+
+
+def spur_names(p: dict) -> dict[str, str]:
+    """Spur tag -> service name from the payload's tag profiles."""
+    return {str(x.get("tag") or "").upper(): str(x.get("name") or "")
+            for x in p.get("service_profiles") or [] if isinstance(x, dict) and x.get("name")}
+
+
+def spur_tunnel_text(t: dict, names: dict[str, str] | None = None) -> str:
+    """What one Spur tunnel record says about the queried IP, in words.
+
+    Checked live 2026-12-23: a tunnel listing `exits` was queried at its ENTRY server (Mullvad's published
+    relay address lists the exit addresses); one listing `entries` was queried at the EXIT.  Spur marks every
+    Tor relay `TOR_PROXY`, exit or not, so it never says which.  `anonymous: false` with no operator is a VPN
+    server that is not an anonymity service (a home router, an office VPN)."""
+    names = names or {}
+    op_tag = str(t.get("operator") or "")
+    kind = str(t.get("type") or "").upper()
+    if op_tag.upper().startswith("TOR") or kind == "TOR":
+        return "Tor node (relay or exit: Spur doesn't say which)"
+    label = {"VPN": "VPN", "PROXY": "proxy", "": "tunnel"}.get(kind, kind.lower())
+    op = _spur_name(op_tag, names) if op_tag else ""
+    exits, entries = t.get("exits") or [], t.get("entries") or []
+    if exits and not entries:
+        role = f"{label} entry server"
+    elif entries and not exits:
+        role = f"{label} exit"
+    else:
+        role = f"{label} server" if label == "VPN" else label
+    if t.get("anonymous"):
+        text = f"anonymous {role}"
+    elif t.get("anonymous") is False and not op:
+        return f"{role}, not an anonymity service (no VPN provider named)"
+    else:
+        text = role
+    if op:
+        text += f" ({op})"
+    if exits and not entries:
+        n = t.get("exits_total") or len(exits)
+        text += f": traffic leaves at {n} other IP{'s' if n != 1 else ''}"
+    elif entries and not exits:
+        n = t.get("entries_total") or len(entries)
+        text += f": entered from {n} IP{'s' if n != 1 else ''}"
+    return text
+
+
+def spur_tunnel_tone(t: dict) -> str | None:
+    return "warn" if t.get("anonymous") or str(t.get("operator") or "").upper().startswith("TOR") else None
 
 
 def _spur(p: dict) -> list[Flag]:
     """Spur's own classification: tunnels at this IP, proxy networks its clients use, risk tags."""
-    names = {str(x.get("tag") or "").upper(): str(x.get("name") or "")
-             for x in p.get("service_profiles") or [] if isinstance(x, dict) and x.get("name")}
+    names = spur_names(p)
     out = []
     for t in p.get("tunnels") or []:
         if not isinstance(t, dict) or not (t.get("type") or t.get("operator")):
             continue
-        kind = str(t.get("type") or "tunnel").upper()
-        kind = {"VPN": "VPN", "TOR": "Tor", "PROXY": "proxy"}.get(kind, kind.lower())
-        op = f" ({_spur_name(t.get('operator'), names)})" if t.get("operator") else ""
-        anon = "anonymous " if t.get("anonymous") else ""
-        out.append(_flag("spur", f"{anon}{kind} exit{op}", "warn"))
+        out.append(_flag("spur", spur_tunnel_text(t, names), spur_tunnel_tone(t), p.get("data_date")))
     proxies = [_spur_name(x, names) for x in p.get("client_proxies") or []]
     if proxies:
-        out.append(_flag("spur", "proxy networks seen on this IP: " + ", ".join(proxies), "warn"))
+        out.append(_flag("spur", "proxy networks seen on this IP: " + ", ".join(proxies), "warn", p.get("data_date")))
     risks = [str(r).replace("_", " ").lower() for r in p.get("risks") or []]
     if risks:
-        out.append(_flag("spur", "Spur risk tags: " + ", ".join(risks), "warn"))
+        out.append(_flag("spur", "Spur risk tags: " + ", ".join(risks), "warn", p.get("data_date")))
     return out
 
 

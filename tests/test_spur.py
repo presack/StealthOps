@@ -33,7 +33,7 @@ class SpurTests(unittest.TestCase):
         self.assertEqual(result["tunnel_types"], ["VPN"])
         self.assertEqual(result["tunnels"][0]["anonymous"], True)
         report = format_enrichment_report({"providers": {"spur": result}})
-        self.assertIn("[Spur] VPN: MULLVAD VPN", report)
+        self.assertIn("[Spur] anonymous VPN server (Mullvad VPN)", report)
 
     @patch("stealthops.enrichment.providers.spur.requests.get")
     def test_supports_legacy_tunnel_object(self, get: Mock) -> None:

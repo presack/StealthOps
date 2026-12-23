@@ -293,3 +293,27 @@ class TestCloudSignalsWebLayout:
             assert f"pl-6 align-top whitespace-nowrap text-xs text-slate-400'>{detail}</td>" in section
         assert "Site verification only (not proof of Workspace)" in section
         assert section.count("border-t border-slate-700/60") == 3   # a divider before each group after the first
+
+
+class TestLocalPtrName:
+    """A PTR pointing at a private name (fileserver.local, router.lan) is reported, never looked up."""
+
+    def test_public_host(self) -> None:
+        assert StealthQueryEngine._public_host("mail.evil-target.com")
+        assert not StealthQueryEngine._public_host("fileserver.local")
+        assert not StealthQueryEngine._public_host("router.lan")
+        assert not StealthQueryEngine._public_host("nas")
+
+    def test_ip_with_local_ptr_skips_dns_on_it(self, netjail, monkeypatch) -> None:  # noqa: ANN001
+        asked = []
+
+        def fake_dns(self, name, rtype):  # noqa: ANN001, ANN202
+            asked.append((name, rtype))
+            if rtype == "PTR":
+                return ["fileserver.local."], None
+            raise DnsNameError(f"NXDOMAIN: {name} does not exist")
+        monkeypatch.setattr(StealthQueryEngine, "_dns", fake_dns)
+        out = make_engine("public").run_all_staged("1.0.0.1")
+        assert not [n for n, _ in asked if "fileserver" in str(n).lower()]
+        assert "not a public DNS name" in out["address"]["ptr_note"]
+        assert not any(k.endswith("_error") and "fileserver" in str(v) for k, v in out["dns"].items())

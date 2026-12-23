@@ -105,10 +105,13 @@ def _run(target: str, key: str, scope: str, limit: int | None, rrtypes: Any, cal
         apex = apex_future.result() if apex_future else None
 
     if apex is not None:
-        apex_rows, apex_error, dropped, fetched, fetch_limit = apex
+        apex_rows, apex_error, dropped, fetched, fetch_limit, extra = apex
         if apex_error:
             out["error"] = apex_error
             return out
+        if extra.get("failed_types"):
+            out["rrsets_error"] = "partial: " + "; ".join(f"{t} query failed ({e})"
+                                                           for t, e in extra["failed_types"].items())
         kept = apex_rows[:rr_limit]
         out.update(_extract_record_sets(kept))
         out["rrset_count"] = len(kept)
@@ -123,7 +126,9 @@ def _run(target: str, key: str, scope: str, limit: int | None, rrtypes: Any, cal
         if len(apex_rows) > rr_limit:
             out["rrsets_not_returned"] = len(apex_rows) - rr_limit
             out["rrset_limit_hit"] = True
-        if fetched >= fetch_limit:
+        if types and extra.get("full_types"):
+            out["typed_limit_hit"] = {"types": extra["full_types"], "limit": fetch_limit}
+        elif not types and fetched >= fetch_limit:
             out["fetch_limit_hit"] = fetch_limit  # DNSDB had more rows than one query returns
         rrtypes_seen = sorted({str(row.get("rrtype") or row.get("type") or "").strip().upper() for row in kept if isinstance(row, dict)})
         if rrtypes_seen:
@@ -256,24 +261,32 @@ def _parse_response(response: requests.Response) -> tuple[list[dict[str, Any]], 
 
 
 def _name_rrsets(domain: str, key: str, limit: int, types: list[str],
-                 calls: list[int]) -> tuple[list[dict[str, Any]], str, dict[str, int], int, int]:
-    """Exact-name rrsets without SOA/HINFO: (rows, error, dropped counts, rows fetched, fetch limit).
+                 calls: list[int]) -> tuple[list[dict[str, Any]], str, dict[str, int], int, int, dict[str, Any]]:
+    """Exact-name rrsets without SOA/HINFO: (rows, error, dropped counts, rows fetched, fetch limit, extra).
 
-    ANY with a generous limit (one query); typed queries (one each, in parallel) when types are given."""
+    ANY with a generous limit (one query); typed queries (one each, in parallel) when types are given.
+    extra: `failed_types` {type: error} when some typed queries failed and others answered (the error is
+    then empty: the answer is partial), `full_types` = types whose query returned its maximum."""
     fetch_limit = min(MAX_QUERY_LIMIT, max(NAME_FETCH_MIN, limit * 4))
     wanted = [t for t in types if t not in LOW_VALUE_RRTYPES]
     error = ""
+    extra: dict[str, Any] = {}
     if types:
         if not wanted:
-            return [], "", {}, 0, fetch_limit
+            return [], "", {}, 0, fetch_limit, extra
         per_type = min(MAX_QUERY_LIMIT, max(limit, 1))
         with ThreadPoolExecutor(max_workers=min(4, len(wanted))) as pool:
             batches = list(pool.map(lambda t: _lookup("rrset", "name", domain, key, limit=per_type, calls=calls,
                                                       rrtype=t), wanted))
         rows = [row for batch in batches for row in batch[0]]
-        errors = [b[1] for b in batches if b[1]]
-        if errors and not rows:
-            error = errors[0]
+        failed = {t: b[1] for t, b in zip(wanted, batches) if b[1]}
+        if failed and len(failed) == len(wanted):
+            error = next(iter(failed.values()))   # every query failed: a failure, not an empty answer
+        elif failed:
+            extra["failed_types"] = failed
+        full = [t for t, b in zip(wanted, batches) if len(b[0]) >= per_type]
+        if full:
+            extra["full_types"] = full
         fetched, fetch_limit = max((len(b[0]) for b in batches), default=0), per_type
     else:
         rows, error, _ = _lookup("rrset", "name", domain, key, limit=fetch_limit, calls=calls)
@@ -294,7 +307,7 @@ def _name_rrsets(domain: str, key: str, limit: int, types: list[str],
             kept.append(row)
     kept = _fold_rotating(kept)
     kept.sort(key=lambda r: -_int(r.get("time_last")))
-    return kept, error, dropped, fetched, fetch_limit
+    return kept, error, dropped, fetched, fetch_limit, extra
 
 
 def _fold_rotating(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

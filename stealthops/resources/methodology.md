@@ -128,7 +128,7 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 | Pivot | How | Strength |
 |---|---|---|
 | Passive DNS co-resolution | domains sharing an IP inside the same time window (`dns_history` on the IP) | medium; weak on shared hosting/CDN |
-| Co-movement | `comove(names, controls=[...])`: names first seen on the same NEW IP within `window_hours` (default 6), with 3-5 unrelated names from the same hosting as controls | medium-strong for a `coordinated` event on shared hosting (one account moving its sites); **weak** when a control moved in the same window (a hoster migration) or on CDN space. First-seen is sensor time, not change time: a missing event proves nothing |
+| Co-movement | `comove(names, controls=[...])`: names first seen on the same NEW IP within `window_hours` (default 6), with 3-5 unrelated names from the same hosting as controls | medium-strong for a `coordinated` event on shared hosting (one account moving its sites); **weak** when a control moved in the same window (a hoster migration) or on CDN space. Clusters link pairs sharing at least `min_shared` (default 2) coordinated moves, so one name active in two periods doesn't chain them (`bridge_names`); the `sensitivity` table (window × `min_shared` → largest cluster, controls that would join) shows whether a cluster is stable. First-seen is sensor time, not change time: a missing event proves nothing; rows with `status: lookup_failed` were not checked |
 | Reverse CNAME | `reverse_lookup(kind="cname", query=<target host>)` (or `record_search(type="cname")`): every name whose CNAME pointed at one host, with first/last seen | strong for a per-customer target (a reseller's or kit's line host, `<id>.cloudfront.net`); **noise** for a platform's shared entry host (`shops.myshopify.com`, Wix, Squarespace: flagged) |
 | Cloudflare NS pair | `ns_lookup` / `rdap_domain` nameservers: each Cloudflare account gets a fixed pair (e.g. `dax` + `mary`); find other domains on the pair with `reverse_lookup(kind="ns", query="dax.ns.cloudflare.com, mary.ns.cloudflare.com")` | weak alone (pairs are reused across many accounts); good corroboration |
 | Shared verification token | `record_search(type="txt", value="google-site-verification=...")` (also `MS=ms...`, `facebook-domain-verification=...`): domains that published the same token, with first/last seen | **strong**: the token is issued to one account. Tokens are case-sensitive: a `match: "variant"` (different case or a longer string) is a different value, a lead only |
@@ -369,9 +369,12 @@ each identify one account at that service, so the same value on two domains is a
 (`record_search`). Route 53 name servers are shared by many zones: weak alone.
 
 **Access IPs (sign-in and panel logs): Spur.** Provider `spur` (IPs) says who connects from or
-through an address: a VPN / proxy / Tor exit with its operator (`tunnels`), residential or
-callback proxy networks seen on it (`client_proxies`), VPN entry IPs (entities tagged
-`anonymizer_infrastructure`: the VPN's servers), client count, types and behaviours, and Spur's
+through an address: a VPN or proxy at it with its operator (`tunnels`; `entries` listed = this IP
+is the exit, `exits` listed = this IP is the entry server and logs would show the exits;
+`anonymous: false` without an operator = a VPN server that is not an anonymity service, such as a
+home router or office VPN), Tor (Spur marks relays and exits alike: the core `tor` block says which),
+residential or callback proxy networks seen on it (`client_proxies`), the other side's IPs (entities
+tagged `anonymizer_infrastructure`: the VPN's servers), client count, types and behaviours, and Spur's
 profile of each service named (`service_profiles`; `spur_tag` for any other tag). A residential
 proxy IP belongs to an unwitting device owner, never the actor; a commercial VPN exit is shared by
 thousands; a residential or mobile IP with no tunnel and no proxy is the strongest access lead.

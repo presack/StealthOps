@@ -26,6 +26,7 @@ from stealthops.service._common import BULK_KEEP_JOBS, _host, _utcnow
 
 COMOVE_MAX_NAMES = 50
 COMOVE_MAX_CONTROLS = 20
+COMOVE_RRSET_LIMIT = 1000      # per record type; same cost as 200 (one query per type), keeps old arrivals
 METHOD_NOTE = ("arrival = the first time passive DNS saw the name on that IP (sensor first-seen, not the change "
                "time: low-traffic names can show up hours or days late). event = two or more study names "
                "arriving on one IP within window_hours. A control arriving in the same window means the "
@@ -46,6 +47,25 @@ def _dt(value: Any) -> datetime | None:
 
 def _iso(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%SZ")
+
+
+def address_rows(results: Any, name: str) -> int:
+    """A/AAAA rows of the name anywhere in a dns_history result (to tell "not parsed" from "no history")."""
+    found = 0
+
+    def walk(node: Any) -> None:
+        nonlocal found
+        if isinstance(node, dict):
+            owner = str(node.get("rrname") or node.get("query") or "").lower().rstrip(".")
+            if str(node.get("rrtype") or "").upper() in ("A", "AAAA") and owner == name:
+                found += 1
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+    walk(results)
+    return found
 
 
 def arrivals_from(results: Any, name: str) -> list[dict[str, Any]]:
@@ -84,15 +104,18 @@ def arrivals_from(results: Any, name: str) -> list[dict[str, Any]]:
     return out
 
 
-def analyze(rows: list[dict[str, Any]], window_hours: float) -> dict[str, Any]:
-    """Events, name clusters, IPs shared without moving together, and the control picture."""
+def _events(rows: list[dict[str, Any]], window_hours: float, controls_as_study: bool = False
+            ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(events, shared_ips_apart).  controls_as_study: controls take part like study names (used by the
+    sensitivity table to see whether a control would join a cluster)."""
     window = window_hours * 3600
     by_ip: dict[str, list[tuple[datetime, str, str, str | None]]] = {}
     for r in rows:
+        role = "study" if controls_as_study else r.get("role", "study")
         for a in r.get("arrivals") or []:
             seen = _dt(a.get("first_seen"))
             if seen:
-                by_ip.setdefault(a["ip"], []).append((seen, r["target"], r.get("role", "study"), a.get("from")))
+                by_ip.setdefault(a["ip"], []).append((seen, r["target"], role, a.get("from")))
     events: list[dict[str, Any]] = []
     shared_apart: list[dict[str, Any]] = []
     for ip, items in by_ip.items():
@@ -142,28 +165,132 @@ def analyze(rows: list[dict[str, Any]], window_hours: float) -> dict[str, Any]:
                                  "not_in_any_event": apart,
                                  "note": "shared this IP but arrived more than window_hours apart"})
     events.sort(key=lambda e: (e["strength"] != "coordinated", -e["name_count"], e["first_seen_from"]))
+    return events, shared_apart
 
-    parent: dict[str, str] = {}
 
-    def find(x: str) -> str:
-        while parent.setdefault(x, x) != x:
-            x = parent[x]
-        return x
+def _pairs(events: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Per pair of names: the coordinated moves they share."""
+    out: dict[tuple[str, str], dict[str, Any]] = {}
     for e in events:
         if e["strength"] != "coordinated":
             continue
-        for n in e["names"][1:]:
-            parent[find(n)] = find(e["names"][0])
-    groups: dict[str, list[str]] = {}
-    for n in parent:
-        groups.setdefault(find(n), []).append(n)
-    clusters = []
-    for members in groups.values():
-        if len(members) < 2:
+        names = sorted(e["names"])
+        for i, x in enumerate(names):
+            for y in names[i + 1:]:
+                p = out.setdefault((x, y), {"names": [x, y], "shared_moves": 0, "ips": set(), "dates": []})
+                p["shared_moves"] += 1
+                p["ips"].add(e["ip"])
+                p["dates"].append(e["first_seen_from"])
+    return out
+
+
+def _components(nodes: set[str], edges: list[tuple[str, str]]) -> list[set[str]]:
+    adj: dict[str, set[str]] = {n: set() for n in nodes}
+    for x, y in edges:
+        if x in adj and y in adj:
+            adj[x].add(y)
+            adj[y].add(x)
+    seen: set[str] = set()
+    comps = []
+    for n in sorted(adj):
+        if n in seen:
             continue
-        evs = [e for e in events if e["strength"] == "coordinated" and set(e["names"]) & set(members)]
-        clusters.append({"names": sorted(members), "name_count": len(members), "coordinated_events": len(evs),
-                         "ips": sorted({e["ip"] for e in evs})})
+        comp, stack = set(), [n]
+        while stack:
+            cur = stack.pop()
+            if cur in comp:
+                continue
+            comp.add(cur)
+            stack.extend(adj[cur] - comp)
+        seen |= comp
+        comps.append(comp)
+    return comps
+
+
+def _clusters(pairs: dict[tuple[str, str], dict[str, Any]], min_shared: int) -> list[set[str]]:
+    edges = [k for k, p in pairs.items() if p["shared_moves"] >= min_shared]
+    nodes = {n for e in edges for n in e}
+    return [c for c in _components(nodes, edges) if len(c) >= 2]
+
+
+def _bridges(members: set[str], edges: list[tuple[str, str]]) -> list[str]:
+    """Names whose removal splits the cluster (the name that chains two groups together)."""
+    out = []
+    for n in sorted(members):
+        rest = members - {n}
+        if len(_components(rest, [e for e in edges if n not in e])) >= 2:
+            out.append(n)
+    return out
+
+
+SENSITIVITY_WINDOWS = (1, 3, 6, 24)
+SENSITIVITY_MIN_SHARED = (1, 2, 3, 4)
+
+
+def sensitivity(rows: list[dict[str, Any]], window_hours: float) -> list[dict[str, Any]]:
+    """window x min_shared -> clusters, largest cluster, and controls that would join a cluster if they
+    were study names (the false-positive measure).  Computed from the arrivals already fetched."""
+    controls = {r["target"] for r in rows if r.get("role") == "control"}
+    out = []
+    for w in sorted({*SENSITIVITY_WINDOWS, window_hours}):
+        events, _ = _events(rows, w)
+        events_c, _ = _events(rows, w, controls_as_study=True) if controls else ([], [])
+        pairs, pairs_c = _pairs(events), _pairs(events_c)
+        for m in SENSITIVITY_MIN_SHARED:
+            clusters = _clusters(pairs, m)
+            joined = sorted({n for c in _clusters(pairs_c, m) if c - controls for n in c & controls})
+            out.append({"window_hours": w, "min_shared": m, "clusters": len(clusters),
+                        "largest": max((len(c) for c in clusters), default=0),
+                        "names_clustered": sum(len(c) for c in clusters),
+                        **({"controls_joining": len(joined)} if controls else {}),
+                        **({"controls_joined": ", ".join(joined[:6])} if joined else {})})
+    return out
+
+
+def sensitivity_table(cells: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One row per window, one column per min_shared: "clusters / largest [/ controls joining]"."""
+    rows: dict[float, dict[str, Any]] = {}
+    for c in cells:
+        row = rows.setdefault(c["window_hours"], {"window_hours": c["window_hours"]})
+        text = f"{c['clusters']} clusters, largest {c['largest']}"
+        if "controls_joining" in c:
+            text += f", {c['controls_joining']} controls joining"
+        row[f"min_shared_{c['min_shared']}"] = text
+    return [rows[w] for w in sorted(rows)]
+
+
+def analyze(rows: list[dict[str, Any]], window_hours: float, min_shared: int = 2) -> dict[str, Any]:
+    """Events, pairs, name clusters (pairs sharing >= min_shared coordinated moves), IPs shared without
+    moving together, and the control picture."""
+    events, shared_apart = _events(rows, window_hours)
+    pairs = _pairs(events)
+    pair_rows = []
+    for (x, y), p in pairs.items():
+        dates = sorted(p["dates"])
+        pair_rows.append({"names": [x, y], "shared_moves": p["shared_moves"], "distinct_ips": len(p["ips"]),
+                          "first_shared": dates[0], "last_shared": dates[-1],
+                          "span_days": round((_dt(dates[-1]) - _dt(dates[0])).total_seconds() / 86400, 1),
+                          "linked": p["shared_moves"] >= min_shared})
+    pair_rows.sort(key=lambda r: (-r["shared_moves"], -r["distinct_ips"], r["names"]))
+
+    edges = [k for k, p in pairs.items() if p["shared_moves"] >= min_shared]
+    clusters = []
+    for members in _clusters(pairs, min_shared):
+        inner = [e for e in edges if e[0] in members and e[1] in members]
+        evs = [e for e in events if e["strength"] == "coordinated" and len(set(e["names"]) & members) >= 2]
+        dates = sorted(e["first_seen_from"] for e in evs)
+        cluster: dict[str, Any] = {
+            "names": sorted(members), "name_count": len(members), "coordinated_events": len(evs),
+            "ips": sorted({e["ip"] for e in evs}),
+            "first_event": dates[0] if dates else None, "last_event": dates[-1] if dates else None,
+            "weakest_link": min(pairs[e]["shared_moves"] for e in inner) if inner else None,
+        }
+        bridges = _bridges(members, inner)
+        if bridges:
+            cluster["bridge_names"] = bridges
+            cluster["bridge_note"] = ("removing one of these names splits the cluster: check whether its moves "
+                                      "with each side fall in different periods")
+        clusters.append(cluster)
     clusters.sort(key=lambda c: (-c["coordinated_events"], -c["name_count"]))
 
     control_rows = [r for r in rows if r.get("role") == "control"]
@@ -176,16 +303,52 @@ def analyze(rows: list[dict[str, Any]], window_hours: float) -> dict[str, Any]:
                            "note": ("no control arrived with the study names: the coordinated events are not "
                                     "explained by a hoster-wide move" if not hit else
                                     "controls moved with the study names in some windows: those events are weak")}
-    return {"events": events, "clusters": clusters, "shared_ips_apart": shared_apart,
-            "control_summary": control_summary}
+    return {"events": events, "pairs": pair_rows, "clusters": clusters, "shared_ips_apart": shared_apart,
+            "control_summary": control_summary, "min_shared": min_shared}
 
 
 class CoMoveMixin:
-    def comove(self, names: list[str] | str, window_hours: float = 6, controls: list[str] | str | None = None,
-               wait_seconds: float = 20.0, fresh: bool = False) -> dict[str, Any]:
+    def comove(self, names: list[str] | str | None = None, window_hours: float = 6,
+               controls: list[str] | str | None = None, wait_seconds: float = 20.0, fresh: bool = False,
+               min_shared: int = 2, job_id: str | None = None) -> dict[str, Any]:
         """Did these names move to the same new IP within window_hours?  Background job (poll with
-        bulk_status; events appear when it is done).  controls = names believed unrelated on the same hosting."""
+        bulk_status; events appear when it is done).  controls = names believed unrelated on the same hosting.
+        min_shared = coordinated moves a pair must share to link it in a cluster.  job_id = re-analyse a
+        finished comove job with new window_hours / min_shared (no new queries; returns a new job id)."""
+        try:
+            min_shared = max(1, min(int(min_shared if min_shared is not None else 2), 50))
+        except (TypeError, ValueError):
+            return self._envelope("comove", None, error="min_shared must be a whole number")
+
+        def window_of(value: Any) -> float | None:
+            try:
+                return max(0.5, min(float(value if value is not None else 6), 720.0))
+            except (TypeError, ValueError):
+                return None
+
+        def reanalyse() -> dict[str, Any]:
+            with self._bulk_lock:
+                old = self._bulk_jobs.get(str(job_id))
+            if not old or old.get("kind") != "comove":
+                return self._envelope("comove", None, error="unknown comove job_id (jobs live in this process only)")
+            if old["status"] != "done":
+                return self._envelope("comove", None, error="that job is still running: poll it with bulk_status")
+            window = window_of(window_hours)
+            if window is None:
+                return self._envelope("comove", None, error="window_hours must be a number")
+            new_id = uuid.uuid4().hex[:12]
+            with old["lock"]:
+                job = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+                       for k, v in old.items() if k != "lock"}
+            job.update(id=new_id, lock=threading.Lock(), window_hours=window, min_shared=min_shared,
+                       reanalysis_of=old["id"])
+            with self._bulk_lock:
+                self._bulk_jobs[new_id] = job
+            return self.bulk_status(new_id, _tool="comove")
+
         def run() -> dict[str, Any]:
+            if job_id:
+                return reanalyse()
             self._refresh_keys()
 
             def parse(value: Any) -> list[str]:
@@ -206,11 +369,9 @@ class CoMoveMixin:
             if len(study) > COMOVE_MAX_NAMES or len(ctrl) > COMOVE_MAX_CONTROLS:
                 return self._envelope("comove", None, error=f"at most {COMOVE_MAX_NAMES} names and "
                                                             f"{COMOVE_MAX_CONTROLS} controls per job")
-            try:
-                window = float(window_hours if window_hours is not None else 6)
-            except (TypeError, ValueError):
+            window = window_of(window_hours)
+            if window is None:
                 return self._envelope("comove", None, error="window_hours must be a number")
-            window = max(0.5, min(window, 720.0))
             order = study + ctrl
             source = "dnsdb" if self.manager._keys.get("dnsdb") else "mnemonic"
             plan: dict[str, Any] = {"passive_dns": {"source": source, "names": len(order),
@@ -228,17 +389,18 @@ class CoMoveMixin:
             if not ctrl:
                 warnings.append("no controls: a hoster moving all its customers at once looks the same as one "
                                 "account moving its sites; add 3-5 unrelated names from the same hosting")
-            job_id = uuid.uuid4().hex[:12]
+            new_job = uuid.uuid4().hex[:12]
             job: dict[str, Any] = {
-                "id": job_id, "kind": "comove", "status": "running", "total": len(order), "done": 0,
+                "id": new_job, "kind": "comove", "status": "running", "total": len(order), "done": 0,
                 "started": time.monotonic(), "started_at": _utcnow(), "finished_at": None, "rows": {},
                 "entities": {}, "order": order, "plan": plan, "skipped": [], "warnings": warnings,
                 "trimmed": {}, "lock": threading.Lock(), "window_hours": window,
+                "min_shared": min_shared,
             }
             with self._bulk_lock:
                 for old in [k for k, j in self._bulk_jobs.items() if j["status"] == "done"][:-BULK_KEEP_JOBS]:
                     self._bulk_jobs.pop(old, None)
-                self._bulk_jobs[job_id] = job
+                self._bulk_jobs[new_job] = job
 
             def worker() -> None:
                 for n in order:
@@ -253,17 +415,18 @@ class CoMoveMixin:
                     job["status"] = "done"
                     job["finished_at"] = _utcnow()
 
-            thread = threading.Thread(target=worker, name=f"comove-{job_id}", daemon=True)
+            thread = threading.Thread(target=worker, name=f"comove-{new_job}", daemon=True)
             thread.start()
             thread.join(max(0.0, min(float(wait_seconds or 0), 120.0)))
-            return self.bulk_status(job_id, _tool="comove")
+            return self.bulk_status(new_job, _tool="comove")
         return self._safe("comove", None, run)
 
     def _comove_row(self, name: str, role: str, fresh: bool) -> dict[str, Any]:
         from stealthops.service import _SUBCALL
         token = _SUBCALL.set(True)
         try:
-            pdns = self.dns_history(name, scope="name", rrtype="A,AAAA", rrset_limit=200, fresh=fresh)
+            pdns = self.dns_history(name, scope="name", rrtype="A,AAAA", rrset_limit=COMOVE_RRSET_LIMIT,
+                                    fresh=fresh)
         finally:
             _SUBCALL.reset(token)
         row: dict[str, Any] = {"target": name, "type": "domain", "role": role}
@@ -277,19 +440,42 @@ class CoMoveMixin:
                   if isinstance(r, dict) and r.get("error") and p not in ok}
         if pdns.get("error"):
             errors["passive_dns"] = str(pdns["error"])[:120]
+        for p, r in results.items():   # partial answers: some queries failed (e.g. the A query timed out)
+            if not isinstance(r, dict):
+                continue
+            part = (r.get("partial_errors") or {}).get("error")
+            data = r.get("data") if isinstance(r.get("data"), dict) else {}
+            part = part or next((str(v) for k, v in data.items() if k.endswith("_error") and v), None)
+            if part:
+                errors.setdefault(p, f"partial: {str(part)[:120]}")
         if errors:
             row["errors"] = errors
-        if any("limited to" in str(w) for w in pdns.get("warnings") or []):
-            row["note"] = "passive DNS row limit reached: older addresses may be missing"
-        if not row["arrivals"] and not errors:
+        rows_found = address_rows(results, name)
+        row["address_rows"] = rows_found
+        limit_hit = any("limited to" in str(w) or "maximum of" in str(w) for w in pdns.get("warnings") or [])
+        if not row["arrivals"] and errors:
+            row["status"] = "lookup_failed"
+            row["note"] = "passive DNS failed or answered in part for this name: rerun it (failures are not cached)"
+        elif not row["arrivals"] and rows_found:
+            row["status"] = "not_parsed"
+            row["note"] = (f"{rows_found} A/AAAA rows found but no dated address read from them: a parsing gap, "
+                           "please report it")
+        elif not row["arrivals"]:
+            row["status"] = "no_history"
             row["note"] = "no A/AAAA history (a CNAME-only name moves with its target: compare the targets)"
+        else:
+            row["status"] = "partial" if errors else "ok"
+            if errors:
+                row["note"] = "some passive DNS queries failed: addresses may be missing; rerun this name"
+            elif limit_hit:
+                row["note"] = "passive DNS row limit reached: older addresses may be missing"
         return row
 
 
 def comove_extras(job: dict[str, Any], page: list[dict[str, Any]]) -> dict[str, Any]:
     """bulk_status additions for a comove job."""
     rows = [job["rows"][n] for n in job["order"] if n in job["rows"]]
-    out = analyze(rows, job["window_hours"])
+    out = analyze(rows, job["window_hours"], job.get("min_shared", 2))
     for i, r in enumerate(page):   # the console shows a row's first fields: keep arrivals short there
         arrivals = r.get("arrivals") or []
         page[i] = {"target": r["target"], "role": r.get("role"), "ip_count": r.get("ip_count", 0),
@@ -300,12 +486,39 @@ def comove_extras(job: dict[str, Any], page: list[dict[str, Any]]) -> dict[str, 
     # the console shows scalars only: joined names first
     out["events"] = [{"strength": e["strength"], "ip": e["ip"], "members": members(e["names"]),
                       "spread_hours": e["spread_hours"], **e} for e in out["events"]]
-    out["clusters"] = [{"members": members(c["names"]), **c} for c in out["clusters"]]
+    out["clusters"] = [{"members": members(c["names"]), "name_count": c["name_count"],
+                        "weakest_link": c.get("weakest_link"),
+                        "period": f"{(c.get('first_event') or '')[:10]} .. {(c.get('last_event') or '')[:10]}",
+                        **({"bridges": ", ".join(c["bridge_names"])} if c.get("bridge_names") else {}), **c}
+                       for c in out["clusters"]]
+    pairs = out["pairs"]
+    out["pairs"] = [{"pair": " + ".join(p["names"]), "shared_moves": p["shared_moves"],
+                     "distinct_ips": p["distinct_ips"],
+                     "period": f"{p['first_shared'][:10]} .. {p['last_shared'][:10]}", **p} for p in pairs[:50]]
+    if len(pairs) > 50:
+        out["pairs_total"] = len(pairs)
+    if job["status"] == "done":
+        cells = sensitivity(rows, job["window_hours"])
+        out["sensitivity"] = sensitivity_table(cells)
+        out["sensitivity_cells"] = cells
+        out["sensitivity_note"] = ("same arrivals re-grouped: a cluster that keeps its size as window shrinks and "
+                                   "min_shared grows is stable; controls_joining > 0 means that setting links "
+                                   "unrelated names. Re-run with comove(job_id=..., window_hours=, min_shared=).")
+    rerun = [r["target"] for r in rows if r.get("status") in ("lookup_failed", "partial")]
+    if rerun:
+        out["rerun_names"] = rerun
+        out["rerun_note"] = "passive DNS failed for these names: run them again (failures are not cached)"
+    unparsed = [r["target"] for r in rows if r.get("status") == "not_parsed"]
+    if unparsed:
+        out["not_parsed_names"] = unparsed
     out["shared_ips_apart"] = [{"ip": a["ip"], "members": members(a["names"]),
                                 "not_together": members(a["not_in_any_event"]), **a} for a in out["shared_ips_apart"]]
     if out.get("control_summary"):
         out["control_note"] = out["control_summary"]["note"]
     out["window_hours"] = job["window_hours"]
+    out["min_shared"] = job.get("min_shared", 2)
+    if job.get("reanalysis_of"):
+        out["reanalysis_of"] = job["reanalysis_of"]
     out["method_note"] = METHOD_NOTE
     out["event_counts"] = {"coordinated": sum(1 for e in out["events"] if e["strength"] == "coordinated"),
                            "weak": sum(1 for e in out["events"] if e["strength"] == "weak")}

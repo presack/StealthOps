@@ -212,17 +212,20 @@ def extract(source: str, payload: Any, exclude: Iterable[str] = ()) -> list[dict
                 found.append(_entity(etype, value.lower() if etype == "domain" else value, source, relation,
                                      first_seen=row.get("first_seen"), last_seen=row.get("last_seen")))
     if source == "spur":
-        # VPN entry nodes: where users connect; their traffic exits at the target IP.
+        # entries: where users connect, their traffic exits at the target IP.  exits: the target IP is the
+        # entry server and the traffic leaves the internet at these.
         for t in payload.get("tunnels") or []:
             if not isinstance(t, dict):
                 continue
-            op = str(t.get("operator") or "the VPN").replace("_", " ")
-            for value in t.get("entries") or []:
-                if classify(str(value)) == "ip":
-                    item = _entity("ip", str(value), source, f"entry node of {op} exiting at this IP (Spur)",
-                                   last_seen=payload.get("data_date"))
-                    item["noise"] = "anonymizer_infrastructure"
-                    found.append(item)
+            from stealthops.flags import _spur_name, spur_names
+            op = _spur_name(t.get("operator"), spur_names(payload)) if t.get("operator") else "the VPN"
+            for key, relation in (("entries", f"entry node of {op} exiting at this IP (Spur)"),
+                                  ("exits", f"exit of {op} for users entering at this IP (Spur)")):
+                for value in t.get(key) or []:
+                    if classify(str(value)) == "ip":
+                        item = _entity("ip", str(value), source, relation, last_seen=payload.get("data_date"))
+                        item["noise"] = "anonymizer_infrastructure"
+                        found.append(item)
     if source == "hybridanalysis":
         for row in payload.get("samples") or []:
             if isinstance(row, dict) and _HASH_RE.match(str(row.get("sha256") or "")):

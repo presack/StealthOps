@@ -178,21 +178,23 @@ def flatten_result(target: str, result: dict) -> dict[str, str]:
         else:
             row["GreyNoise"] = _safe(gn.get("classification"))
 
-    # Spur: tunnels exiting here, proxy networks on its devices, infrastructure type
+    # Spur: tunnels at this IP (entry / exit / Tor node), proxy networks seen on it, infrastructure type
     sp = providers.get("spur") or {}
     if sp and not sp.get("error") and not sp.get("unsupported_target_type"):
-        names = {str(x.get("tag") or "").upper(): str(x.get("name") or "")
-                 for x in sp.get("service_profiles") or [] if isinstance(x, dict) and x.get("name")}
+        from stealthops import flags as _flags
+        names = _flags.spur_names(sp)
 
         def _nm(tag: object) -> str:
-            return names.get(str(tag or "").upper()) or str(tag or "").replace("_", " ")
-        bits = [f"{t.get('type') or 'tunnel'}: {_nm(t.get('operator'))}" if t.get("operator") else str(t.get("type"))
+            return _flags._spur_name(tag, names)
+        bits = [_flags.spur_tunnel_text(t, names)
                 for t in sp.get("tunnels") or [] if isinstance(t, dict) and (t.get("type") or t.get("operator"))]
         if sp.get("client_proxies"):
             bits.append("proxy networks: " + ", ".join(_nm(x) for x in sp["client_proxies"]))
+        if not bits:
+            bits.append("no VPN, proxy or Tor seen")
         if sp.get("infrastructure"):
             bits.append(str(sp["infrastructure"]).lower().replace("_", " "))
-        row["Spur"] = _safe("; ".join(dict.fromkeys(bits)) or "nothing seen")
+        row["Spur"] = _safe("; ".join(dict.fromkeys(bits)))
 
     # Shodan (IP: open port count, ASN: total host count)
     shodan = providers.get("shodan") or {}

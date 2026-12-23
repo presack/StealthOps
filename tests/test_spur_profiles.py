@@ -95,7 +95,7 @@ class TestOutputs:
     def test_flags(self, netjail) -> None:  # noqa: ANN001
         from stealthops import flags
         texts = [f["text"] for f in flags.provider_flags("spur", _run(netjail))]
-        assert "anonymous VPN exit (Proton VPN)" in texts
+        assert "anonymous VPN exit (Proton VPN): entered from 1 IP" in texts
         assert "proxy networks seen on this IP: Nexus" in texts
         assert any(t.startswith("Spur risk tags") for t in texts)
 
@@ -103,8 +103,9 @@ class TestOutputs:
         from stealthops import views
         items = views.build("spur", _run(netjail), target=IP)
         labels = {i.get("label") for i in items}
-        assert {"Tunnels", "Service profiles (Spur)", "Services (protocols)", "Data date"} <= labels
-        assert "VPN: Proton VPN" in items[0]["text"]
+        assert {"Entry IPs of Proton VPN", "Service profiles (Spur)", "Services (protocols)", "Data date"} <= labels
+        assert items[0]["text"].startswith("anonymous VPN exit (Proton VPN)")
+        assert "proxy networks seen on it: Nexus" in items[0]["text"]
 
     def test_entry_entities(self, netjail) -> None:  # noqa: ANN001
         from stealthops import entities
@@ -116,7 +117,7 @@ class TestOutputs:
     def test_bulk_column(self, netjail) -> None:  # noqa: ANN001
         from stealthops import bulk
         row = bulk.flatten_result(IP, {"enrichment": {"providers": {"spur": _run(netjail)}}})
-        assert row["Spur"].startswith("VPN: Proton VPN") and "proxy networks: Nexus" in row["Spur"]
+        assert row["Spur"].startswith("anonymous VPN exit (Proton VPN)") and "proxy networks: Nexus" in row["Spur"]
         assert "spur" in bulk.TRIAGE_PRESET_PROVIDERS
 
 
@@ -151,3 +152,47 @@ class TestServiceAndConsole:
         assert parse_pivot_command(["spur", "tag", "PROTON_VPN"]) == ("spur_tag", {"tag": "PROTON_VPN"})
         assert parse_pivot_command(["sr", "tag", "X"]) == ("spur_tag", {"tag": "X"})
         assert isinstance(parse_pivot_command(["spur", "tag"]), str)
+
+
+class TestTunnelRoles:
+    """Shapes seen live 2026-12-23 (values here are synthetic)."""
+
+    def _texts(self, payload: dict) -> list[str]:
+        from stealthops import flags
+        return [f["text"] for f in flags.provider_flags("spur", payload)]
+
+    def test_entry_server_lists_exits(self) -> None:
+        from stealthops import entities, views
+        p = {"ip": IP, "tunnels": [{"type": "VPN", "operator": "MULLVAD_VPN", "anonymous": True,
+                                    "exits": ["198.51.100.9", "198.51.100.10"]}], "data_date": "2026-12-23"}
+        assert self._texts(p) == ["anonymous VPN entry server (Mullvad VPN): traffic leaves at 2 other IPs"]
+        items = views.build("spur", p, target=IP)
+        assert any(i.get("label") == "Exit IPs of Mullvad VPN" for i in items)
+        ents = entities.extract("spur", p, exclude=[IP])
+        assert {e["value"] for e in ents} == {"198.51.100.9", "198.51.100.10"}
+        assert all("exit of Mullvad VPN" in e["relation"] for e in ents)
+
+    def test_tor_relay_or_exit(self) -> None:
+        p = {"ip": IP, "tunnels": [{"type": "PROXY", "operator": "TOR_PROXY", "anonymous": True}]}
+        assert self._texts(p) == ["Tor node (relay or exit: Spur doesn't say which)"]
+
+    def test_non_anonymous_vpn_without_operator(self) -> None:
+        from stealthops import flags, views
+        p = {"ip": IP, "services": ["OPENVPN"], "tunnels": [{"type": "VPN", "anonymous": False}]}
+        fl = flags.provider_flags("spur", p)
+        assert [f["text"] for f in fl] == ["VPN server, not an anonymity service (no VPN provider named)"]
+        assert fl[0]["tone"] is None
+        assert views.build("spur", p)[0]["text"].startswith("VPN server, not an anonymity service")
+
+    def test_operator_without_ip_lists(self) -> None:
+        p = {"ip": IP, "tunnels": [{"type": "VPN", "operator": "NORD_VPN", "anonymous": True}]}
+        assert self._texts(p) == ["anonymous VPN server (Nord VPN)"]
+        p = {"ip": IP, "tunnels": [{"type": "PROXY", "operator": "EXAMPLE_PROXY", "anonymous": True}]}
+        assert self._texts(p) == ["anonymous proxy (Example Proxy)"]
+
+    def test_nothing_seen(self) -> None:
+        from stealthops import bulk, views
+        p = {"ip": IP, "infrastructure": "DATACENTER"}
+        assert views.build("spur", p)[0]["text"] == "No VPN, proxy or Tor seen; datacenter"
+        row = bulk.flatten_result(IP, {"enrichment": {"providers": {"spur": p}}})
+        assert row["Spur"] == "no VPN, proxy or Tor seen; datacenter"

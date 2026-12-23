@@ -124,9 +124,12 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         AWS / Azure / Google Cloud / Oracle / Cloudflare / Fastly range (provider, service, region, prefix)
         and `tor` (from the Tor Project lists: role exit, relay or null; an exit adds a warning first, its
         traffic comes from Tor users); provider `torproject` adds the relay's details; `hybridanalysis` and `triage` list
-        sandbox samples that contacted a domain or IP; `spur` (IPs) profiles who uses the address: VPN /
-        proxy / Tor exit and its operator, residential or callback proxy networks seen on it,
-        VPN entry IPs, client count/types/behaviours, and Spur's profile of each service named. A file hash (MD5/SHA-1/SHA-256) as target
+        sandbox samples that contacted a domain or IP; `spur` (IPs) profiles who uses the address: a VPN or
+        proxy at it with its operator and role (a tunnel listing `entries` = this IP is the exit; listing
+        `exits` = this IP is the entry server and the traffic leaves at those; `anonymous: false` with no
+        operator = a VPN server that is no anonymity service), Tor (Spur doesn't tell relay from exit: use
+        `tor`), residential or callback proxy networks seen on it, client count/types/behaviours, and
+        Spur's profile of each service named. A file hash (MD5/SHA-1/SHA-256) as target
         returns file_lookup's combined file report instead. Providers that don't
         apply or have no key are listed once in `skipped`. Results are cached for 6 hours;
         fresh=true bypasses the cache (spends quota).
@@ -678,21 +681,30 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
                           max_pages=max_pages, wait_seconds=wait_seconds, fresh=fresh)
 
     @server.tool(annotations=passive)
-    async def comove(names: list[str], window_hours: float = 6, controls: list[str] | None = None,
-                     wait_seconds: float = 20.0, fresh: bool = False) -> dict[str, Any]:
+    async def comove(names: list[str] | None = None, window_hours: float = 6, controls: list[str] | None = None,
+                     wait_seconds: float = 20.0, fresh: bool = False, min_shared: int = 2,
+                     job_id: str | None = None) -> dict[str, Any]:
         """Did these names switch to the same new IP at about the same time? Background job (passive;
         poll with bulk_status, events appear when it is done). Per name (2-50, plus up to 20 controls):
         A/AAAA history from dns_history scope=name (DNSDB, else Mnemonic); an arrival = the first time
         passive DNS saw the name on an IP, with the IP it was on before (`from`). event = two or more
         names arriving on one IP within window_hours: strength "coordinated", or "weak" when a control
         arrived in the same window (a hoster-wide move) or the IP is CDN / shared-platform space
-        (why_weak). bulk_status adds events, clusters (names joined by coordinated events),
-        shared_ips_apart (co-hosted but not moved together), control_summary and method_note.
+        (why_weak). bulk_status adds events; pairs (per pair of names: shared_moves, distinct_ips,
+        first/last shared move, span_days, linked); clusters (names joined by pairs sharing at least
+        min_shared coordinated moves, default 2: one shared move no longer chains clusters across years),
+        with first/last event, weakest_link and bridge_names (a name whose removal splits the cluster:
+        check whether its moves with each side fall in different periods); sensitivity (window_hours x
+        min_shared -> clusters, largest, controls_joining = controls that would join a cluster if treated
+        as study names: > 0 means that setting links unrelated names); rerun_names (passive DNS failed:
+        failures are not cached, run them again); shared_ips_apart, control_summary, method_note. Rows
+        carry status ok / partial / lookup_failed / no_history / not_parsed. job_id = re-group a finished
+        job with other window_hours / min_shared (no new queries; returns a new job id).
         Controls = 3-5 names believed unrelated on the same hosting; without them a migration looks
         like coordination. Passive-DNS first-seen is sensor time, not change time: say "first seen
         within N hours", and a missing event proves nothing."""
         return await call(service.comove, names, window_hours=window_hours, controls=controls,
-                          wait_seconds=wait_seconds, fresh=fresh)
+                          wait_seconds=wait_seconds, fresh=fresh, min_shared=min_shared, job_id=job_id)
 
     @server.tool(annotations=passive)
     async def baseline_check(name_pattern: str, asn: str | None = None, n: int = 20, observed: str | None = None,

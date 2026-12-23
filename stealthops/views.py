@@ -27,7 +27,7 @@ HIDDEN: frozenset[str] = frozenset({
     "source", "target_type", "summary", "calls_made", "auth_model", "organization_id_used", "api_mode",
     "api_model", "key_fallback_used", "key_attempts", "key_errors", "result_keys", "pages_fetched",
     "max_results_used", "include_expired", "scope", "rrset_limit", "subdomain_limit", "report_window_days",
-    "category_counts_basis", "transient", "partial", "risk_level", "risk", "cached_at", "fetch_limit_hit",
+    "category_counts_basis", "transient", "partial", "risk_level", "risk", "cached_at", "fetch_limit_hit", "typed_limit_hit", "rrtype_filter",
     "records_returned", "pulse_count_display", "pulse_count", "search_credits_used", "query", "link",
     "search_link",
 })
@@ -499,53 +499,52 @@ def _shodan(p: dict) -> View:
     return v
 
 
-def _spur_label(value: Any) -> str:
-    return str(value or "").replace("_", " ").lower()
+def _spur_label(value: Any, cap: bool = False) -> str:
+    text = str(value or "").replace("_", " ").lower()
+    out = " ".join({"vpn": "VPN", "tor": "Tor", "ai": "AI"}.get(w, w) for w in text.split())
+    return out[:1].upper() + out[1:] if cap else out
 
 
 def _spur(p: dict) -> View:
+    from stealthops import flags
     v = View()
     bits = []
-    names = {str(x.get("tag") or "").upper(): str(x.get("name") or "")
-             for x in p.get("service_profiles") or [] if isinstance(x, dict) and x.get("name")}
-
-    def tunnel(kind: Any, operator: Any) -> str:
-        op = names.get(str(operator or "").upper()) or str(operator or "").replace("_", " ")
-        return f"{kind}: {op}" if kind and op else str(kind or op)
-    for t in p.get("tunnels") or []:
-        if isinstance(t, dict) and (t.get("type") or t.get("operator")):
-            bits.append(tunnel(t.get("type"), t.get("operator")))
-    if not bits and (p.get("tunnel_type") or p.get("tunnel_operator")):
-        bits.append(tunnel(p.get("tunnel_type"), p.get("tunnel_operator")))
+    names = flags.spur_names(p)
+    tunnels = [t for t in p.get("tunnels") or [] if isinstance(t, dict) and (t.get("type") or t.get("operator"))]
+    for t in tunnels:
+        bits.append(flags.spur_tunnel_text(t, names))
+    if not tunnels and (p.get("tunnel_type") or p.get("tunnel_operator")):
+        bits.append(flags.spur_tunnel_text({"type": p.get("tunnel_type"), "operator": p.get("tunnel_operator")},
+                                           names))
     if p.get("client_proxies"):
-        bits.append("proxy networks seen")
+        bits.append("proxy networks seen on it: " + ", ".join(flags._spur_name(x, names)
+                                                                for x in p["client_proxies"]))
+    if not bits:
+        bits.append("No VPN, proxy or Tor seen")
     if p.get("infrastructure"):
         bits.append(_spur_label(p["infrastructure"]))
-    v.headline("; ".join(dict.fromkeys(bits)) or "No anonymization or proxy service seen", _flag_tone("spur", p))
+    v.headline("; ".join(dict.fromkeys(bits)), _flag_tone("spur", p))
     v.fact("Network", asn_text(p.get("as_number"), p.get("as_organization")))
     v.fact("WHOIS organization", p.get("whois_organization"))
     v.fact("Location", ", ".join(str(x) for x in (p.get("location_city"), p.get("location_state"),
                                                    p.get("location_country")) if x))
-    v.values("Spur risk tags", p.get("risks"))
+    v.values("Spur risk tags", [_spur_label(r) for r in p.get("risks") or []])
     v.values("Services (protocols)", p.get("services"))
-    rows = []
-    for t in p.get("tunnels") or []:
-        if isinstance(t, dict):
-            entries = t.get("entries") or []
-            more = t.get("entries_total", len(entries)) - len(entries)
-            rows.append({"type": t.get("type"), "operator": names.get(str(t.get("operator") or "").upper())
-                         or t.get("operator"), "anonymous": t.get("anonymous"),
-                         "entries": ", ".join(entries[:5]) + (f" (+{len(entries) - 5 + more} more)"
-                                                              if len(entries) > 5 or more else "")})
-    if any(r.get("entries") for r in rows):
-        v.table("Tunnels", rows, [("type", "Type"), ("operator", "Operator"), ("anonymous", "Anonymous"),
-                                  ("entries", "Entry IPs")])
-        v.note("Entry IPs", "Where users connect to the VPN; their traffic leaves the internet at this IP.")
+    for t in tunnels:
+        op = flags._spur_name(t.get("operator"), names) if t.get("operator") else "the VPN"
+        if t.get("entries"):
+            v.values(f"Entry IPs of {op}", t["entries"], t.get("entries_total"))
+            v.note("Entry IPs", "Where users connect; their traffic leaves the internet at this IP, so this IP "
+                                "is what logs show.")
+        if t.get("exits"):
+            v.values(f"Exit IPs of {op}", t["exits"], t.get("exits_total"))
+            v.note("Exit IPs", "Users connect to this IP; their traffic leaves the internet at the exit IPs, "
+                               "so logs show those, not this one.")
     v.fact("Clients seen", p.get("client_count"))
     v.fact("Client countries", p.get("client_countries"))
-    v.values("Client types", p.get("client_types"))
-    v.values("Client behaviours", p.get("client_behaviors"))
-    v.values("Proxy networks seen on this IP", p.get("client_proxies"))
+    v.values("Client types", [_spur_label(x) for x in p.get("client_types") or []])
+    v.values("Client behaviours", [_spur_label(b, cap=True) for b in p.get("client_behaviors") or []])
+    v.values("Proxy networks seen on this IP", [flags._spur_name(x, names) for x in p.get("client_proxies") or []])
     conc = p.get("client_concentration") if isinstance(p.get("client_concentration"), dict) else {}
     where = ", ".join(str(conc[k]) for k in ("city", "state", "country") if conc.get(k))
     if where:
@@ -568,8 +567,11 @@ def _spur(p: dict) -> View:
             "ips": x.get("distinctIPs"),
         } for x in profiles], [("name", "Service"), ("seen_as", "Seen as"), ("categories", "Categories"),
                                ("traits", "Traits"), ("ips", "IPs Spur tracks")])
-        v.note("Service profiles", "From Spur's tag metadata; callback proxies run on end-user devices "
-                                   "(often without the owner knowing), so the IP's owner is rarely the actor.")
+        if any(x.get("isCallbackProxy") for x in profiles):
+            v.note("Service profiles", "From Spur's tag metadata; callback proxies run on end-user devices "
+                                       "(often without the owner knowing), so the IP's owner is rarely the actor.")
+        else:
+            v.note("Service profiles", "From Spur's tag metadata.")
     v.fact("Data date", p.get("data_date"))
     if p.get("ip"):
         v.link("Open in Spur", f"https://spur.us/context/{p['ip']}")
@@ -759,6 +761,10 @@ def _dnsdb(p: dict) -> View:
                                f"of {p.get('rrset_limit') or '?'}")
         if p.get("fetch_limit_hit"):
             v.note("Coverage", f"DNSDB returned its row limit ({fmt_count(p['fetch_limit_hit'])}); older rows exist")
+        hit = p.get("typed_limit_hit") if isinstance(p.get("typed_limit_hit"), dict) else None
+        if hit:
+            v.note("Coverage", f"The {', '.join(hit.get('types') or [])} query returned DNSDB's row limit "
+                               f"({fmt_count(hit.get('limit'))}); older rows of that type exist")
         types = sorted({str(r.get("rrtype") or "").upper() for r in sub_rows if isinstance(r, dict)} - {""})
         sub_label = "Record history of names under it" + (f" ({', '.join(types)})" if types else "")
         v.table(sub_label, _pdns_rows(sub_rows), _PDNS_COLS)
