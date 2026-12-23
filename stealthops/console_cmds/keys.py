@@ -8,7 +8,7 @@ from __future__ import annotations
 import functools
 from typing import Any
 
-from stealthops.console_parse import _HANDLED, shodan_account_line, vt_account_line
+from stealthops.console_parse import _HANDLED, shodan_account_line, spur_account_line, vt_account_line
 
 
 def _report_keystore_errors(handler):  # noqa: ANN001, ANN201
@@ -127,8 +127,18 @@ class KeyCommandsMixin:
                                            budget.usage("virustotal").get("day", 0))
             except Exception:
                 _vt_line = None
+        _spur_line = None
+        if self.enrichment_manager._keys.get("spur"):
+            try:  # free /status read (cached 10 min)
+                _spur_line = spur_account_line(self._service().spur_accounts())
+            except Exception:
+                _spur_line = None
         for line in self.enrichment_manager.format_provider_status_lines(use_color=self.use_color, key_data=_key_data):
             print(line)
+        if _spur_line:
+            print(_spur_line)
+            if not (_vt_line or _shodan_line):
+                print("")
         if _vt_line:
             print(_vt_line)
             if not _shodan_line:

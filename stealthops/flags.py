@@ -136,9 +136,31 @@ def _otx(p: dict) -> list[Flag]:
     return out
 
 
+def _spur_name(tag: Any, profiles: dict[str, str]) -> str:
+    tag = str(tag or "")
+    return profiles.get(tag.upper()) or tag.replace("_", " ").title()
+
+
 def _spur(p: dict) -> list[Flag]:
+    """Spur's own classification: tunnels at this IP, proxy networks its clients use, risk tags."""
+    names = {str(x.get("tag") or "").upper(): str(x.get("name") or "")
+             for x in p.get("service_profiles") or [] if isinstance(x, dict) and x.get("name")}
+    out = []
+    for t in p.get("tunnels") or []:
+        if not isinstance(t, dict) or not (t.get("type") or t.get("operator")):
+            continue
+        kind = str(t.get("type") or "tunnel").upper()
+        kind = {"VPN": "VPN", "TOR": "Tor", "PROXY": "proxy"}.get(kind, kind.lower())
+        op = f" ({_spur_name(t.get('operator'), names)})" if t.get("operator") else ""
+        anon = "anonymous " if t.get("anonymous") else ""
+        out.append(_flag("spur", f"{anon}{kind} exit{op}", "warn"))
+    proxies = [_spur_name(x, names) for x in p.get("client_proxies") or []]
+    if proxies:
+        out.append(_flag("spur", "proxy networks seen on this IP: " + ", ".join(proxies), "warn"))
     risks = [str(r).replace("_", " ").lower() for r in p.get("risks") or []]
-    return [_flag("spur", "Spur risk tags: " + ", ".join(risks), "warn")] if risks else []
+    if risks:
+        out.append(_flag("spur", "Spur risk tags: " + ", ".join(risks), "warn"))
+    return out
 
 
 def _shodan(p: dict) -> list[Flag]:

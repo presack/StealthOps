@@ -271,4 +271,4 @@ class TestProviderFlags:
         row = bulk.flatten_result(IP, {"address": {"query": IP}, "enrichment": {"providers": {
             "virustotal": {"last_analysis_stats": {"malicious": 2, "harmless": 8}}}}})
         assert row["Provider Flags"] == "virustotal: 2 malicious of 10 engines" and "AbuseIPDB Risk" not in row
-        assert len(bulk.TRIAGE_COLUMNS) == 28
+        assert len(bulk.TRIAGE_COLUMNS) == 29

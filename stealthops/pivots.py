@@ -59,6 +59,23 @@ SHARED_MX: dict[str, str] = {
     "one.com": "one.com Mail", "ovh.net": "OVH Mail",
 }
 
+# CNAME targets that a platform gives EVERY customer (its shared entry host).  A per-customer
+# target (<distribution>.cloudfront.net, <app>.azurewebsites.net, <user>.github.io,
+# <site>.netlify.app) is a good pivot and is NOT listed.
+SHARED_CNAME_HOSTS: dict[str, str] = {
+    "shops.myshopify.com": "Shopify", "ghs.googlehosted.com": "Google Sites / Blogger",
+    "ghs.google.com": "Google Sites / Blogger", "cname.vercel-dns.com": "Vercel",
+    "apex-loadbalancer.netlify.com": "Netlify", "domains.tumblr.com": "Tumblr",
+    "proxy-ssl.webflow.com": "Webflow", "proxy.webflow.com": "Webflow",
+    "readthedocs.io": "Read the Docs", "hosting.gitbook.io": "GitBook",
+    "custom.bigcommerce.com": "BigCommerce", "ext-cust.squarespace.com": "Squarespace",
+    "ext-sq.squarespace.com": "Squarespace", "cname.wordpress.com": "WordPress.com",
+}
+SHARED_CNAME_SUFFIXES: dict[str, str] = {
+    "wixdns.net": "Wix", "squarespace.com": "Squarespace", "unbouncepages.com": "Unbounce",
+    "hubspot.net": "HubSpot", "zendesk.com": "Zendesk",
+}
+
 # Privacy services.  Per-domain addresses can only find the domain you started
 # from; shared org names match millions of unrelated domains.
 _PER_DOMAIN_EMAIL = (
@@ -100,6 +117,10 @@ def shared_host_warning(kind: str, host: str) -> str | None:
     if kind == "mx":
         label = _suffix_match(host, SHARED_MX)
         return f"{label} mail host: shared by huge numbers of unrelated domains; results are noise" if label else None
+    if kind == "cname":
+        label = SHARED_CNAME_HOSTS.get(host) or _suffix_match(host, SHARED_CNAME_SUFFIXES)
+        return (f"{label} entry host: every customer of the platform points here; results are noise"
+                if label else None)
     return None
 
 
@@ -107,7 +128,9 @@ def shared_host_is_noise(kind: str, hosts: list[str]) -> bool:
     """True when reverse results on these hosts are noise, not just weak: any registrar-default /
     big-provider host, or a single Cloudflare / Route 53 name (a Cloudflare pair is only weak)."""
     hosts = [str(h or "").strip().rstrip(".").lower() for h in hosts]
-    table = SHARED_NS if kind == "ns" else SHARED_MX if kind == "mx" else ()
+    if kind == "cname":
+        return any(shared_host_warning("cname", h) for h in hosts)
+    table = SHARED_NS if kind == "ns" else SHARED_MX if kind == "mx" else {}
     if any(_suffix_match(h, table) for h in hosts):
         return True
     return kind == "ns" and len(hosts) == 1 and bool(_CLOUDFLARE_RE.match(hosts[0]) or _AWSDNS_RE.match(hosts[0]))

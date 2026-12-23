@@ -31,7 +31,7 @@ class PivotToolsMixin:
     # ------------------------------------------------------------ pivots
 
     _PIVOT_SOURCES = {"ns": ("dnsdb", "viewdns", "securitytrails"), "mx": ("dnsdb", "viewdns", "securitytrails"),
-                      "whois": ("viewdns", "securitytrails"), "txt": ("dnsdb", "securitytrails")}
+                      "whois": ("viewdns", "securitytrails"), "txt": ("dnsdb", "securitytrails"), "cname": ("dnsdb",)}
 
     def _pivot_sources(self, kind: str, sources: list[str] | str | None,
                        warnings: list[str]) -> tuple[list[str], list[dict[str, Any]]]:
@@ -137,11 +137,11 @@ class PivotToolsMixin:
                        max_results: int = 2000, defang: bool = False, fresh: bool = False,
                        first_seen_after: str | None = None,
                        _tool: str = "reverse_lookup") -> dict[str, Any]:
-        """Domains sharing a nameserver (or NS pair/set), MX host, or registrant value."""
+        """Domains sharing a nameserver (or NS pair/set), MX host, CNAME target or registrant value."""
         def run() -> dict[str, Any]:
             k = str(kind or "").strip().lower()
-            if k not in ("ns", "mx", "whois"):
-                return self._envelope(_tool, str(query), error="kind must be 'ns', 'mx' or 'whois'")
+            if k not in ("ns", "mx", "cname", "whois"):
+                return self._envelope(_tool, str(query), error="kind must be 'ns', 'mx', 'cname' or 'whois'")
             self._refresh_keys()
             warnings: list[str] = []
             try:
@@ -159,6 +159,8 @@ class PivotToolsMixin:
                 values = pivots.split_hosts(refang(query) if isinstance(query, str) else [refang(str(q)) for q in query])
                 if not values or len(values) > 4:
                     return self._envelope(_tool, str(query), error="give 1-4 host names (an NS pair or set)")
+                if k == "cname" and len(values) > 1:
+                    return self._envelope(_tool, str(query), error="give one CNAME target host")
                 for host in values:
                     if ent.classify(host) != "domain":
                         return self._envelope(_tool, host, error=f"not a host name: {host}")
@@ -225,6 +227,7 @@ class PivotToolsMixin:
             intersect = len(values) > 1
             relation = {"ns": "shares nameserver" + ("s " if intersect else " ") + label,
                         "mx": "shares MX host" + ("s " if intersect else " ") + label,
+                        "cname": f"CNAME to {label}",
                         "whois": f"same registrant value: {label}"}[k]
             extra: dict[str, Any] = {"kind": k, "values": values, "strategy": strategy,
                                      "complete": not limit_hits}
@@ -233,7 +236,11 @@ class PivotToolsMixin:
                                 "bound and real matches can be missing. This pair is too busy for a plain "
                                 "intersection: pass first_seen_after=<date> (domains first delegated after it) or a "
                                 "narrower seen_after.")
-            if k in ("ns", "mx") and pivots.shared_host_is_noise(k, values):
+            if k == "cname":
+                warnings.append("names whose CNAME pointed at this host (DNSDB sensors' first/last seen, not the "
+                                "change date); a per-customer target links its customers, a platform's shared "
+                                "entry host does not")
+            if k in ("ns", "mx", "cname") and pivots.shared_host_is_noise(k, values):
                 extra["_shared_noise"] = "results of a reverse lookup on a shared provider host (see warnings)"
             if intersect:
                 extra["intersection"] = True
@@ -248,15 +255,15 @@ class PivotToolsMixin:
                       variants: bool = True, max_results: int = 2000, defang: bool = False,
                       fresh: bool = False) -> dict[str, Any]:
         """Domains whose DNS records carry a value: a TXT token (exact, case-sensitive, plus
-        case/containing variants), or an NS / MX host (same as reverse_lookup)."""
+        case/containing variants), or an NS / MX / CNAME target host (same as reverse_lookup)."""
         def run() -> dict[str, Any]:
             t = str(rtype or "").strip().lower()
-            if t in ("ns", "mx"):
+            if t in ("ns", "mx", "cname"):
                 return self.reverse_lookup(t, value, limit=limit, offset=offset, sources=sources,
                                            seen_after=seen_after, max_results=max_results, defang=defang,
                                            fresh=fresh, _tool="record_search")
             if t != "txt":
-                return self._envelope("record_search", value, error="type must be 'txt', 'ns' or 'mx'")
+                return self._envelope("record_search", value, error="type must be 'txt', 'ns', 'mx' or 'cname'")
             self._refresh_keys()
             from stealthops.enrichment.providers import dnsdb
             clean = str(value or "").strip().strip('"')

@@ -591,10 +591,10 @@ def _params(limit: int, time_last_after: int | None, time_first_after: int | Non
 
 def value_search(kind: str, value: str, key: str, limit: int = 1000,
                  time_last_after: int | None = None, time_first_after: int | None = None) -> dict[str, Any]:
-    """Names whose NS / MX points at a host, or whose TXT equals a value exactly (case-sensitive)."""
+    """Names whose NS / MX / CNAME points at a host, or whose TXT equals a value exactly (case-sensitive)."""
     kind = kind.lower()
     clean = str(value or "").strip()
-    if kind in ("ns", "mx"):
+    if kind in ("ns", "mx", "cname"):
         clean = clean.rstrip(".").lower()
         path = f"lookup/rdata/name/{quote(clean, safe='.-_')}/{kind.upper()}"
     elif kind == "txt":

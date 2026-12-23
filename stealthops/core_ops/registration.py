@@ -279,13 +279,17 @@ class RegistrationMixin:
 
     @classmethod
     def _build_domain_whois_record(cls, data: dict[str, Any], domain_fallback: str) -> str:
+        from stealthops import whois_history as wh
         raw_whois = str(data.get("raw_whois", "") or "")
+        tci = wh.parse_tci(raw_whois)
         domain_name = cls._first_non_empty(data, ["domain_name", "domain"]) or domain_fallback
         if not domain_name:
             domain_name = cls._raw_first_value(raw_whois, ["Domain Name"]) or domain_fallback
         name_servers = cls._list_non_empty(data, ["name_servers"])
         if not name_servers:
             name_servers = cls._raw_name_servers(raw_whois)
+        if tci:  # TCI glue after the host: "ns1.x.ru. 192.0.2.1, 2001:db8::1"
+            name_servers = list(dict.fromkeys(h for h in (wh.tci_ns_host(n) for n in name_servers) if h))
         creation = cls._format_whois_date(data.get("creation_date"))
         if not creation:
             creation = cls._format_whois_date(
@@ -311,8 +315,18 @@ class RegistrationMixin:
         if registrar:
             lines.append(f"{'Registrar:':<12} {registrar}")
         lines.append("")
+        tci_reg = wh.tci_registrant(tci) if tci else None
+        if tci_reg:
+            # .ru/.su/.рф: RDAP has no registrant; the TCI registry's own WHOIS names one.
+            lines.append("Registrant:  [source: TCI registry WHOIS]")
+            for key in ("organization", "name", "taxpayer_id"):
+                if tci_reg.get(key):
+                    lines.append(f"\t{tci_reg[key]}" + (" (taxpayer ID)" if key == "taxpayer_id" else ""))
+            if tci_reg.get("registry_default"):
+                lines.append(f"\t[{wh.PRIVATE_PERSON_NOTE}]")
+            lines.append("")
         lines.extend(
-            cls._build_contact_block(
+            [] if tci_reg else cls._build_contact_block(
                 data,
                 "Registrant",
                 ["registrant_", ""],
@@ -359,6 +373,15 @@ class RegistrationMixin:
             lines.append(f"{'Domain record last updated:':<28} {updated}")
         if expiration:
             lines.append(f"{'Domain expires:':<28} {expiration}")
+        if tci:
+            if tci.get("state"):
+                lines.append(f"{'Registry state:':<28} {', '.join(tci['state'])}")
+            if tci.get("paid_till") and not expiration:
+                lines.append(f"{'Paid till:':<28} {tci['paid_till']}")
+            if tci.get("free_date"):
+                lines.append(f"{'Free date (released):':<28} {tci['free_date']}")
+            if tci.get("admin_contact"):
+                lines.append(f"{'Admin contact:':<28} {tci['admin_contact']}")
 
         return "\n".join(lines).strip()
 
@@ -555,6 +578,14 @@ class RegistrationMixin:
                 normalized["status"] = sorted(set(compact))
         if raw_chunks:
             normalized["raw_whois"] = "\n\n".join(raw_chunks)
+        from stealthops import whois_history as wh
+        tci = wh.parse_tci(normalized.get("raw_whois"))
+        if tci:
+            # .ru/.su/.рф: name servers carry glue IPs; state is one comma list
+            if tci.get("name_servers"):
+                normalized["name_servers"] = tci["name_servers"]
+            if tci.get("state"):
+                normalized["status"] = tci["state"]
         normalized["domain_whois_record"] = self._build_domain_whois_record(normalized, whois_domain)
         normalized["domain"] = whois_domain
 

@@ -499,30 +499,78 @@ def _shodan(p: dict) -> View:
     return v
 
 
+def _spur_label(value: Any) -> str:
+    return str(value or "").replace("_", " ").lower()
+
+
 def _spur(p: dict) -> View:
     v = View()
     bits = []
+    names = {str(x.get("tag") or "").upper(): str(x.get("name") or "")
+             for x in p.get("service_profiles") or [] if isinstance(x, dict) and x.get("name")}
 
     def tunnel(kind: Any, operator: Any) -> str:
-        op = str(operator or "").replace("_", " ")
+        op = names.get(str(operator or "").upper()) or str(operator or "").replace("_", " ")
         return f"{kind}: {op}" if kind and op else str(kind or op)
     for t in p.get("tunnels") or []:
         if isinstance(t, dict) and (t.get("type") or t.get("operator")):
             bits.append(tunnel(t.get("type"), t.get("operator")))
     if not bits and (p.get("tunnel_type") or p.get("tunnel_operator")):
         bits.append(tunnel(p.get("tunnel_type"), p.get("tunnel_operator")))
+    if p.get("client_proxies"):
+        bits.append("proxy networks seen")
     if p.get("infrastructure"):
-        bits.append(str(p["infrastructure"]).lower().replace("_", " "))
+        bits.append(_spur_label(p["infrastructure"]))
     v.headline("; ".join(dict.fromkeys(bits)) or "No anonymization or proxy service seen", _flag_tone("spur", p))
     v.fact("Network", asn_text(p.get("as_number"), p.get("as_organization")))
     v.fact("WHOIS organization", p.get("whois_organization"))
     v.fact("Location", ", ".join(str(x) for x in (p.get("location_city"), p.get("location_state"),
                                                    p.get("location_country")) if x))
     v.values("Spur risk tags", p.get("risks"))
+    v.values("Services (protocols)", p.get("services"))
+    rows = []
+    for t in p.get("tunnels") or []:
+        if isinstance(t, dict):
+            entries = t.get("entries") or []
+            more = t.get("entries_total", len(entries)) - len(entries)
+            rows.append({"type": t.get("type"), "operator": names.get(str(t.get("operator") or "").upper())
+                         or t.get("operator"), "anonymous": t.get("anonymous"),
+                         "entries": ", ".join(entries[:5]) + (f" (+{len(entries) - 5 + more} more)"
+                                                              if len(entries) > 5 or more else "")})
+    if any(r.get("entries") for r in rows):
+        v.table("Tunnels", rows, [("type", "Type"), ("operator", "Operator"), ("anonymous", "Anonymous"),
+                                  ("entries", "Entry IPs")])
+        v.note("Entry IPs", "Where users connect to the VPN; their traffic leaves the internet at this IP.")
     v.fact("Clients seen", p.get("client_count"))
+    v.fact("Client countries", p.get("client_countries"))
     v.values("Client types", p.get("client_types"))
     v.values("Client behaviours", p.get("client_behaviors"))
-    v.values("Client proxies", p.get("client_proxies"))
+    v.values("Proxy networks seen on this IP", p.get("client_proxies"))
+    conc = p.get("client_concentration") if isinstance(p.get("client_concentration"), dict) else {}
+    where = ", ".join(str(conc[k]) for k in ("city", "state", "country") if conc.get(k))
+    if where:
+        v.fact("Clients concentrated in", where + (f" (density {conc['density']})"
+                                                   if conc.get("density") is not None else ""))
+    v.fact("Client spread", p.get("client_spread"))
+    profiles = [x for x in p.get("service_profiles") or [] if isinstance(x, dict)]
+    if profiles:
+        v.table("Service profiles (Spur)", [{
+            "name": x.get("name") or x.get("tag"),
+            "seen_as": x.get("seen_as"),
+            "categories": ", ".join(_spur_label(c) for c in x.get("categories") or []),
+            "traits": ", ".join(t for t, on in (("anonymous", x.get("isAnonymous")),
+                                                 ("callback proxy", x.get("isCallbackProxy")),
+                                                 ("no-log", x.get("isNoLog")),
+                                                 ("enterprise", x.get("isEnterprise")),
+                                                 ("inactive", x.get("isInactive")),
+                                                 ("free tier", x.get("allowsFreeAccess")),
+                                                 ("crypto payment", x.get("allowsCrypto"))) if on),
+            "ips": x.get("distinctIPs"),
+        } for x in profiles], [("name", "Service"), ("seen_as", "Seen as"), ("categories", "Categories"),
+                               ("traits", "Traits"), ("ips", "IPs Spur tracks")])
+        v.note("Service profiles", "From Spur's tag metadata; callback proxies run on end-user devices "
+                                   "(often without the owner knowing), so the IP's owner is rarely the actor.")
+    v.fact("Data date", p.get("data_date"))
     if p.get("ip"):
         v.link("Open in Spur", f"https://spur.us/context/{p['ip']}")
     return v
@@ -650,8 +698,30 @@ def _dnsdumpster(p: dict) -> View:
     return v
 
 
-_PDNS_COLS = [("rrname", "Name"), ("rrtype", "Type"), ("rdata_text", "Value"), ("count", "Times seen"),
-              ("first_seen", "First seen"), ("last_seen", "Last seen")]
+_PDNS_COLS = [("rrname", "Name"), ("rrtype", "Type"), ("rdata_text", "Value"), ("hosting", "Hosting"),
+              ("count", "Times seen"), ("first_seen", "First seen"), ("last_seen", "Last seen"),
+              ("bailiwick", "Answered by zone")]
+_PDNS_SCOPES = {"name": "this name's own records", "subdomains": "names under it",
+                "both": "this name's own records and names under it"}
+
+
+def _pdns_rows(rows: Any) -> list[dict]:
+    """Rows with a Hosting cell for A/AAAA values in CDN or shared-platform space."""
+    out = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        row = dict(row)
+        if str(row.get("rrtype") or "").upper() in ("A", "AAAA") and not row.get("hosting"):
+            try:
+                from stealthops import noise
+                tags = list(dict.fromkeys(t for t in (noise.cdn_for_ip(str(v)) for v in row.get("rdata") or []) if t))
+            except Exception:
+                tags = []
+            if tags:
+                row["hosting"] = "; ".join(re.sub(r"\s*\((?:published ranges?|by AS number)\)", "", t) for t in tags)
+        out.append(row)
+    return out
 
 
 def _dnsdb(p: dict) -> View:
@@ -662,17 +732,49 @@ def _dnsdb(p: dict) -> View:
         if not p.get("rdata_records"):
             v.values("Names", p.get("rrnames"))
     else:
-        head = plural(p.get("rrset_count") or 0, "record set")
+        name = str(p.get("domain") or p.get("_target") or "")
+        scope = str(p.get("scope") or "both")
+        head = plural(p.get("rrset_count") or 0, "record set") if scope != "subdomains" else ""
+        sub_rows = p.get("subdomain_rrsets") if isinstance(p.get("subdomain_rrsets"), list) else []
         if p.get("subdomain_count") is not None:
-            head += f", {plural(p.get('subdomain_count') or 0, 'subdomain')}"
+            names = p.get("subdomain_count") or 0
+            part = f"{plural(names, 'name')} under it"
+            if sub_rows:
+                part += f" ({plural(len(sub_rows), 'history row')})"
+            head = f"{head}, {part}" if head else part
         v.headline(head)
-        v.table("Record history", p.get("rrsets"), _PDNS_COLS)
-        v.table("Subdomain address history", p.get("subdomain_rrsets"), _PDNS_COLS)
-        v.values("Subdomains", p.get("subdomains"))
-    if p.get("rrset_limit_hit") or p.get("rrsets_not_returned"):
-        v.note("Coverage", f"{fmt_count(p.get('rrsets_not_returned') or 0)} more record sets past the limit")
-    if p.get("subdomain_limit_hit"):
-        v.note("Coverage", "Subdomain list cut at the limit")
+        v.fact("Scope", f"{_PDNS_SCOPES.get(scope, scope)}" + (f" — queried {name}" if name else ""))
+        try:
+            from stealthops import psl
+            info = psl.analyze(name) if name else None
+            apex = (info.private_registrable or info.icann_registrable) if info else None
+        except Exception:
+            apex = None
+        if apex and apex != name.lower().rstrip("."):
+            v.note("Apex", f"{name} is a host under {apex}; look up {apex} for the domain's own records and "
+                           "its other subdomains")
+        v.table(f"Records of {name}" if name else "Record history", _pdns_rows(p.get("rrsets")), _PDNS_COLS)
+        if p.get("rrset_limit_hit") or p.get("rrsets_not_returned"):
+            v.note("Coverage", f"{fmt_count(p.get('rrsets_not_returned') or 0)} more record sets past the limit "
+                               f"of {p.get('rrset_limit') or '?'}")
+        if p.get("fetch_limit_hit"):
+            v.note("Coverage", f"DNSDB returned its row limit ({fmt_count(p['fetch_limit_hit'])}); older rows exist")
+        types = sorted({str(r.get("rrtype") or "").upper() for r in sub_rows if isinstance(r, dict)} - {""})
+        sub_label = "Record history of names under it" + (f" ({', '.join(types)})" if types else "")
+        v.table(sub_label, _pdns_rows(sub_rows), _PDNS_COLS)
+        v.values("Names under it", p.get("subdomains"), total=p.get("subdomain_count"))
+        if p.get("subdomain_limit_hit"):
+            v.note("Coverage", f"DNSDB's row limit for names under it ({p.get('subdomain_limit') or '?'} per "
+                               "query) was reached: more exist")
+        elif p.get("subdomain_limit"):
+            v.note("Coverage", f"complete for names under it (under the {p['subdomain_limit']}-row limit)")
+        if any(r.get("hosting") for r in _pdns_rows((p.get("rrsets") or []) + sub_rows)):
+            v.note("Hosting", "values in CDN or shared-platform space: other names on the same IP are "
+                              "co-hosted customers, not a link")
+        if any(isinstance(r, dict) and r.get("bailiwick") for r in (p.get("rrsets") or []) + sub_rows):
+            v.note("Answered by zone", "the zone that served the answer (DNSDB's bailiwick): the same NS set "
+                                       "can appear twice, once from the parent zone's delegation and once "
+                                       "from the zone itself")
     v.note("Note", p.get("folded_note"))
     return v
 

@@ -106,10 +106,12 @@ from stealthops.service.vt_tools import VirusTotalToolsMixin
 from stealthops.service.active_tools import ActiveToolsMixin
 from stealthops.service.archive_tools import ArchiveToolsMixin
 from stealthops.service.otx_tools import OtxToolsMixin
+from stealthops.service.spur_tools import SpurToolsMixin
 from stealthops.service.abuse_tools import AbuseToolsMixin
 from stealthops.service.file_tools import FileToolsMixin, SampleToolsMixin
 from stealthops.service.vt_sweep_tools import VtSweepMixin
 from stealthops.service.batch_tools import RegistrationBatchMixin
+from stealthops.service.comove_tools import CoMoveMixin
 from stealthops.service.vt_search_tools import VtSearchMixin
 from stealthops.service.whois_history_tools import WhoisHistoryMixin
 
@@ -179,11 +181,13 @@ class StealthService(
     ActiveToolsMixin,
     ArchiveToolsMixin,
     OtxToolsMixin,
+    SpurToolsMixin,
     AbuseToolsMixin,
     FileToolsMixin,
     SampleToolsMixin,
     VtSweepMixin,
     RegistrationBatchMixin,
+    CoMoveMixin,
     VtSearchMixin,
     WhoisHistoryMixin,
     ShodanScanMixin,
@@ -453,6 +457,20 @@ class StealthService(
 
     # ------------------------------------------------------------- providers
 
+    def spur_accounts(self) -> list[dict[str, Any]]:
+        """Spur keys: free /status read per key (balance, tier), cached 10 min."""
+        from stealthops.enrichment.providers import spur
+        import hashlib
+        out = []
+        for i, key in enumerate(self.manager._keys.get("spur", [])):
+            ck = hashlib.sha256(key.encode()).hexdigest()
+            hit = cache.get(ck, "spur:status", ttl=600)
+            info = hit[0] if hit else spur.status(key)
+            if not hit and not info.get("error"):
+                cache.put(ck, "spur:status", info)
+            out.append({"index": i, **info})
+        return out
+
     def list_providers(self) -> dict[str, Any]:
         def run() -> dict[str, Any]:
             self._refresh_keys()
@@ -518,6 +536,8 @@ class StealthService(
                 self._shodan_scan_budget_sync(accounts)
                 providers["shodan"]["scan_budget"] = budget.snapshot("shodan_scan")
                 providers["shodan"]["scans_enabled"] = self.allow_scans
+            if self.manager._keys.get("spur"):
+                providers["spur"]["accounts"] = self.spur_accounts()
             core = {name: cls for name, cls in COLLECTOR_TRAFFIC_CLASSES.items()}
             from stealthops import versioncheck
             versions, version_warnings = versioncheck.status()

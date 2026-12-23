@@ -147,7 +147,10 @@ def normalize_registration(record: dict[str, Any]) -> tuple[dict[str, Any], list
         if token and token.lower() != "none" and token not in status:
             status.append(token)
 
-    name_servers = sorted({str(ns).strip().rstrip(".").lower() for ns in _as_list(record.get("name_servers")) if str(ns).strip()})
+    from stealthops import whois_history as wh
+    tci = wh.parse_tci(raw)
+    # TCI (.ru/.su/.рф) name servers carry glue: "ns1.x.ru. 192.0.2.1, 2001:db8::1" -> host only
+    name_servers = sorted({h for h in (wh.tci_ns_host(ns) for ns in _as_list(record.get("name_servers"))) if h})
 
     # Emails from every field (contacts included) and the raw text.
     blob = json.dumps({k: v for k, v in record.items() if k not in ("raw_whois", "domain_whois_record")}, default=str) + "\n" + raw
@@ -163,6 +166,23 @@ def normalize_registration(record: dict[str, Any]) -> tuple[dict[str, Any], list
     registrant = {k: first_str(src) for k, src in (
         ("name", "name"), ("organization", "org"), ("country", "country"), ("state", "state"))}
     registrant = {k: v for k, v in registrant.items() if v}
+    registry_whois = None
+    if tci:
+        # RDAP has no registrant for TCI domains; the registry's own WHOIS text does.
+        tci_reg = wh.tci_registrant(tci)
+        if tci_reg and not (registrant.get("name") or registrant.get("organization")):
+            registrant = {**tci_reg, **{k: v for k, v in registrant.items() if k not in ("name", "organization")}}
+        registry_whois = {"registry": "TCI", **{k: tci[k] for k in ("state", "paid_till", "free_date",
+                                                                    "admin_contact") if tci.get(k)}}
+        if tci.get("admin_contact", "").lower().startswith(("http://", "https://")) \
+                and tci["admin_contact"] not in contact_forms:
+            contact_forms.append(tci["admin_contact"])
+        if tci.get("state"):  # python-whois keeps "REGISTERED, DELEGATED, VERIFIED" as one string
+            status = list(tci["state"])
+        if not name_servers and tci.get("name_servers"):
+            name_servers = sorted(set(tci["name_servers"]))
+        if not dates.get("expiration_date") and tci.get("paid_till"):
+            dates["expiration_date"] = _iso_dates(tci["paid_till"])[0] if _iso_dates(tci["paid_till"]) else None
 
     out: dict[str, Any] = {
         "domain": record.get("domain"),
@@ -180,6 +200,7 @@ def normalize_registration(record: dict[str, Any]) -> tuple[dict[str, Any], list
         "redacted_for_privacy": redacted,
         "registrant": registrant or None,
         "contacts": record.get("contacts") or None,
+        **({"registry_whois": registry_whois} if registry_whois else {}),
         "source": "rdap" if "via RDAP" in str(record.get("whois_warning", "")) else "whois+rdap",
         "raw_whois": raw[:_RAW_LIMIT] + ("\n[truncated]" if len(raw) > _RAW_LIMIT else "") if raw else None,
     }

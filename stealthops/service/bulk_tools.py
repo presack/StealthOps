@@ -327,6 +327,19 @@ class BulkToolsMixin:
             if kind_extra.get("no_name_servers"):
                 warnings.append(f"{len(kind_extra['no_name_servers'])} domain(s) have no NS pair from any source "
                                 "(no_name_servers): graded none")
+        if job.get("kind") == "comove":
+            from stealthops.service.comove_tools import comove_extras
+            page = [dict(r) for r in page]
+            with job["lock"]:
+                kind_extra = comove_extras(job, page) if done else {"note": "events appear when the job is done"}
+            counts = kind_extra.get("event_counts") or {}
+            if counts.get("coordinated"):
+                warnings.append(f"{counts['coordinated']} coordinated move(s) (events): names first seen on the same "
+                                f"new IP within {kind_extra['window_hours']} h with no control alongside; a lead, "
+                                "read method_note before calling it one account")
+            if counts.get("weak"):
+                warnings.append(f"{counts['weak']} weak event(s): controls moved too, or the IP is CDN / shared-"
+                                "platform space (why_weak)")
         if job.get("kind") == "whois_history":
             from stealthops.service.whois_history_tools import PIVOT_NOTE, bulk_extras
             page = [dict(r) for r in page]

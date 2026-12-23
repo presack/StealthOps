@@ -35,6 +35,7 @@ TRIAGE_COLUMNS = [
     "AbuseIPDB Score",
     "AbuseIPDB Categories",
     "GreyNoise",
+    "Spur",
     "Shodan",
     "OTX Pulses",
     "IPv4 Prefixes",
@@ -44,7 +45,7 @@ TRIAGE_COLUMNS = [
 ]
 
 # Pre-checked provider set on the web UI triage form
-TRIAGE_PRESET_PROVIDERS = {"virustotal", "abuseipdb", "greynoise", "otx", "ipinfo"}
+TRIAGE_PRESET_PROVIDERS = {"virustotal", "abuseipdb", "greynoise", "otx", "ipinfo", "spur"}
 
 
 def _safe(value: object) -> str:
@@ -176,6 +177,22 @@ def flatten_result(target: str, result: dict) -> dict[str, str]:
             row["GreyNoise"] = f"{total} hosts" if total is not None else ""
         else:
             row["GreyNoise"] = _safe(gn.get("classification"))
+
+    # Spur: tunnels exiting here, proxy networks on its devices, infrastructure type
+    sp = providers.get("spur") or {}
+    if sp and not sp.get("error") and not sp.get("unsupported_target_type"):
+        names = {str(x.get("tag") or "").upper(): str(x.get("name") or "")
+                 for x in sp.get("service_profiles") or [] if isinstance(x, dict) and x.get("name")}
+
+        def _nm(tag: object) -> str:
+            return names.get(str(tag or "").upper()) or str(tag or "").replace("_", " ")
+        bits = [f"{t.get('type') or 'tunnel'}: {_nm(t.get('operator'))}" if t.get("operator") else str(t.get("type"))
+                for t in sp.get("tunnels") or [] if isinstance(t, dict) and (t.get("type") or t.get("operator"))]
+        if sp.get("client_proxies"):
+            bits.append("proxy networks: " + ", ".join(_nm(x) for x in sp["client_proxies"]))
+        if sp.get("infrastructure"):
+            bits.append(str(sp["infrastructure"]).lower().replace("_", " "))
+        row["Spur"] = _safe("; ".join(dict.fromkeys(bits)) or "nothing seen")
 
     # Shodan (IP: open port count, ASN: total host count)
     shodan = providers.get("shodan") or {}

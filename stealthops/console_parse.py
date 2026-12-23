@@ -13,8 +13,8 @@ from stealthops.utils import refang
 
 
 PIVOT_USAGE = {
-    "reverse": "usage: reverse <ns|mx|whois> <value> [value2 ...] [since=YYYY-MM-DD] [first=YYYY-MM-DD]",
-    "record": "usage: record <txt|ns|mx> <value> [since=YYYY-MM-DD]   (quote TXT values with spaces)",
+    "reverse": "usage: reverse <ns|mx|cname|whois> <value> [value2 ...] [since=YYYY-MM-DD] [first=YYYY-MM-DD]",
+    "record": "usage: record <txt|ns|mx|cname> <value> [since=YYYY-MM-DD]   (quote TXT values with spaces)",
     "ct": "usage: ct <domain> [expired]",
     "mailauth": "usage: mailauth <domain> [dkim=selector1,selector2]",
     "shodan": ("usage: shodan history <ip> | shodan search <query> [page=N] | shodan count <query>\n"
@@ -31,6 +31,7 @@ PIVOT_USAGE = {
     "wayback": ("usage: wb versions <url> [from=YYYYMMDD] [to=YYYYMMDD] [all|day] [n=N]\n"
                 "       wb snap <url> <timestamp> [vs=<timestamp>] [body] [tag=<label>]   (archive.org only)"),
     "otx": "usage: otx pulse <id|link> [type=domain,ip] [n=N]",
+    "spur": "usage: spur tag <TAG>   (e.g. spur tag PROTON_VPN: Spur's profile of a VPN / proxy service)",
     "whois": "usage: whois history <domain> [pages=N] [n=N] [ns=<suffix>,...] [all]   (VirusTotal historical WHOIS)",
     "baseline": "usage: baseline <name-pattern> [asn=N] [n=20] [observed=0.4] [since=YYYY-MM-DD] [max=N]",
 }
@@ -130,6 +131,20 @@ def vt_account_line(accounts: list[dict], local_day: int | None = None) -> str |
     return ("  VirusTotal keys (VT's count): " + "; ".join(parts) + " (the key with the most quota left is used first)") if parts else None
 
 
+def spur_account_line(accounts: list[dict]) -> str | None:
+    """Spur keys for the providers command: queries left and tier (Spur's free /status)."""
+    parts = []
+    for a in accounts:
+        if a.get("error"):
+            parts.append(f"key {a.get('index')}: {a['error']}")
+        else:
+            left = a.get("queries_remaining")
+            left = f"{left:,}" if isinstance(left, int) else left
+            parts.append(f"key {a.get('index')}: {left} queries left, tier {a.get('tier')}"
+                         f"{'' if a.get('active') is not False else ' (inactive)'}")
+    return ("  Spur: " + "; ".join(parts)) if parts else None
+
+
 def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, dict] | str | None:
     """Map a console line to (service method, kwargs) for the pivot commands; a str is a usage
     or error message; None means "not a pivot command" (e.g. `shodan <ip>` = provider lookup)."""
@@ -157,6 +172,19 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
     elif cmd in ("tg", "triage") and len(parts) == 2 and \
             re.fullmatch(r"(?i)[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{128}", parts[1]):
         return "triage_file", {"file_hash": parts[1]}   # `tg <domain|ip>` stays a provider lookup
+    elif cmd in ("pdns", "dnshistory"):
+        words, opts = _split_options(parts[1:], {"scope", "types", "n"})
+        name = refang(words[0]) if words else last_target
+        scope = opts.get("scope", "both").lower()
+        if not name or scope not in ("name", "subdomains", "both"):
+            return ("usage: pdns [name] [scope=name|subdomains|both] [types=NS,MX] [n=25]   "
+                    "(passive DNS history; DNSDB, else Mnemonic)")
+        kwargs = {"name": name, "scope": scope}
+        if opts.get("types"):
+            kwargs["rrtype"] = opts["types"]
+        if opts.get("n", "").isdigit():
+            kwargs["rrset_limit"] = int(opts["n"])
+        return "dns_history", kwargs
     elif cmd == "job":
         if len(parts) != 2:
             return "usage: job <id>   (progress and results of a running sweep or bulk job)"
@@ -191,6 +219,21 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
             if opts.get(key, "").isdigit():
                 kwargs[name] = int(opts[key])
         return "registration_batches", kwargs
+    elif cmd in ("comove", "co-move"):
+        opts = {k.lower(): v for k, v in (a.split("=", 1) for a in parts[1:] if "=" in a)}
+        names = ",".join(refang(a) for a in parts[1:] if "=" not in a)
+        if not names:
+            return ("usage: comove <name1,name2,...> [controls=c1,c2] [window=6]   "
+                    "(did these names move to the same new IP together? hours)")
+        kwargs = {"names": names, "wait_seconds": 120}
+        if opts.get("controls"):
+            kwargs["controls"] = refang(opts["controls"])
+        try:
+            if opts.get("window"):
+                kwargs["window_hours"] = float(opts["window"])
+        except ValueError:
+            return "comove: window= must be a number of hours"
+        return "comove", kwargs
     elif cmd in ("samples", "contacts"):
         target = parts[1] if len(parts) == 2 else (last_target if len(parts) == 1 else "")
         if not target:
@@ -215,6 +258,10 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         if opts.get("n", "").isdigit():
             kwargs["limit"] = int(opts["n"])
         return "otx_pulse", kwargs
+    elif cmd in ("spur", "sr") and sub == "tag":
+        if len(parts) != 3:
+            return PIVOT_USAGE["spur"]
+        return "spur_tag", {"tag": parts[2]}
     elif cmd in ("wb", "wayback", "ar") and sub in ("versions", "ver", "snap", "snapshot"):
         return _parse_wayback(sub, parts[2:])
     elif cmd in ("whois", "wh") and sub in ("history", "hist"):
@@ -249,7 +296,7 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         return None
     if cmd == "reverse":
         words, opts = _split_options(parts[2:], {"since", "first", "max"})
-        if sub not in ("ns", "mx", "whois") or not words:
+        if sub not in ("ns", "mx", "cname", "whois") or not words:
             return PIVOT_USAGE["reverse"]
         values = [refang(w) for w in words]
         kwargs: dict = {"kind": sub, "query": values if len(values) > 1 else values[0]}
@@ -262,7 +309,7 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         return "reverse_lookup", kwargs
     if cmd == "record":
         words, opts = _split_options(parts[2:], {"since"})
-        if sub not in ("txt", "ns", "mx") or not words:
+        if sub not in ("txt", "ns", "mx", "cname") or not words:
             return PIVOT_USAGE["record"]
         value = " ".join(words) if sub == "txt" else refang(words[0])
         kwargs = {"rtype": sub, "value": value}

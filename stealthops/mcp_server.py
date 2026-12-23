@@ -38,7 +38,7 @@ StealthOps: privacy-hardened infrastructure OSINT (domains, IPs, URLs, ASNs).
 Rules this server enforces:
 - Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, vt_file, reverse_lookup,
   record_search, shodan_search, shodan_history, censys_search, censys_history, fingerprint_search, bulk_lookup, bulk_status, urlscan_result, ct_search,
-  baseline_check, wayback_versions, wayback_snapshot, otx_pulse, whois_history, whois_history_bulk, bazaar_file, ha_file,
+  baseline_check, wayback_versions, wayback_snapshot, otx_pulse, spur_tag, whois_history, whois_history_bulk, bazaar_file, ha_file,
   list_providers) use
   third-party data only and never contact the target or its nameservers. evidence_list / evidence_get
   read the local evidence store and use no network.
@@ -124,7 +124,9 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         AWS / Azure / Google Cloud / Oracle / Cloudflare / Fastly range (provider, service, region, prefix)
         and `tor` (from the Tor Project lists: role exit, relay or null; an exit adds a warning first, its
         traffic comes from Tor users); provider `torproject` adds the relay's details; `hybridanalysis` and `triage` list
-        sandbox samples that contacted a domain or IP. A file hash (MD5/SHA-1/SHA-256) as target
+        sandbox samples that contacted a domain or IP; `spur` (IPs) profiles who uses the address: VPN /
+        proxy / Tor exit and its operator, residential or callback proxy networks seen on it,
+        VPN entry IPs, client count/types/behaviours, and Spur's profile of each service named. A file hash (MD5/SHA-1/SHA-256) as target
         returns file_lookup's combined file report instead. Providers that don't
         apply or have no key are listed once in `skipped`. Results are cached for 6 hours;
         fresh=true bypasses the cache (spends quota).
@@ -255,7 +257,10 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
                              first_seen_after: str | None = None) -> dict[str, Any]:
         """Domains sharing a value (passive, third-party data only). kind="ns": domains delegated to
         a nameserver; give 2-4 names ("ns1.x.net, ns2.x.net") to get domains using ALL of them
-        (weak_alone: providers reuse pairs). kind="mx": domains whose MX is a host. kind="whois":
+        (weak_alone: providers reuse pairs). kind="mx": domains whose MX is a host. kind="cname":
+        names whose CNAME points at one host (DNSDB), e.g. every customer hostname of a reseller's
+        or kit's per-customer target; platform entry hosts (shops.myshopify.com, Wix,
+        Squarespace, ...) are flagged as noise. kind="whois":
         domains with the same registrant e-mail / name / organization (ViewDNS; SecurityTrails if
         named). Sources: DNSDB first for ns/mx (first/last seen, seen_after="YYYY-MM-DD" filter),
         then ViewDNS; SecurityTrails only when listed in `sources` (scarce quota). Registrar-default
@@ -279,7 +284,7 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         exact, case-sensitive TXT value such as google-site-verification=..., MS=ms..., or a
         facebook-domain-verification token (DNSDB; first/last seen per domain). variants=true also
         finds case variants and longer strings containing it, marked match="variant". type="ns" /
-        "mx" behave like reverse_lookup. A shared verification token is a strong link; SPF/DMARC
+        "mx" / "cname" behave like reverse_lookup (cname: names whose CNAME points at the host). A shared verification token is a strong link; SPF/DMARC
         strings are weak boilerplate."""
         return await call(service.record_search, type, value, limit=limit, offset=offset, sources=sources,
                           seen_after=seen_after, variants=variants, max_results=max_results, defang=defang,
@@ -553,6 +558,17 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
                           defang=defang)
 
     @server.tool(annotations=passive)
+    async def spur_tag(tag: str, fresh: bool = False) -> dict[str, Any]:
+        """Spur's profile of one VPN / proxy service (passive, Spur only, 1 query, cached a week):
+        name, description, categories (COMMERCIAL_VPN, RESIDENTIAL_PROXY, DATACENTER_PROXY, ...),
+        isCallbackProxy (runs on end-user devices, often without the owner knowing), isNoLog,
+        isAnonymous, protocols, platforms, targeting options, resellers (resoldBy), and size
+        (distinctIPs, ASNs, countries, churn). Tag names come from lookup's Spur data
+        (tunnels[].operator, client_proxies; lookup already profiles up to 4 of them) or look like
+        PROTON_VPN, NEXUS_PROXY, TOR_PROXY. Errors: unknown_tag, missing_api_key."""
+        return await call(service.spur_tag, tag, fresh=fresh)
+
+    @server.tool(annotations=passive)
     async def whois_history(domain: str, limit: int = 40, cursor: str | None = None, max_pages: int = 1,
                             all_contacts: bool = False, include_snapshots: bool = True, fresh: bool = False,
                             defang: bool = False, ns_filter: list[str] | None = None) -> dict[str, Any]:
@@ -660,6 +676,23 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         return await call(service.registration_batches, domains, known=known, window_days=window_days,
                           small_pair_max=small_pair_max, pair_check=pair_check, on_budget=on_budget,
                           max_pages=max_pages, wait_seconds=wait_seconds, fresh=fresh)
+
+    @server.tool(annotations=passive)
+    async def comove(names: list[str], window_hours: float = 6, controls: list[str] | None = None,
+                     wait_seconds: float = 20.0, fresh: bool = False) -> dict[str, Any]:
+        """Did these names switch to the same new IP at about the same time? Background job (passive;
+        poll with bulk_status, events appear when it is done). Per name (2-50, plus up to 20 controls):
+        A/AAAA history from dns_history scope=name (DNSDB, else Mnemonic); an arrival = the first time
+        passive DNS saw the name on an IP, with the IP it was on before (`from`). event = two or more
+        names arriving on one IP within window_hours: strength "coordinated", or "weak" when a control
+        arrived in the same window (a hoster-wide move) or the IP is CDN / shared-platform space
+        (why_weak). bulk_status adds events, clusters (names joined by coordinated events),
+        shared_ips_apart (co-hosted but not moved together), control_summary and method_note.
+        Controls = 3-5 names believed unrelated on the same hosting; without them a migration looks
+        like coordination. Passive-DNS first-seen is sensor time, not change time: say "first seen
+        within N hours", and a missing event proves nothing."""
+        return await call(service.comove, names, window_hours=window_hours, controls=controls,
+                          wait_seconds=wait_seconds, fresh=fresh)
 
     @server.tool(annotations=passive)
     async def baseline_check(name_pattern: str, asn: str | None = None, n: int = 20, observed: str | None = None,

@@ -19,11 +19,13 @@ from stealthops.console_parse import (
 
 _ACTIVITY = {
     "email_auth": "Reading mail authentication records",
+    "dns_history": "Reading passive DNS history",
     "file_lookup": "Asking the malware sources (VirusTotal, MalwareBazaar, Hybrid Analysis, Triage)",
     "malware_contacts": "Collecting samples (VirusTotal, Hybrid Analysis, Triage, abuse.ch)",
     "similar_samples": "Searching for similar samples",
     "vt_relations_sweep": "Sweeping VirusTotal relationship pages",
     "registration_batches": "Reading WHOIS history and passive DNS",
+    "comove": "Reading passive DNS history",
     "vt_search": "Searching VirusTotal Intelligence",
 }
 

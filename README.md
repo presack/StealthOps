@@ -2,13 +2,13 @@
 
 [![Tests](https://github.com/presack/StealthOps/actions/workflows/tests.yml/badge.svg)](https://github.com/presack/StealthOps/actions/workflows/tests.yml) [![PyPI](https://img.shields.io/pypi/v/stealthops)](https://pypi.org/project/stealthops/)
 
-A privacy-first infrastructure-investigation workbench for threat intelligence and incident response analysts. DNS, RDAP/WHOIS, mail authentication, Microsoft 365 / Google Workspace tenant discovery, cloud hosting attribution and 25 enrichment providers, plus pivots (reverse NS/MX/WHOIS, TXT tokens, certificate transparency, Shodan, Censys, urlscan, malware samples), a local case store with STIX export, and an MCP server that lets an AI assistant investigate under rules the server enforces, not the prompt. Tor wherever the target could see you.
+A privacy-first infrastructure-investigation workbench for threat intelligence and incident response analysts. DNS, RDAP/WHOIS, SPF/DMARC/DKIM mail records, Microsoft 365 / Google Workspace tenant discovery, cloud hosting attribution and 25 enrichment providers, plus pivots (reverse NS/MX/CNAME/WHOIS, TXT tokens, certificate transparency, Shodan, Censys, urlscan, malware samples), a local case store with STIX export, and an MCP server that lets an AI assistant investigate under rules the server enforces, not the prompt. Tor wherever the target could see you.
 
 ![Web dashboard](https://raw.githubusercontent.com/presack/StealthOps/main/assets/screenshot-web-result.png)
 
 **What you get**
 
-- **One lookup, everything free first:** DNS (always DNS-over-HTTPS) with DNSSEC status, RDAP/WHOIS, network WHOIS, cloud tenant and hosting, mail authentication records read as leads, Tranco popularity, Tor relay check, and a **Context** section that warns when a result means less than it seems (popular site, CDN or shared hosting, known noise, wildcard DNS, benign scanners).
+- **One lookup, everything free first:** DNS (always DNS-over-HTTPS) with DNSSEC status, RDAP/WHOIS, network WHOIS, cloud tenant and hosting, mail records (SPF, DMARC, DKIM) read as leads: the mailbox that collects the domain's DMARC reports and the servers its SPF record allows to send its mail, Tranco popularity, Tor relay check, and a **Context** section that warns when a result means less than it seems (popular site, CDN or shared hosting, known noise, wildcard DNS, benign scanners).
 - **Enrichment on demand** from 25 providers, with shared per-provider budgets so a loop or a bulk run can't burn a free tier.
 - **Pivots** from what you found to what else the actor runs: domains on the same nameservers or MX, the same verification token, certificate names, Shodan history and searches, stored urlscan scans.
 - **Cases:** open a case and every result's indicators are collected with tiers (pivot, detect, review, context); export to JSON/CSV (defanged) or a STIX 2.1 bundle for MISP / OpenCTI.
@@ -160,6 +160,8 @@ similar <kind> <value>         sibling samples by imphash, dhash_icon, signer, s
 vtsweep <target> [rel] [force] VirusTotal relationship items new since the last sweep (default itw_urls)
 vts <query> | vts <kind> <v>   VirusTotal Intelligence search (behaviour:, content:, behaviour_network:, imphash:); `more` pages
 batches <d1,d2..> [known=..]   which domains were registered together (NS pair, registrar, dates)
+comove <n1,n2..> [controls=..] names that moved to one new IP together (window=6 hours)
+pdns [name] [scope=..]         passive DNS history: scope=name|subdomains|both, types=NS,MX
 job <id>                       progress / results of a sweep or batch job still running
 vtfile <hash> [behaviour|full] VirusTotal file report (also `vt <hash>`); behaviour = sandbox activity + remote-access config, full = per-sandbox reports too
 vtdl <hash>                   download a sample from VirusTotal to the evidence folder
@@ -187,6 +189,7 @@ fp <kind> <value> [count]     hosts sharing a fingerprint: favicon, html, title,
 urlscan search <query>        search existing urlscan.io scans (never submits a scan)
 urlscan result <uuid>         a stored scan: page, scripts, trackers, statically decoded payloads
 otx pulse <id> [type=domain,ip] one OTX pulse: description, references, its indicators (n=N; more)
+spur tag <TAG>                  Spur's profile of a VPN / proxy service (category, callback proxy, no-log, size)
 whois history <domain>        dated WHOIS snapshots (VirusTotal): registrar at creation, transfers,
                               re-registration, privacy service; pages=N for older, all = every contact
 wb versions <url> [all|day]   archived versions of one URL (Wayback): content changes by digest;
@@ -330,13 +333,13 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 
 **Web UI:** navigate to `/bulk`, paste indicators into the text box, select providers (VT + AbuseIPDB + GreyNoise + OTX pre-checked), and submit. A progress bar tracks completion; click Download CSV when done.
 
-**Triage columns** (28 total — blank where not applicable to the indicator type):
+**Triage columns** (29 total — blank where not applicable to the indicator type):
 
 | Group | Columns |
 |---|---|
 | Core | Target, Type, PTR/Hostname, Resolved IPs, ASN, Organization, Country, CIDR, City |
 | Domain | Registrar, Created, Expires, Domain Status, Nameservers, MX Hosts, M365 Tenant, M365 Auth |
-| Threat intel | VT Malicious, VT Reputation, AbuseIPDB Score, AbuseIPDB Categories, GreyNoise, Shodan, OTX Pulses, IPv4 Prefixes, MXToolbox (verdict: blocklist listings, problems) |
+| Threat intel | VT Malicious, VT Reputation, AbuseIPDB Score, AbuseIPDB Categories, GreyNoise, Spur (VPN / proxy / Tor exit and operator, proxy networks, infrastructure type), Shodan, OTX Pulses, IPv4 Prefixes, MXToolbox (verdict: blocklist listings, problems) |
 | | Provider Flags (each provider's own verdicts, e.g. `virustotal: 3 malicious of 94 engines`), Notes |
 
 ---
@@ -370,7 +373,7 @@ The CSV is saved to `~/Downloads/stealthops-bulk-YYYYMMDD-HHMMSS.csv`. The sessi
 | **Malware and sandboxes** | abuse.ch (ThreatFox, URLhaus, Feodo) | `ach` | IP · Domain · URL | Yes (free key: `ABUSECH_API_KEY`) |
 |  | Hybrid Analysis | `ha` | IP · Domain · URL | Yes (free key: `HYBRIDANALYSIS_API_KEY`; sandbox samples that contacted the domain or IP. `ha <hash>` / `ha_file`: the sample's report) |
 |  | Triage (tria.ge) | `tg` | IP · Domain · URL | Yes (free researcher key: `TRIAGE_API_KEY`; sandbox samples that contacted the domain or IP. `tg <hash>` / `triage_file`: the sample's report with the extracted malware config: C2 servers, botnet and campaign ids) |
-| **Anonymity and proxies** | Spur | `sr` | IP | Yes |
+| **Anonymity and proxies** | Spur | `sr` | IP | Yes (who uses the IP: VPN / proxy / Tor exit with the operator, residential-proxy networks seen on the IP, VPN entry IPs, client types and behaviours, a profile of each service named. `spur tag <TAG>` / `spur_tag`: one service's profile) |
 |  | Tor relays | `tr` | IP | No (free; Tor exit list + relays of the last week from Onionoo, matched locally; relay details on a match) |
 
 Keys are stored in `%LOCALAPPDATA%\StealthOps\keys.env` (Windows) or `~/.config/stealthops/keys.env` (Linux). `keys.env` wins over environment variables in every interface (console, CLI, web dashboard, MCP server, library); an environment variable is used when `keys.env` has no value for that provider, and removing a key from `keys.env` falls back to it. `providers` shows where each key came from and, for a provider without a key, the variable to set; the `set-key` wizard names the variable in every prompt. The MCP server and library re-read `keys.env` on every call, and on Windows they also pick up a user-level variable changed while they run, or one the process never inherited (started from a session older than the key). Several keys for one provider go comma-separated (`SHODAN_API_KEY=<key1>,<key2>`): the next key is tried when one is refused or rate-limited, and for Shodan the key with the most query credits goes first. The MCP `list_providers` tool shows how many keys each provider has, where they came from, and each Shodan key's plan and credits by index (never the keys). Keys are redacted from all output, including provider error messages, which can otherwise contain the request URL with the key in it.
@@ -477,8 +480,8 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 | `email_auth` | Mail authentication records as leads via DNS-over-HTTPS **through Tor**: DMARC / TLS-RPT reporting mailboxes, SPF includes and ranges, MTA-STS, BIMI URLs, DKIM keys for named selectors, posture, DNSSEC; shared mail services tagged as noise, exact-record searches suggested | Tor → Cloudflare DNS |
 | `tor_status` | Verifies the Tor circuit, exit IP | Tor |
 | `tor_new_circuit` | New Tor circuits (normally a new exit) for the MCP server only; old and new exit | Tor |
-| `reverse_lookup` | Domains sharing a nameserver (or an NS pair/set: intersection), MX host, or registrant value; DNSDB first (dated, `seen_after` filter), ViewDNS, SecurityTrails when named. Flags registrar-default/big-provider hosts; refuses per-domain privacy addresses | third-party databases only |
-| `record_search` | Domains carrying a DNS value: exact, case-sensitive TXT tokens (`google-site-verification=`, `MS=`, ...) plus case/containing variants; NS/MX like `reverse_lookup` | third-party databases only |
+| `reverse_lookup` | Domains sharing a nameserver (or an NS pair/set: intersection), MX host, CNAME target (DNSDB: every customer hostname pointed at one provider host), or registrant value; DNSDB first (dated, `seen_after` filter), ViewDNS, SecurityTrails when named. Flags registrar-default/big-provider hosts; refuses per-domain privacy addresses | third-party databases only |
+| `record_search` | Domains carrying a DNS value: exact, case-sensitive TXT tokens (`google-site-verification=`, `MS=`, ...) plus case/containing variants; NS/MX/CNAME like `reverse_lookup` | third-party databases only |
 | `shodan_search` | Shodan search with the total/facets from the free count endpoint first; a page of results spends 1 query credit (budgeted, reported) | Shodan only |
 | `shodan_history` | Per-port banner timeline for an IP (title, hashes, server, cert, first/last seen) plus ready-made pivot queries; free | Shodan only |
 | `censys_search` | Censys CenQL search over hosts, web properties and certificates (`web.hostname:"x"`, `cert.names:"x"`, `host.dns.names:"x"`, ...), or value counts with `by=<field>`; 1 credit per page, cursor paging | Censys only |
@@ -486,10 +489,12 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 | `censys_credits` | Censys organization credit balance and expiry (free) | Censys only |
 | `fingerprint_search` | Hosts sharing a favicon, title/HTML/header/DOM hash, JARM or certificate; favicon/title/HTML hashes can be computed from files in the evidence store | Shodan only |
 | `ct_search` | Certificate-transparency names for a domain and its subdomains (crt.sh), with validity windows, issuers and names on other domains sharing a certificate | crt.sh only |
+| `spur_tag` | Spur's profile of one VPN / proxy service (tag names come from `lookup`'s Spur data, e.g. PROTON_VPN, NEXUS_PROXY): categories, callback proxy, no-log, protocols, resellers, size. 1 Spur query, cached a week | Spur only |
 | `otx_pulse` | One AlienVault OTX pulse (IDs come from `lookup`'s OTX pulses): author, dates, TLP, malware families, ATT&CK IDs, curated/aggregator flags, description and references (returned as untrusted text), and its indicators, paged, as entities "co-listed in OTX pulse <id>" | OTX only |
 | `whois_history` | Dated WHOIS snapshots of a registered domain (VirusTotal historical WHOIS, public key) collapsed into periods with the changes between them: registrar transfers, re-registrations, name-server and registrant-contact changes, privacy services; registrar at creation. VirusTotal hashes contact values: equal hashes are a lead, privacy-service and placeholder values are flagged | VirusTotal only |
 | `whois_history_bulk` | The same for up to 500 domains as a background job (poll with `bulk_status`), budget planned first; flags registrant values shared by several domains | VirusTotal only |
 | `registration_batches` | Which domains were registered together: per domain the NS pair at registration, the registrar while on it, creation date and first passive-DNS sighting; per shared pair, how many domains use it. Graded batch / DNS-timing batch / same registrar / pair only, with the matched siblings and day gaps; re-registered domains flagged. Background job (`bulk_status`) | VirusTotal + passive DNS only |
+| `comove` | Did several names switch to the same new IP within hours of each other (account-level evidence on shared hosting, where co-hosting alone means little)? Per name the A/AAAA arrivals from passive DNS with the IP before; events graded coordinated, or weak when a control name moved in the same window or the IP is CDN space. Background job (`bulk_status`) | passive DNS only |
 | `wayback_versions` | Archived versions of one URL in the Wayback Machine: timestamp, status, type, content digest; a table of distinct contents (first/last capture) and the points where the content changed (`collapse`: digest, none, timestamp:N; date range; cursor paging) | archive.org only |
 | `wayback_snapshot` | One archived capture as it was captured (no archive toolbar or rewritten links), saved to the evidence store and analysed like `active_fetch` (title, trackers, contacts, asset URLs, page hashes, the original response headers); `compare_to` adds a text diff against another capture | archive.org only |
 | `baseline_check` | Background rate of a recurring name on random IPs (same ASN or global) via reverse passive DNS, with a verdict against your observed rate | DNSDB + RIPEstat only |

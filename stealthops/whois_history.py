@@ -108,6 +108,67 @@ _FIELD_ALIASES = {"organisation": "organization", "state_province": "state", "pr
 _REGISTRAR_SUFFIX_RE = re.compile(r"\b(inc|llc|ltd|limited|corp|corporation|co|sas|gmbh|bv|ag|sa|plc|pty|ehf)\b")
 
 
+# ---------------------------------------------------------------------------- TCI registry (.ru / .su / .рф)
+
+# The TCI registry publishes its own WHOIS format (person: / org: / paid-till: ...) and its RDAP
+# carries no registrant.  "Private Person" is what the registry prints for EVERY individual
+# registrant: not a privacy service and not a pivot.
+TCI_TLDS = ("ru", "su", "xn--p1ai", "рф")
+PRIVATE_PERSON_NOTE = ("individual registrant: the registry withholds an individual's details by default "
+                       "(not a privacy service, and not a pivot: millions of domains show it)")
+_TCI_MARK_RE = re.compile(r"(?im)^\s*(?:%\s*TCI Whois|source:\s*TCI\s*$)")
+_TCI_LINE_RE = re.compile(r"(?m)^\s*(person|org|registrar|state|created|paid-till|free-date|admin-contact|"
+                          r"taxpayer-id|nserver)\s*:\s*(.*?)\s*$")
+
+
+def is_private_person(value: Any) -> bool:
+    return str(value or "").strip().lower() == "private person"
+
+
+def tci_ns_host(value: Any) -> str:
+    """'ns1.example.ru. 192.0.2.1, 2001:db8::1' (TCI glue after the host) -> 'ns1.example.ru'."""
+    parts = str(value or "").strip().split()
+    return parts[0].rstrip(".,").lower() if parts else ""
+
+
+def parse_tci(raw: Any) -> dict[str, Any] | None:
+    """TCI registry WHOIS text -> its fields, or None when the text is not TCI's."""
+    text = str(raw or "")
+    if not _TCI_MARK_RE.search(text):
+        return None
+    out: dict[str, Any] = {}
+    for key, value in _TCI_LINE_RE.findall(text):
+        key = key.lower().replace("-", "_")
+        if not value:
+            continue
+        if key == "nserver":
+            host = tci_ns_host(value)
+            if host and host not in out.setdefault("name_servers", []):
+                out["name_servers"].append(host)
+        elif key == "state":
+            out["state"] = [p.strip() for p in value.split(",") if p.strip()]
+        else:
+            out.setdefault(key, value)
+    return out
+
+
+def tci_registrant(fields: dict[str, Any]) -> dict[str, Any] | None:
+    """The registrant TCI published (person or org), tagged when it is the individual default."""
+    org, person = fields.get("org"), fields.get("person")
+    if not org and not person:
+        return None
+    reg: dict[str, Any] = {"source": "whois (TCI registry)"}
+    if org:
+        reg["organization"] = org
+    if person:
+        reg["name"] = person
+    if fields.get("taxpayer_id"):
+        reg["taxpayer_id"] = fields["taxpayer_id"]  # an organization's INN: a real identifier
+    if is_private_person(person) and not org:
+        reg.update(privacy_value=True, weak_pivot=True, registry_default=True, meaning=PRIVATE_PERSON_NOTE)
+    return reg
+
+
 # ---------------------------------------------------------------------------- parsing helpers
 
 def _parts(value: Any) -> list[str]:
@@ -236,8 +297,10 @@ def from_vt(attrs: dict[str, Any], privacy_fn: PrivacyFn | None = None) -> dict[
     created, creation_dates = _pick_date(_parts(wmap.get("Creation Date")))
     updated, _ = _pick_date(_parts(wmap.get("Updated Date")))
     expires, _ = _pick_date(_parts(wmap.get("Registry Expiry Date"))
-                            or _parts(wmap.get("Registrar Registration Expiration Date")))
-    ns = sorted({h for h in (p.lower().rstrip(".") for p in _parts(wmap.get("Name Server")))
+                            or _parts(wmap.get("Registrar Registration Expiration Date"))
+                            or _parts(wmap.get("Expiry Date")) or _parts(wmap.get("paid-till")))
+    # TCI (.ru/.su/.рф) records carry glue after the host: "ns1.x.ru. 192.0.2.1, 2001:db8::1"
+    ns = sorted({h for h in (tci_ns_host(p) for p in _parts(wmap.get("Name Server") or wmap.get("nserver")))
                  if _HOST_RE.match(h)})
     status = sorted({p.split()[0] for p in _parts(wmap.get("Domain Status")) if p.split()})
     dnssec = _parts(wmap.get("DNSSEC"))
@@ -252,6 +315,11 @@ def from_vt(attrs: dict[str, Any], privacy_fn: PrivacyFn | None = None) -> dict[
         else:
             continue
         raw_fields.setdefault(role, {}).setdefault(field, []).extend(_parts(value))
+    # TCI records name the registrant with bare "person" / "org" keys (no role prefix)
+    tci_keys = {str(k).strip().lower(): v for k, v in wmap.items()}
+    for key, field in (("org", "organization"), ("person", "name")):
+        if _parts(tci_keys.get(key)) and field not in raw_fields.get("registrant", {}):
+            raw_fields.setdefault("registrant", {})[field] = _parts(tci_keys.get(key))
     if attrs.get("registrant_country") and "country" not in raw_fields.get("registrant", {}):
         raw_fields.setdefault("registrant", {})["country"] = [str(attrs["registrant_country"])]
 
@@ -275,6 +343,9 @@ def from_vt(attrs: dict[str, Any], privacy_fn: PrivacyFn | None = None) -> dict[
                 item["variants"] = [i["value"] for i in real[1:]]
             if field in WEAK_FIELDS:
                 item["weak_pivot"] = True
+            if field == "name" and is_private_person(item.get("value")):
+                item.update(privacy_value=True, weak_pivot=True, registry_default=True,
+                            meaning=PRIVATE_PERSON_NOTE)
             contacts.setdefault(role, {})[field] = item
     for role in redacted:
         redacted[role].sort()
@@ -309,7 +380,13 @@ def from_vt(attrs: dict[str, Any], privacy_fn: PrivacyFn | None = None) -> dict[
             for item in registrant.values():
                 if item.get("vt_hashed") or item.get("email_domain"):
                     item["possible_privacy"] = True
+    tci_type = None
+    if _parts(tci_keys.get("org")):
+        tci_type = "organization"
+    elif _parts(tci_keys.get("person")):
+        tci_type = "individual"
     return {
+        **({"registrant_type": tci_type} if tci_type else {}),
         "seen": _iso(attrs.get("first_seen_date")),
         "record_updated": _iso(attrs.get("last_updated")),
         "view": "registrar" if raw_fields else "registry",
@@ -518,9 +595,15 @@ def summarize(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
     # Registrant contact and privacy changes: registrar-view records only (registry views have none).
     last_contact: dict[str, dict[str, Any]] = {}
     last_privacy: tuple[str | None, str | None] | None = None
+    last_type: tuple[str, str | None] | None = None
     for s in snaps:
         if s.get("view") != "registrar":
             continue
+        if s.get("registrant_type"):  # TCI: an individual ("Private Person") became an organization, or back
+            if last_type and last_type[0] != s["registrant_type"]:
+                changes.append({"type": "registrant_type", "seen": _day(s["seen"]), "previous_seen": last_type[1],
+                                "from": last_type[0], "to": s["registrant_type"]})
+            last_type = (s["registrant_type"], _day(s["seen"]))
         for field, item in _registrant_values(s).items():
             before = last_contact.get(field)
             if before and before["value"] != item["value"]:
