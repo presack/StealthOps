@@ -2,7 +2,7 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
-## Unreleased
+## v1.1.76
 
 - Reverse CNAME search: `reverse_lookup(kind="cname")` / `record_search(type="cname")` (console `reverse cname <host>`) lists every name whose CNAME pointed at one host, with first and last seen (DNSDB). Resellers and kits sold as a service point every customer hostname at one provider host, so one query lists the customers. Platform entry hosts that every customer shares (Shopify, Wix, Squarespace, Vercel, Netlify, ...) are flagged as noise; per-customer targets are not.
 - `comove` (console `comove`): did several names switch to the same new IP within hours of each other? A background job reads each name's A/AAAA history from passive DNS and reports the events (names first seen on one new IP inside `window_hours`, with the IP each came from), clusters of names joined by them, names that shared an IP without moving together, and how the control names behaved. An event is `weak` when a control moved in the same window (a hoster migration) or the IP is CDN space. On shared hosting this is account-level evidence where co-hosting alone means little.
