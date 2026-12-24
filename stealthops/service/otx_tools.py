@@ -26,7 +26,8 @@ CO_LISTING_NOTE = ("co-listed indicators are leads, not links: check the pulse (
 
 
 FOCUS_PAGE_SIZE = 500
-FOCUS_MAX_PAGES = 10
+FOCUS_MAX_PAGES = 60       # 30,000 indicators; pages are cached for a day
+FOCUS_PAGE_LIMIT = 200
 FOCUS_CANDIDATE_CAP = 50
 CONFIRM_CAP = 10
 NOT_LISTED_HINT = ("OTX links pulses through related hostnames: check passive DNS for the pulse's domains "
@@ -88,9 +89,10 @@ class OtxToolsMixin:
         return payload, None
 
     def _otx_focus(self, pid: str, focus: str, fresh: bool, candidate_offset: int, confirm: bool,
-                   ) -> tuple[dict[str, Any], list[str]]:
-        """Why `focus` is (or is not) in pulse `pid`: reads every indicator page (cached, up to
-        FOCUS_MAX_PAGES x FOCUS_PAGE_SIZE) -> focus block + warnings."""
+                   start_page: int = 1, max_pages: int | None = None) -> tuple[dict[str, Any], list[str]]:
+        """Why `focus` is (or is not) in pulse `pid`: reads the indicator pages (cached) from start_page,
+        up to max_pages (default FOCUS_MAX_PAGES) -> focus block + warnings.  `not_listed` only after
+        every page from the first was read; a check that stopped early is `not_found_in_checked`."""
         from stealthops.enrichment.providers import otx
         value = refang(str(focus or "")).strip().rstrip(".").lower()
         kind = ent.classify(value)
@@ -100,13 +102,16 @@ class OtxToolsMixin:
         direct: list[str] = []
         via_url: list[str] = []
         candidates: list[str] = []
-        checked, complete, error = 0, False, None
-        for page in range(1, FOCUS_MAX_PAGES + 1):
+        first = max(1, int(start_page or 1))
+        pages = max(1, min(int(max_pages or FOCUS_MAX_PAGES), FOCUS_PAGE_LIMIT))
+        checked, complete, error, last = 0, False, None, first - 1
+        for page in range(first, first + pages):
             raw, _ = self._otx_cached("otx:pulse_indicators", f"{pid}:{page}:{FOCUS_PAGE_SIZE}", fresh,
                                       lambda key, p=page: otx.pulse_indicators(pid, key, p, FOCUS_PAGE_SIZE))
             if raw.get("error"):
                 error = raw["error"]
                 break
+            last = page
             rows = raw.get("indicators") or []
             for row in rows:
                 checked += 1
@@ -119,18 +124,33 @@ class OtxToolsMixin:
                 if etype == "domain" and ind and ind != value and ind not in candidates:
                     candidates.append(ind)
             total = raw.get("count")
-            if direct or not rows or not (raw.get("has_more") or (isinstance(total, int) and checked < total)):
-                complete = not raw.get("has_more") and not (isinstance(total, int) and checked < total)
+            end = (page - 1) * FOCUS_PAGE_SIZE + len(rows)
+            if not rows or not (raw.get("has_more") or (isinstance(total, int) and end < total)):
+                complete = True
                 break
-        block.update({"indicators_checked": checked, "complete": complete or bool(direct)})
+            if direct:
+                break
+        block.update({"indicators_checked": checked, "pages_checked": [first, last] if last >= first else [],
+                      "complete": complete or bool(direct)})
+        resume = last + 1 if last >= first else first
         if direct:
             block.update({"focus_match": "direct", "matched": direct[:5]})
-        elif via_url:
-            block.update({"focus_match": "url_host", "matched": via_url[:10], "matched_total": len(via_url)})
         elif error and not checked:
             block["focus_match"] = None
             warnings.append(f"focus: could not read the pulse's indicators ({error})")
             return block, warnings
+        elif via_url:
+            block.update({"focus_match": "url_host", "matched": via_url[:10], "matched_total": len(via_url)})
+        elif not complete or first > 1:
+            block["focus_match"] = "not_found_in_checked"
+            if not complete:
+                block["focus_resume_page"] = resume
+                warnings.append(f"focus: not in the {checked} indicators checked, but the pulse has more: call again "
+                                f"with focus_start_page={resume} (or a larger focus_max_pages) before reading "
+                                "it as not listed" + (f" ({error})" if error else ""))
+            else:
+                warnings.append(f"focus: not in pages {first}-{last}; pages before {first} were not checked by "
+                                "this call")
         else:
             block["focus_match"] = "not_listed"
             block["hint"] = NOT_LISTED_HINT
@@ -146,9 +166,10 @@ class OtxToolsMixin:
                     warnings.append(f"confirm checked the first {CONFIRM_CAP} candidates of this page")
             elif confirm and kind != "ip":
                 warnings.append("confirm works for an IP focus only")
-        if not block["complete"] and not direct:
-            warnings.append(f"focus: only the first {checked} indicators were checked"
-                            + (f" ({error})" if error else ""))
+        if via_url and not complete:
+            block["focus_resume_page"] = resume
+            warnings.append(f"focus: matched through a URL host in the first {checked} indicators; the pulse may "
+                            f"also list it directly (focus_start_page={resume} reads on)")
         return block, warnings
 
     def _otx_confirm(self, names: list[str], ip: str, fresh: bool) -> list[dict[str, Any]]:
@@ -175,13 +196,17 @@ class OtxToolsMixin:
             rows.append(row)
         return rows
 
-    def otx_pulse(self, pulse_id: str, types: list[str] | str | None = None, limit: int = 100, offset: int = 0,
-                  fresh: bool = False, defang: bool = False, focus: str | None = None,
-                  candidate_offset: int = 0, confirm: bool = False) -> dict[str, Any]:
+    def otx_pulse(self, pulse_id: str, types: list[str] | str | None = None, limit: int = 100,
+                  indicator_offset: int = 0, fresh: bool = False, defang: bool = False, focus: str | None = None,
+                  candidate_offset: int = 0, confirm: bool = False, offset: int = 0,
+                  focus_start_page: int = 1, focus_max_pages: int | None = None) -> dict[str, Any]:
         """One OTX pulse: description, references, author, dates, classification and its indicators
         (paged, as entities with relation "co-listed in OTX pulse <id>").  Pulse IDs come from
-        lookup's OTX pulses.  focus=<indicator>: why it is in the pulse (direct / url_host /
-        not_listed + passive-DNS candidates; confirm=True checks them with dns_history)."""
+        lookup's OTX pulses.  Two cursors: `indicator_offset` / next_indicator_offset page the
+        indicators; `offset` / next_offset page the entities of one indicator page, as in every tool
+        (URL hosts can almost double them).  focus=<indicator>: why it is in the pulse (direct / url_host / not_listed +
+        passive-DNS candidates, or not_found_in_checked when not every page was read; confirm=True
+        checks the candidates with dns_history)."""
         def run() -> dict[str, Any]:
             from stealthops.enrichment.providers import otx
             self._refresh_keys()
@@ -193,7 +218,7 @@ class OtxToolsMixin:
                                       error="pulse_id must be a 24-character hex OTX pulse id (or its link)")
             wanted = _type_filter(types)
             size = max(1, min(int(limit or 100), MAX_LIST_CAP))
-            start = max(0, int(offset or 0))
+            start = max(0, int(indicator_offset or 0))
             page, skip = start // size + 1, start % size
             warnings: list[str] = [UNTRUSTED_NOTE]
             detail, detail_cached = self._otx_cached("otx:pulse", pid, fresh, lambda key: otx.pulse_detail(pid, key))
@@ -212,7 +237,7 @@ class OtxToolsMixin:
                 warnings.append(f"indicators: {rows_raw['error']}")
             rows = (rows_raw.get("indicators") or [])[skip:]
             shown = [r for r in rows if _matches(r, wanted)]
-            found: list[dict[str, Any]] = []
+            found: list[dict[str, Any]] = _url_host_entities(shown, pid, link)
             relation = f"co-listed in OTX pulse {pid}"
             for row in shown:
                 etype = OTX_ENTITY_TYPES.get(row["type"].lower())
@@ -220,7 +245,6 @@ class OtxToolsMixin:
                 if etype in ("ip", "domain", "url", "hash", "email") and ent.classify(value) == etype:
                     found.append(ent._entity(etype, value, "otx", relation, first_seen=row.get("created"),
                                              link=link))
-            found.extend(_url_host_entities(shown, pid, link))
             entities = noise.tag_entities(ent.dedupe(found), "", {})
             total = rows_raw.get("count")
             end = (page - 1) * size + len(rows_raw.get("indicators") or [])
@@ -249,18 +273,22 @@ class OtxToolsMixin:
                                 f"({', '.join(f'{k} {v}' for k, v in data['type_counts'].items())})")
             extra: dict[str, Any] = {}
             if focus:
-                block, focus_warnings = self._otx_focus(pid, focus, fresh, candidate_offset, confirm)
+                block, focus_warnings = self._otx_focus(pid, focus, fresh, candidate_offset, confirm,
+                                                        focus_start_page, focus_max_pages)
                 data["focus"] = block
                 warnings.extend(focus_warnings)
-                if block.get("next_candidate_offset") is not None:
-                    extra["next_candidate_offset"] = block["next_candidate_offset"]
+                for key in ("next_candidate_offset", "focus_resume_page"):
+                    if block.get(key) is not None:
+                        extra[key] = block[key]
+            ent_start = max(0, int(offset or 0))
             if more:
-                extra["next_offset"] = end
-                warnings.append(f"more indicators: call again with offset={end}")
+                extra["next_indicator_offset"] = end
+                warnings.append(f"more indicators: once next_offset is empty (all entities of this page read), "
+                                f"call again with indicator_offset={end} and offset=0")
             cached = detail_cached if detail_cached and (rows_cached or rows_raw.get("error")) else None
             entry = {"ok": not rows_raw.get("error"), "class": "passive-third-party", "cached_at": cached,
                      "error": rows_raw.get("error"), "data": data}
             return self._envelope("otx_pulse", pid, target_type="pulse", results={"otx": entry},
                                   entities=entities, warnings=warnings, defang=defang,
-                                  cap=MAX_LIST_CAP, result_cap=MAX_LIST_CAP, **extra)
+                                  cap=MAX_LIST_CAP, offset=ent_start, result_cap=MAX_LIST_CAP, **extra)
         return self._safe("otx_pulse", pulse_id, run)

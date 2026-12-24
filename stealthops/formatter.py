@@ -546,6 +546,71 @@ def _data_lines(data: Any, full: bool, indent: str = "  ") -> list[str]:
     return out
 
 
+def _triage_report_lines(data: dict[str, Any], full: bool) -> list[str]:
+    """triage_file / file_lookup's Triage block: verdict, extracted configs, network, signatures."""
+    r = data.get("report") or {}
+    cap = None if full else 8
+    out = [f"  score {r.get('score', '-')}/10  family: {', '.join(r.get('family') or []) or '-'}  "
+           f"submissions: {data.get('submissions', 1)}  analysed: {str(r.get('completed') or r.get('created') or '-')[:10]}",
+           f"  target: {_short(r.get('target'), 100)}  report: {r.get('link') or '-'}"]
+    if r.get("tags"):
+        out.append(f"  tags: {_short(', '.join(r['tags']), 150)}")
+    for cfg in r.get("malware_configs") or []:
+        head = " ".join(f"{k}={cfg[k]}" for k in ("family", "version", "botnet", "campaign") if cfg.get(k))
+        out.append(f"  config: {head or '-'}")
+        for label, key in (("c2", "c2"), ("dns", "dns"), ("mutex", "mutex"), ("decoy", "decoy")):
+            values = cfg.get(key) or []
+            if values:
+                shown = values if full else values[:10]
+                more = f"  (+{len(values) - len(shown)})" if len(values) > len(shown) else ""
+                out.append(f"    {label}: {', '.join(shown)}{more}")
+        dropper = cfg.get("dropper") or {}
+        for url in (dropper.get("urls") or [])[:cap]:
+            out.append(f"    dropper url: {url}")
+        creds = cfg.get("credentials") or {}
+        if creds:
+            out.append("    exfiltration: " + "  ".join(f"{k}={v}" for k, v in creds.items()))
+    if data.get("report_error"):
+        out.append(f"  report: {data['report_error']}")
+    net = r.get("network") or {}
+    conns = net.get("connections") or []
+    if conns:
+        extra = " (scanning: named destinations first)" if net.get("scanning") else ""
+        out.append(f"  connections ({net.get('connection_count', len(conns))}){extra}:")
+        for c in conns[:cap]:
+            proto = "/".join(c.get("protocols") or []) or c.get("proto") or ""
+            process = _short(c.get("process"), 60) if c.get("process") else ""
+            out.append(f"    - {c.get('dst')}  {c.get('domain') or ''}  {proto}  {process}".rstrip())
+    if net.get("dns"):
+        out.append("  dns:")
+        for row in net["dns"][:cap]:
+            out.append(f"    - {row['name']} -> {', '.join(row.get('answers') or [])}")
+    if net.get("http_requests"):
+        out.append("  http:")
+        for row in net["http_requests"][:cap]:
+            out.append(f"    - {row.get('method') or ''} {_short(row.get('url'), 150)} {row.get('status') or ''}".rstrip())
+    if net.get("processes"):
+        out.append("  command lines (untrusted):")
+        for row in net["processes"][:None if full else 5]:
+            out.append(f"    - {_short(row.get('cmd'), 200)}")
+    if r.get("attack_techniques"):
+        out.append(f"  att&ck: {', '.join(r['attack_techniques'])}")
+    sigs = r.get("signatures") or []
+    if sigs:
+        out.append(f"  signatures ({r.get('signature_count', len(sigs))}):")
+        for sig in sigs[:cap]:
+            out.append(f"    - [{sig.get('score', '-')}] {_short(sig.get('name'), 100)}")
+    hashes = "  ".join(f"{k}={r[k]}" for k in ("md5", "sha1", "sha256") if r.get(k))
+    if hashes:
+        out.append(f"  {hashes}")
+    for k in ("ssdeep", "tlsh"):
+        if r.get(k):
+            out.append(f"  {k}: {r[k]}")
+    if not full and any(len(x) > 8 for x in (conns, net.get("dns") or [], net.get("http_requests") or [], sigs)):
+        out.append("  ('full' shows every row)")
+    return out
+
+
 def _otx_pulse_lines(data: dict[str, Any], full: bool) -> list[str]:
     pulse = data.get("pulse") or {}
     text = data.get("untrusted_text") or {}
@@ -791,7 +856,10 @@ def format_envelope(result: dict[str, Any], use_color: bool = False, full: bool 
         cached = " (cached)" if entry.get("cached_at") else ""
         lines.append("")
         lines.append(f"[{_source_name(source)}] {state}{cached}" + (f": {entry['error']}" if entry.get("error") else ""))
-        if tool == "otx_pulse" and isinstance(entry.get("data"), dict) and entry["data"].get("pulse"):
+        if source == "triage" and isinstance(entry.get("data"), dict) and (
+                entry["data"].get("report") or entry["data"].get("report_error")):
+            lines.extend(_triage_report_lines(entry["data"], full))
+        elif tool == "otx_pulse" and isinstance(entry.get("data"), dict) and entry["data"].get("pulse"):
             lines.extend(_otx_pulse_lines(entry["data"], full))
         elif tool == "whois_history" and isinstance(entry.get("data"), dict) and entry["data"].get("summary"):
             lines.extend(_whois_history_lines(entry["data"], full))

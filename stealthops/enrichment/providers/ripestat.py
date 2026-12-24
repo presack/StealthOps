@@ -122,8 +122,71 @@ def run(target: str, key: str | None = None) -> dict[str, Any]:
     if not str(out.get("holder") or "").strip():
         # A deleted aut-num: as-overview has no holder and the RIPE database no versions.
         from stealthops.enrichment.providers import ripedb
-        out["former_holder_hints"] = ripedb.holder_hints(int(normalized))
+        out["former_holder_hints"] = ripedb.holder_hints(int(normalized), lead_fn=lambda: asn_leads(int(normalized)))
     return out
+
+
+LEAD_PREFIXES = 3   # longest-announced prefixes of a deleted ASN whose registration gives leads
+
+
+def ip_leads(parsed: dict[str, Any], asn: Any, where: str = "") -> list[dict[str, Any]]:
+    """Leads to a deleted ASN's holder from an address block's registration (RIPEstat whois parsed):
+    maintainers of route objects with that origin, then the networks' maintainers (most specific
+    first), then the registrant name.  Registry maintainers are dropped by ripedb."""
+    asn_text = str(asn).upper().removeprefix("AS")
+    leads: list[dict[str, Any]] = []
+    for route in parsed.get("route_objects") or []:
+        if str(route.get("origin") or "").upper().removeprefix("AS") == asn_text:
+            for mnt in str(route.get("maintainer") or "").split(","):
+                if mnt.strip():
+                    leads.append({"value": mnt.strip(),
+                                  "basis": f"maintainer of route {route.get('route')} (origin AS{asn_text}){where}"})
+    for net in parsed.get("networks") or []:
+        for mnt in str(net.get("maintainers") or "").split(","):
+            if mnt.strip():
+                leads.append({"value": mnt.strip(), "basis": f"maintainer of {net.get('range')}{where}"})
+    if parsed.get("registrant"):
+        leads.append({"value": parsed["registrant"], "basis": f"registrant name{where}"})
+    return leads
+
+
+def _span_days(timelines: list[Any]) -> int:
+    from datetime import datetime
+    total = 0
+    for t in timelines or []:
+        try:
+            start = datetime.fromisoformat(str(t.get("starttime"))[:19])
+            end = datetime.fromisoformat(str(t.get("endtime"))[:19])
+        except (TypeError, ValueError, AttributeError):
+            continue
+        total += max(0, (end - start).days)
+    return total
+
+
+def asn_leads(asn: int) -> list[dict[str, Any]]:
+    """Leads for a deleted ASN with no address to start from: the prefixes it announced longest
+    (RIPEstat routing history; brief announcements are often leaks) and their CURRENT registration."""
+    data, err = _get("routing-history", f"AS{int(asn)}", SLOW_TIMEOUT)
+    if err:
+        return []
+    prefixes: list[tuple[int, str, str]] = []
+    for origin in data.get("by_origin") or []:
+        for row in origin.get("prefixes") or []:
+            if not isinstance(row, dict) or not row.get("prefix") or _too_broad(str(row["prefix"])):
+                continue
+            timelines = row.get("timelines") or []
+            last = max((str(t.get("endtime") or "") for t in timelines if isinstance(t, dict)), default="")
+            prefixes.append((_span_days(timelines), last, str(row["prefix"])))
+    prefixes.sort(reverse=True)
+    picked = [p for _days, _last, p in prefixes[:LEAD_PREFIXES]]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        answers = list(pool.map(lambda pfx: _get("whois", pfx), picked))
+    leads: list[dict[str, Any]] = []
+    for prefix, (whois, whois_err) in zip(picked, answers):
+        if not whois_err:
+            leads += ip_leads(_parse_whois(whois), asn, f", {prefix} announced by AS{int(asn)} (current registration)")
+    return leads
 
 
 ORIGIN_HOLDER_LOOKUPS = 4   # distinct past origins checked with as-overview
@@ -163,8 +226,13 @@ def _annotate_origins(out: dict[str, Any]) -> None:
     hints: dict[str, dict[str, Any]] = {}
     if empty:
         from stealthops.enrichment.providers import ripedb
+        def leads_for(origin: str) -> Any:
+            def fn() -> list[dict[str, Any]]:
+                own = ip_leads(out, origin, f" of {out.get('ip') or 'this address'}")
+                return own if len(own) >= ripedb.MAX_LEADS else own + asn_leads(int(origin))
+            return fn
         for origin in empty[:ORIGIN_HINT_LOOKUPS]:
-            hints[origin] = ripedb.holder_hints(int(origin))
+            hints[origin] = ripedb.holder_hints(int(origin), lead_fn=leads_for(origin))
     for row in rows:
         origin = str(row.get("origin") or "")
         if known.get(origin):
@@ -173,7 +241,7 @@ def _annotate_origins(out: dict[str, Any]) -> None:
             from stealthops.enrichment.providers import ripedb
             row["origin_holder"] = None
             found = ripedb.hint_for_period(hints[origin], row.get("first_seen"), row.get("last_seen"))
-            row["origin_holder_hints"] = found or ["no current holder; no as-set listed this ASN in this period"]
+            row["origin_holder_hints"] = found or [ripedb.no_hint_text(hints[origin])]
     if hints:
         out["origin_holder_hints"] = hints
 

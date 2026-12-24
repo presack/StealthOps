@@ -31,7 +31,7 @@ PIVOT_USAGE = {
     "wayback": ("usage: wb urls [domain] [n=N]   (archived URLs under the domain; slow, 25-60 s)\n"
                 "       wb versions <url> [from=YYYYMMDD] [to=YYYYMMDD] [all|day] [n=N]\n"
                 "       wb snap <url> <timestamp> [vs=<timestamp>] [body] [tag=<label>]   (archive.org only)"),
-    "otx": "usage: otx pulse <id|link> [type=domain,ip] [n=N] [focus=<indicator> [confirm]]",
+    "otx": "usage: otx pulse <id|link> [type=domain,ip] [n=N] [focus=<indicator> [confirm] [pages=N] [start=N]]",
     "spur": "usage: spur tag <TAG>   (e.g. spur tag PROTON_VPN: Spur's profile of a VPN / proxy service)",
     "whois": "usage: whois history <domain> [pages=N] [n=N] [ns=<suffix>,...] [all]   (VirusTotal historical WHOIS)",
     "baseline": "usage: baseline <name-pattern> [asn=N] [n=20] [observed=0.4] [since=YYYY-MM-DD] [max=N]",
@@ -258,7 +258,7 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
             return "usage: file <md5|sha1|sha256>   (every malware source with a key, side by side)"
         return "file_lookup", {"file_hash": parts[1]}
     elif cmd == "otx" and sub == "pulse":
-        words, opts = _split_options(parts[2:], {"type", "n", "focus"})
+        words, opts = _split_options(parts[2:], {"type", "n", "focus", "pages", "start"})
         confirm = "confirm" in [w.lower() for w in words]
         words = [w for w in words if w.lower() != "confirm"]
         if len(words) != 1:
@@ -268,16 +268,25 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
             kwargs["focus"] = refang(opts["focus"])
             if confirm:
                 kwargs["confirm"] = True
+            if opts.get("pages", "").isdigit():
+                kwargs["focus_max_pages"] = int(opts["pages"])
+            if opts.get("start", "").isdigit():
+                kwargs["focus_start_page"] = int(opts["start"])
         if opts.get("type"):
             kwargs["types"] = opts["type"]
         if opts.get("n", "").isdigit():
             kwargs["limit"] = int(opts["n"])
         return "otx_pulse", kwargs
     elif cmd in ("as-sets", "assets", "as-set"):
-        words = parts[1:] or ([last_target] if last_target else [])
+        words, opts = _split_options(parts[1:], {"via"})
+        words = words or ([last_target] if last_target else [])
         if len(words) != 1 or not re.fullmatch(r"(?i)(?:AS)?\d+", words[0]):
-            return "usage: as-sets <ASN>   (RIPE database as-sets listing it, with dates; peers naming it)"
-        return "asn_as_sets", {"asn": words[0]}
+            return ("usage: as-sets <ASN> [via=<as-set|maintainer|ORG-|name>,..]   (RIPE database as-sets "
+                    "listing it, with dates; peers naming it)")
+        kwargs = {"asn": words[0]}
+        if opts.get("via"):
+            kwargs["candidates"] = [v.strip() for v in opts["via"].split(",") if v.strip()]
+        return "asn_as_sets", kwargs
     elif cmd in ("spur", "sr") and sub == "tag":
         if len(parts) != 3:
             return PIVOT_USAGE["spur"]
@@ -536,6 +545,9 @@ def next_page(last: dict) -> tuple[str, dict] | None:
     method = last.get("method")
     if result.get("next_offset") is not None and method in _OFFSET_METHODS:
         kwargs["offset"] = result["next_offset"]
+        return method, kwargs
+    if result.get("next_indicator_offset") is not None and method == "otx_pulse":
+        kwargs.update(indicator_offset=result["next_indicator_offset"], offset=0)
         return method, kwargs
     if result.get("next_cursor") and method in ("urlscan_search", "censys_search", "wayback_versions",
                                                      "whois_history", "vt_search"):

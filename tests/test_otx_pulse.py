@@ -82,18 +82,19 @@ class TestOtxPulse:
     def test_paging(self, svc_keyed, netjail):  # noqa: ANN001
         _Otx(netjail, total=25)
         first = svc_keyed.otx_pulse(PID, limit=10)
-        assert first["next_offset"] == 10 and len(first["results"]["otx"]["data"]["indicators"]) == 10
-        second = svc_keyed.otx_pulse(PID, limit=10, offset=10)
-        third = svc_keyed.otx_pulse(PID, limit=10, offset=20)
+        assert first["next_indicator_offset"] == 10 and len(first["results"]["otx"]["data"]["indicators"]) == 10
+        assert first["next_offset"] is None   # entity cursor: every entity of the page fit
+        second = svc_keyed.otx_pulse(PID, limit=10, indicator_offset=10)
+        third = svc_keyed.otx_pulse(PID, limit=10, indicator_offset=20)
         rows = [r["indicator"] for o in (first, second, third) for r in o["results"]["otx"]["data"]["indicators"]]
-        assert len(rows) == 25 and third.get("next_offset") is None
+        assert len(rows) == 25 and third.get("next_indicator_offset") is None
         assert "page=2" in next(c.url for c in netjail.calls if "page=2" in c.url)
 
     def test_offset_inside_page(self, svc_keyed, netjail):  # noqa: ANN001
         _Otx(netjail, total=25)
-        out = svc_keyed.otx_pulse(PID, limit=10, offset=15)
+        out = svc_keyed.otx_pulse(PID, limit=10, indicator_offset=15)
         rows = out["results"]["otx"]["data"]["indicators"]
-        assert len(rows) == 5 and out["next_offset"] == 20
+        assert len(rows) == 5 and out["next_indicator_offset"] == 20
 
     def test_type_filter(self, svc_keyed, netjail):  # noqa: ANN001
         _Otx(netjail)

@@ -485,15 +485,19 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
     @server.tool(annotations=passive)
     async def triage_file(file_hash: str, fresh: bool = False, defang: bool = False) -> dict[str, Any]:
         """Recorded Future Triage (tria.ge) report for one file hash (MD5, SHA-1, SHA-256 or SHA-512;
-        passive: searches existing public submissions, never submits; needs TRIAGE_API_KEY; 2 calls;
-        cached 24 h). results.triage.data: found, submissions, other_submissions (links), report =
-        newest finished analysis: score (0-10), family, tags, signatures (name, score, attck),
-        attack_techniques, contacted_domains / contacted_ips / urls, and malware_configs extracted by
+        passive: searches existing public submissions, never submits; needs TRIAGE_API_KEY; 2 calls +
+        up to 2 behavioral reports, ~2 s; cached 24 h). results.triage.data: found, submissions,
+        other_submissions (links), report = newest finished analysis: score (0-10), family, tags,
+        signatures (name, score, desc, attck), attack_techniques, contacted_domains / contacted_ips /
+        urls, ssdeep, tlsh, network (from the behavioral runs: connections dst ip:port + domain +
+        protocols + process, dns name -> answers (+ CNAME chain), http_requests method/url/status,
+        resolvers, processes = command lines, untrusted; scanning=true when the sample made > 100
+        connections: then only named destinations become entities), and malware_configs extracted by
         Triage's family parsers (family, c2, botnet, campaign, version, mutex, dns, keys, dropper urls,
         exfiltration credentials as protocol/host/user only). Entities: C2 / dropper / exfiltration hosts
         from the configs (strong pivots; `port_seen` when the C2 was host:port), contacted hosts
-        (Windows background tagged noise=sandbox_background, listed last), the file's other hashes.
-        Field names follow Triage's documentation and are not yet checked against a live answer."""
+        and IPs they resolved to (Windows / certificate-revocation background and the sandbox's DNS
+        resolver tagged noise=sandbox_background, listed last), the file's other hashes."""
         return await call(service.triage_file, file_hash, fresh=fresh, defang=defang)
 
     @server.tool(annotations=passive)
@@ -557,12 +561,17 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         return await call(service.file_lookup, file_hash, fresh=fresh, defang=defang, behaviour=behaviour)
 
     @server.tool(annotations=passive)
-    async def otx_pulse(pulse_id: str, types: list[str] | str | None = None, limit: int = 100, offset: int = 0,
+    async def otx_pulse(pulse_id: str, types: list[str] | str | None = None, limit: int = 100,
+                        indicator_offset: int = 0, offset: int = 0,
                         fresh: bool = False, defang: bool = False, focus: str | None = None,
-                        candidate_offset: int = 0, confirm: bool = False) -> dict[str, Any]:
+                        candidate_offset: int = 0, confirm: bool = False, focus_start_page: int = 1,
+                        focus_max_pages: int | None = None) -> dict[str, Any]:
         """One AlienVault OTX pulse (passive, OTX only): author, created/modified, TLP, tags, adversary,
         malware families, ATT&CK IDs, targeted countries/industries, curated/aggregator flags, and its
-        indicators, paged (limit up to 500; offset; next_offset when there are more). pulse_id is the
+        indicators, paged: limit (up to 500) indicators from indicator_offset, next_indicator_offset when
+        the pulse has more. offset / next_offset page the ENTITIES of that indicator page, as in every
+        tool (URL hosts can almost double them): read every next_offset first, then call with
+        indicator_offset=next_indicator_offset and offset=0. pulse_id is the
         24-hex id (or the pulse link) from lookup's OTX pulses. Indicators become entities with
         source otx, relation "co-listed in OTX pulse <id>" and first_seen = when the indicator was
         added (IPs, domains/hostnames, URLs, MD5/SHA-1/SHA-256, e-mails; other types such as CVE,
@@ -574,16 +583,20 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         The host of every URL indicator is also an entity ("host of URL in OTX pulse <id>").
         focus=<IP|domain|URL>: why that indicator is linked to the pulse (lookup lists pulses OTX
         connects through hostnames): data.focus.focus_match = direct (listed itself), url_host (host
-        of a listed URL) or not_listed, with dns_candidates (the pulse's domains/hostnames, 50 per
+        of a listed URL), not_found_in_checked (the check stopped before the last page: NOT a
+        negative; call again with focus_start_page=focus_resume_page or a larger focus_max_pages;
+        default 60 pages of 500 indicators, cached) or not_listed (every page read), with dns_candidates (the pulse's domains/hostnames, 50 per
         page, candidate_offset / next_candidate_offset) to check with dns_history. confirm=True (IP
         focus) runs dns_history on up to 10 candidates and says which resolved to the IP and when:
         it spends passive-DNS budget, so it is off by default.
         Errors: not_found (deleted or private pulse), missing_api_key."""
-        return await call(service.otx_pulse, pulse_id, types=types, limit=limit, offset=offset, fresh=fresh,
-                          defang=defang, focus=focus, candidate_offset=candidate_offset, confirm=confirm)
+        return await call(service.otx_pulse, pulse_id, types=types, limit=limit,
+                          indicator_offset=indicator_offset, offset=offset, fresh=fresh, defang=defang,
+                          focus=focus, candidate_offset=candidate_offset, confirm=confirm,
+                          focus_start_page=focus_start_page, focus_max_pages=focus_max_pages)
 
     @server.tool(annotations=passive)
-    async def asn_as_sets(asn: str, fresh: bool = False) -> dict[str, Any]:
+    async def asn_as_sets(asn: str, fresh: bool = False, candidates: list[str] | str | None = None) -> dict[str, Any]:
         """RIPE database leads for an ASN (passive, keyless, cached): as-sets that list it now or listed
         it in an earlier revision, with the dated windows of its membership (from/to, still_listed),
         each as-set's mnt-by, admin-c and org; networks whose import/export policy names it (peers);
@@ -591,8 +604,15 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         lookup's ripestat adds this automatically as former_holder_hints) or to see which upstreams and
         customers group an ASN. Entities: rir_handle (kind as-set / mntner / organisation, relation
         "as-set listing AS<n>, <from>-<to>") and peer ASNs. Leads, not attribution: a maintainer can be
-        a hosting provider or a broker that lists many customers' networks."""
-        return await call(service.asn_as_sets, asn, fresh=fresh)
+        a hosting provider or a broker that lists many customers' networks.
+        RIPE's search sees CURRENT objects only: an as-set whose members no longer name the ASN is
+        found only through a lead. candidates=[...] (as-set names, maintainers, ORG- handles or a
+        holder name such as an IP owner from ViewDNS / RIPEstat) are followed to the as-sets they
+        maintain, whose revisions are checked. When the aut-num is deleted the maintainers and
+        registrant of the prefixes it announced longest are tried automatically. Hits through a lead
+        carry found_via (and lead_strength weak for automatic name leads: the lead may be a later
+        holder); data.leads_checked lists every lead."""
+        return await call(service.asn_as_sets, asn, fresh=fresh, candidates=candidates)
 
     @server.tool(annotations=passive)
     async def spur_tag(tag: str, fresh: bool = False) -> dict[str, Any]:

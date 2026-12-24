@@ -912,10 +912,18 @@ def _former_holder(v: View, hints: Any) -> None:
                             for w in item.get("member_windows") or [])
         rows.append({"as_set": item.get("as_set"), "mnt_by": ", ".join(item.get("mnt_by") or []),
                      "admin_c": ", ".join(item.get("admin_c") or []), "org": ", ".join(item.get("org") or []),
-                     "member": windows or item.get("error") or ""})
+                     "member": windows or item.get("error") or "",
+                     "found_via": item.get("found_via") or "lists the ASN now (search)"})
     v.table("as-sets that listed it (RIPE database)", rows,
             [("as_set", "as-set"), ("member", "Member"), ("mnt_by", "Maintainer"), ("admin_c", "Admin-c"),
-             ("org", "Org")])
+             ("org", "Org")] + ([("found_via", "Found")] if any(i.get("found_via") for i in hints.get("as_sets") or [])
+                                else []))
+    leads = [dict(r, reached=f"{r.get('as_sets_reached', 0)} as-sets, {r.get('as_sets_listing_it', 0)} listing it")
+             for r in hints.get("leads_checked") or []]
+    v.table("Leads followed (the search sees current objects only)", leads,
+            [("lead", "Lead"), ("kind", "Kind"), ("basis", "From"), ("reached", "Result")])
+    if leads:
+        v.fact("Lead note", hints.get("lead_note"))
     v.table("Networks whose routing policy names it", [dict(r, policy_text="; ".join(r.get("policy") or []))
                                                        for r in hints.get("peers") or []],
             [("aut_num", "Aut-num"), ("as_name", "Name"), ("policy_text", "Policy")])
@@ -1242,7 +1250,10 @@ def _sandbox_search(p: dict, provider: str) -> View:
             v.fact("Spam-bot families (recipient list)", ", ".join(p["recipient_list_families"]), "muted")
     else:
         hi = p.get("high_score_count") or 0
-        head = f"{plural(n, 'sandbox sample')}" + (f" ({hi} scored 8+ by Triage)" if n else " mention it")
+        scored = p.get("scored_count", n)
+        head = f"{plural(n, 'sandbox sample')}" + (
+            (f" ({hi} of the {scored} newest scored 8+ by Triage)" if scored < n else f" ({hi} scored 8+ by Triage)")
+            if n else " mention it")
         dates = sorted(str(r.get("submitted") or "")[:10] for r in p.get("samples") or [] if isinstance(r, dict)
                        and r.get("submitted"))
         if dates:

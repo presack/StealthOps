@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.79).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.80).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -173,7 +173,7 @@ closed last time.
 | Historical DNS | `dns_history` (`scope` name/subdomains/both; a hostname's `both` = its own records + names under it, not the apex) | DNSDB / Validin; Mnemonic (free) without DNSDB |
 | Reverse NS/MX/CNAME/WHOIS | `reverse_lookup` (`kind="cname"`: every name whose CNAME pointed at one host, DNSDB) | DNSDB, ViewDNS, SecurityTrails |
 | **Co-movement** | `comove(names, controls=[...], window_hours=6, min_shared=2)` → `bulk_status`: names first seen on the same new IP within the window; `coordinated` or `weak` (a control moved too, or CDN space); `pairs` with shared moves and period; clusters link pairs sharing ≥ `min_shared` moves; `sensitivity` table; `comove(job_id=..., min_shared=3)` re-groups without new queries | passive DNS |
-| **Who held a deleted ASN** | `lookup(AS<n>)` → RIPEstat `former_holder_hints`; `asn_as_sets(AS<n>)` for any ASN (as-sets with dated membership, maintainer, peers) | RIPE database |
+| **Who held a deleted ASN** | `lookup(AS<n>)` → RIPEstat `former_holder_hints`; `asn_as_sets(AS<n>)` for any ASN (as-sets with dated membership, maintainer, peers); `candidates=[...]` (as-set, maintainer, org, the IP owner's name) finds as-sets that no longer list it | RIPE database |
 | **Who uses an IP** (VPN, proxy, residential proxy) | `lookup` (Spur block + `flags`); `bulk_lookup` for log lists (Spur is in the default set; `Spur` column); `spur_tag(<TAG>)` profiles one service (category, callback proxy, no-log, size) | Spur |
 | Shared TXT tokens | `record_search` | passive DNS |
 | Certificate transparency | `ct_search` | crt.sh, no key |
@@ -185,8 +185,8 @@ closed last time.
 | New relation items | `vt_relations_sweep(targets)` (default `itw_urls`): stores the full list, later runs report only new items; 1 call when page 1's total is unchanged. A first sweep's size is unknown until page 1: the plan gives `calls_needed_max` | VirusTotal |
 | **Malware ↔ infrastructure** | `malware_contacts` (samples that contacted, were downloaded from or link to a domain/IP/URL: VirusTotal, Hybrid Analysis, Triage, ThreatFox, URLhaus, merged per hash) | those keys |
 | Sibling samples | `similar_samples(kind, value)`: imphash, dhash_icon, signer, serial, yara, similar_to, ssdeep, family, tag ... (`file_lookup` lists the calls worth making in `file_summary.pivot_queries`) | abuse.ch, Hybrid Analysis, Triage |
-| File report / sandbox | `file_lookup` first (every source below side by side; `lookup` with a hash does the same), then `vt_file` (`behaviour=` for sandbox data), `bazaar_file` (MalwareBazaar + YARAify rules), `ha_file` (Hybrid Analysis), `triage_file` (Triage: extracted C2 config). MalwareBazaar's block adds ThreatFox C2 IOCs and URLhaus download URLs for the file; VirusTotal's adds IDS alerts (with destinations) and Sigma rules from its sandboxes | VirusTotal, abuse.ch, Hybrid Analysis, Triage |
-| Threat-intel pulses | `otx_pulse` (`focus=<ip>`: why `lookup` listed it) | OTX |
+| File report / sandbox | `file_lookup` first (every source below side by side; `lookup` with a hash does the same), then `vt_file` (`behaviour=` for sandbox data), `bazaar_file` (MalwareBazaar + YARAify rules), `ha_file` (Hybrid Analysis), `triage_file` (Triage: extracted C2 config, plus the run's connections with ports, DNS answers, HTTP requests and command lines). MalwareBazaar's block adds ThreatFox C2 IOCs and URLhaus download URLs for the file; VirusTotal's adds IDS alerts (with destinations) and Sigma rules from its sandboxes | VirusTotal, abuse.ch, Hybrid Analysis, Triage |
+| Threat-intel pulses | `otx_pulse` (`focus=<ip>`: why `lookup` listed it; `not_found_in_checked` is not a negative); `indicator_offset` pages indicators, `offset` entities | OTX |
 | Archived pages | `wayback_urls` (domain: archived URLs, slow), `wayback_versions`, `wayback_snapshot` | Wayback, no key |
 | Is a recurring name noise? | `baseline_check` | DNSDB, RIPEstat |
 | Case store / export | `case_*`, `export` (JSON/CSV defanged by default; `format="stix"` = STIX 2.1 bundle for MISP / OpenCTI, raw values) | local |
@@ -204,7 +204,7 @@ closed last time.
 | PeeringDB (`pdb`) | ASNs | What kind of network an AS is, self-reported. |
 | RIPEstat | IPs and ASNs | Holder, abuse contact, origin-AS history, transfers, RPKI, upstream neighbours, leased-space heuristic. |
 | ipinfo | IPs | Hosting company and country: what legal process needs. |
-| Hybrid Analysis (`ha`), Triage (`tg`) | domains, IPs | Sandbox samples that contacted it: evidence, not a verdict. Spam-bot runs that contacted hundreds of domains are tagged `spam_bot_recipient_list` (the name was on a mailing list); submitted pages of the site itself are counted apart. |
+| Hybrid Analysis (`ha`), Triage (`tg`) | domains, IPs | Sandbox samples that contacted it: evidence, not a verdict. Triage's IP search misses many contacted addresses (CDN ones especially): no hit says little. Spam-bot runs that contacted hundreds of domains are tagged `spam_bot_recipient_list` (the name was on a mailing list); submitted pages of the site itself are counted apart. |
 | Tor relays (`tr`) | IPs | Is it a Tor exit or relay (then the traffic isn't the operator's). |
 | Mnemonic (`mn`) | domains, IPs | Free passive DNS: runs only without a DNSDB key; the `dns_history` fallback. |
 | Spur | IPs | Who connects from or through the IP: VPN / proxy / Tor exit and its operator, residential or callback proxy networks on its devices, VPN entry IPs, client count, types and behaviours, protocols, and a profile of each service named. |
@@ -293,7 +293,7 @@ DNS to the target's own nameservers.
 - **URLScan:** cheap but rate-limited. Batch names into one query with `OR`, about 15 per query.
 - **Spur:** a paid query balance (`list_providers` shows queries left); 1 query per IP plus 1 per VPN / proxy
   service it profiles (cached a week, so repeats are free).
-- **Hybrid Analysis / Triage:** per-minute limits; `file_lookup` and `malware_contacts` cost one or two calls each.
+- **Hybrid Analysis / Triage:** per-minute limits; `file_lookup` and `malware_contacts` cost a few calls each (a Triage file report is 3-4 calls, a domain/IP search 1 + 5 summaries).
 - **Free and unmetered:** abuse.ch, Spamhaus DROP, PeeringDB, RIPEstat, crt.sh, Wayback (be polite: no tight loops).
 
 ## Workflow

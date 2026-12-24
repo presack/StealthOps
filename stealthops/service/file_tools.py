@@ -389,7 +389,8 @@ class SampleToolsMixin:
             fns = {
                 "malwarebazaar": lambda key, sk: abusech.bazaar_search(sk, text, key, limit=cap),
                 "hybridanalysis": lambda key, sk: hybridanalysis.search_terms(sk, text, key),
-                "triage": lambda key, sk: dict(triage.search(f"{sk}:{text}", key, limit=cap), source="triage"),
+                "triage": lambda key, sk: dict(triage.search(f"{sk}:{text}", key, limit=cap,
+                                                                   enrich_count=triage.ENRICH_SAMPLES), source="triage"),
             }
             results: dict[str, Any] = {}
             rows: list[dict[str, Any]] = []
@@ -418,8 +419,6 @@ class SampleToolsMixin:
                      for s in samples]
             if k in ("family", "tag"):
                 warnings.append("family and tag searches are broad: they list unrelated operators' samples")
-            if "triage" in results:
-                warnings.append("Triage search fields follow its documentation: not yet checked live")
             return self._envelope("similar_samples", target, target_type="pivot",
                                   results={"similar_samples": {"ok": True, "class": "summary",
                                                                "data": {"kind": k, "value": text,

@@ -12,6 +12,11 @@ Endpoints (shapes checked live 2026-12-24 on RIPE NCC's own AS3333 / AS-RIPENCC)
 - rest.db.ripe.net/ripe/as-set/<name>/versions -> versions.version[] {revision, date, operation, deleted}
 - rest.db.ripe.net/ripe/as-set/<name>/versions/<rev> and /ripe/aut-num/AS<n>
   -> objects.object[0].attributes.attribute[] {name, value}; 404 = no such object
+- rest.db.ripe.net/search.json?query-string=<mntner>&inverse-attribute=mnt-by&type-filter=as-set&flags=r
+  -> objects.object[] {type, primary-key.attribute[0].value}; 404 = none (checked 2026-12-24 on RIPE-NCC-MNT)
+The full-text search indexes CURRENT objects only: an as-set whose members no longer name the ASN is
+not found by the ASN.  Leads (an as-set name, a maintainer, an organisation or a holder name) reach
+it another way: as-sets maintained by the lead, whose revisions are then checked for the ASN.
 Leads, not attribution: an as-set lists the networks its maintainer meant to announce or accept.
 """
 
@@ -26,6 +31,7 @@ import requests
 from stealthops.enrichment.providers._shared import request_error
 
 FULLTEXT_URL = "https://apps.db.ripe.net/db-web-ui/api/rest/fulltextsearch/select"
+INVERSE_URL = "https://rest.db.ripe.net/search.json"
 REST_URL = "https://rest.db.ripe.net/ripe"
 TIMEOUT = (6, 30)           # the full-text search can be slow
 FULLTEXT_ROWS = 50
@@ -36,6 +42,19 @@ FULLTEXT_TTL = 7 * 86400
 VERSIONS_TTL = 86400
 REVISION_TTL = 30 * 86400   # a past revision never changes
 OBJECT_TTL = 86400
+INVERSE_TTL = 86400
+MAX_LEADS = 4               # leads checked per ASN
+MAX_LEAD_AS_SETS = 8        # as-sets reached through leads whose revisions are checked
+LEAD_FANOUT = 3             # maintainers / organisations followed per free-text lead
+LEAD_ROWS = 100
+_AS_SET_RE = re.compile(r"(?i)^(?:AS\d+:)?AS-[A-Z0-9_:-]+$")
+_ORG_RE = re.compile(r"(?i)^ORG-[A-Z0-9-]+$")
+_MNT_RE = re.compile(r"(?i)^(?:[A-Z0-9][A-Z0-9_-]*-MNT|MNT-[A-Z0-9_-]+)$")
+# Registry maintainers sit on every allocation: never a lead to the holder.
+RIR_MNT_RE = re.compile(r"(?i)^(?:RIPE-NCC|RIPE-DBM|APNIC|AFRINIC|LACNIC|ARIN|IANA)\b|-HM-MNT$|^RIPE-NCC-")
+_COMPANY_SUFFIX_RE = re.compile(r"(?i)[\s,]+(?:O[UÜ]|LLC|LTD\.?|LIMITED|GMBH|S\.?R\.?L\.?|S\.?A\.?|AB|B\.?V\.?|"
+                                r"INC\.?|CORP\.?|CO\.?|OOO|LLP|SIA|UAB|SP\. Z O\.O\.|KFT|S\.?R\.?O\.?)$")
+NO_PAST_SEARCH = "no current as-set lists it (the search can't see past revisions)"
 HEADERS = {"Accept": "application/json", "User-Agent": "stealthops"}
 POLICY_ATTRS = ("import", "export", "mp-import", "mp-export", "default", "mp-default")
 _FRESH: ContextVar[bool] = ContextVar("ripedb_fresh", default=False)
@@ -74,22 +93,139 @@ def asn_token(asn: int) -> re.Pattern[str]:
     return re.compile(rf"(?i)(?<![\w-])AS{int(asn)}(?![\w-])")
 
 
-def fulltext(asn: int, object_type: str) -> tuple[list[str], str | None]:
-    """Primary keys of the RIPE objects of one type whose text mentions AS<n> (current objects)."""
-    def fetch() -> tuple[list[str], str | None]:
-        body, err, _ = _get_json(FULLTEXT_URL, {"q": f"AS{int(asn)} AND object-type:{object_type}",
-                                                "wt": "json", "rows": FULLTEXT_ROWS})
+def _fulltext_hits(query: str, rows: int) -> tuple[list[list[str]], str | None]:
+    """[[object-type, lookup-key]] for a full-text query (current objects only)."""
+    def fetch() -> tuple[Any, str | None]:
+        body, err, _ = _get_json(FULLTEXT_URL, {"q": query, "wt": "json", "rows": rows})
         if err or not isinstance(body, dict):
-            return [], err or "ripedb: empty full-text answer"
-        keys: list[str] = []
+            return None, err or "ripedb: empty full-text answer"
+        hits: list[list[str]] = []
         for doc in (body.get("result") or {}).get("docs") or []:
             fields = {s.get("str", {}).get("name"): s.get("str", {}).get("value")
                       for s in (doc.get("doc") or {}).get("strs") or [] if isinstance(s, dict)}
-            if fields.get("object-type") == object_type and fields.get("lookup-key"):
-                keys.append(str(fields["lookup-key"]))
+            if fields.get("object-type") and fields.get("lookup-key"):
+                hits.append([str(fields["object-type"]), str(fields["lookup-key"])])
+        return hits, None
+    value, err = _cached("ripedb:fulltext", f"q:{rows}:{query}", FULLTEXT_TTL, fetch)
+    return [list(h) for h in value or []], err
+
+
+def fulltext(asn: int, object_type: str) -> tuple[list[str], str | None]:
+    """Primary keys of the RIPE objects of one type whose text mentions AS<n> (current objects)."""
+    hits, err = _fulltext_hits(f"AS{int(asn)} AND object-type:{object_type}", FULLTEXT_ROWS)
+    return [k for t, k in hits if t == object_type], err
+
+
+def inverse(attribute: str, value: str, object_type: str) -> tuple[list[str], str | None]:
+    """Primary keys of current objects of one type whose `attribute` is `value` (e.g. as-sets with
+    mnt-by X).  Exact, unlike the full-text search; [] when there are none."""
+    def fetch() -> tuple[Any, str | None]:
+        body, err, status = _get_json(INVERSE_URL, {"query-string": value, "inverse-attribute": attribute,
+                                                    "type-filter": object_type, "flags": "r"})
+        if status == 404:
+            return [], None
+        if err:
+            return None, err
+        keys: list[str] = []
+        for obj in ((body or {}).get("objects") or {}).get("object") or []:
+            if not isinstance(obj, dict) or obj.get("type") != object_type:
+                continue
+            attrs = ((obj.get("primary-key") or {}).get("attribute")) or [{}]
+            key = attrs[0].get("value") if isinstance(attrs[0], dict) else None
+            if key and key not in keys:
+                keys.append(str(key))
         return keys, None
-    value, err = _cached("ripedb:fulltext", f"{object_type}:AS{int(asn)}", FULLTEXT_TTL, fetch)
-    return list(value or []), err
+    found, err = _cached("ripedb:inverse", f"{attribute}:{object_type}:{value.upper()}", INVERSE_TTL, fetch)
+    return list(found or []), err
+
+
+def name_token(text: str) -> str:
+    """A holder name without its company suffix ("Example OU" -> "Example")."""
+    name = re.sub(r"\s+", " ", str(text or "")).strip().strip("\"'")
+    for _ in range(2):
+        name = _COMPANY_SUFFIX_RE.sub("", name).strip()
+    return name
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def lead_kind(lead: str) -> str:
+    text = str(lead or "").strip()
+    if _AS_SET_RE.match(text):
+        return "as-set"
+    if _ORG_RE.match(text):
+        return "organisation"
+    if _MNT_RE.match(text):
+        return "maintainer"
+    return "name"
+
+
+def resolve_lead(lead: str) -> dict[str, Any]:
+    """as-sets a lead reaches: {lead, kind, as_sets, via?, error?}.  as-set name -> itself; maintainer ->
+    as-sets it maintains; organisation -> as-sets naming it or maintained by its maintainers; a name ->
+    the full-text search's as-sets / maintainers / organisations whose key contains the name."""
+    text = str(lead or "").strip()
+    kind = lead_kind(text)
+    out: dict[str, Any] = {"lead": text, "kind": kind, "as_sets": []}
+    sets: list[str] = out["as_sets"]
+    errors: list[str] = []
+
+    def add(keys: list[str]) -> None:
+        for key in keys:
+            if key.upper() not in (k.upper() for k in sets):
+                sets.append(key)
+
+    def by_mntner(mnt: str) -> None:
+        if RIR_MNT_RE.search(mnt):
+            return
+        keys, err = inverse("mnt-by", mnt, "as-set")
+        if err:
+            errors.append(err)
+        add(keys)
+
+    def by_org(org: str) -> None:
+        keys, err = inverse("org", org, "as-set")
+        if err:
+            errors.append(err)
+        add(keys)
+        mnts, err = inverse("org", org, "mntner")
+        if err:
+            errors.append(err)
+        for mnt in mnts[:LEAD_FANOUT]:
+            by_mntner(mnt)
+
+    if kind == "as-set":
+        add([text.upper()])
+    elif kind == "maintainer":
+        by_mntner(text.upper())
+    elif kind == "organisation":
+        by_org(text.upper())
+    else:
+        token = name_token(text)
+        squashed = _squash(token)
+        if len(squashed) < 3:
+            out["error"] = "name too short to search"
+            return out
+        phrase = token.replace('"', " ")
+        hits, err = _fulltext_hits(f'"{phrase}" AND (object-type:as-set OR object-type:mntner OR '
+                                   "object-type:organisation)", LEAD_ROWS)
+        if err:
+            errors.append(err)
+        named = [(t, k) for t, k in hits if squashed in _squash(k)]
+        orgs = [k for t, k in hits if t == "organisation"]
+        add([k for t, k in named if t == "as-set"])
+        mnts = [k for t, k in named if t == "mntner" and not RIR_MNT_RE.search(k)]
+        for mnt in mnts[:LEAD_FANOUT]:
+            by_mntner(mnt)
+        for org in orgs[:LEAD_FANOUT]:
+            by_org(org)
+        out["via"] = {"as_sets": [k for t, k in named if t == "as-set"][:10], "maintainers": mnts[:LEAD_FANOUT],
+                      "organisations": orgs[:LEAD_FANOUT]}
+    if errors:
+        out["error"] = errors[0]
+    return out
 
 
 def _attributes(body: Any) -> list[tuple[str, str]]:
@@ -238,16 +374,70 @@ def peers(asn: int) -> tuple[list[dict[str, Any]], str | None]:
     return found, err
 
 
-def holder_hints(asn: int, fresh: bool = False) -> dict[str, Any]:
-    """former_holder_hints for AS<n>: as-sets (with dated membership), peers and the aut-num's state."""
+def holder_hints(asn: int, fresh: bool = False, candidates: list[str] | None = None,
+                 lead_fn: Any = None) -> dict[str, Any]:
+    """former_holder_hints for AS<n>: as-sets (with dated membership), peers and the aut-num's state.
+    candidates: as-set names / maintainers / organisations / names to check through their revision
+    history (always).  lead_fn() -> [{value, basis}]: automatic leads, asked only when the aut-num
+    is gone (the full-text search cannot see an as-set that no longer lists the ASN)."""
     token = _FRESH.set(bool(fresh))
     try:
-        return _holder_hints(int(asn))
+        return _holder_hints(int(asn), candidates or [], lead_fn)
     finally:
         _FRESH.reset(token)
 
 
-def _holder_hints(asn: int) -> dict[str, Any]:
+def _clean_leads(leads: list[Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in leads:
+        lead = dict(item) if isinstance(item, dict) else {"value": item}
+        value = re.sub(r"\s+", " ", str(lead.get("value") or "")).strip()
+        if not value or value.upper() in seen or RIR_MNT_RE.search(value):
+            continue
+        seen.add(value.upper())
+        out.append(dict(lead, value=value))
+    return out
+
+
+def _check_leads(asn: int, leads: list[dict[str, Any]], skip: set[str], out: dict[str, Any]) -> None:
+    """Follow leads to as-sets, check those as-sets' revisions for the ASN; hits join out["as_sets"]
+    with found_via."""
+    resolved = _parallel(lambda lead: resolve_lead(lead["value"]), leads, workers=4)
+    origin: dict[str, dict[str, Any]] = {}
+    rows: list[dict[str, Any]] = []
+    for lead, res in zip(leads, resolved):
+        row = {k: v for k, v in {"lead": lead["value"], "kind": res.get("kind"), "basis": lead.get("basis"),
+                                 "given": bool(lead.get("given")), "as_sets_reached": len(res["as_sets"]),
+                                 "via": res.get("via"), "error": res.get("error")}.items()
+               if v not in (None, False)}
+        rows.append(row)
+        for name in res["as_sets"]:
+            if name.upper() not in skip and name.upper() not in origin:
+                origin[name.upper()] = {"name": name, "lead": lead}
+    picked = list(origin.values())[:MAX_LEAD_AS_SETS]
+    histories = _parallel(lambda item: as_set_history(item["name"], asn), picked, workers=4)
+    hits: dict[str, int] = {}
+    for item, hist in zip(picked, histories):
+        if not hist.get("member_windows"):
+            continue
+        lead = item["lead"]
+        hist["found_via"] = (f"candidate {lead['value']}" if lead.get("given")
+                             else f"name lead ({lead['value']}" + (f", {lead['basis']}" if lead.get("basis") else "")
+                             + ")")
+        hist["lead_strength"] = "given" if lead.get("given") else "weak"
+        out.setdefault("as_sets", []).append(hist)
+        hits[lead["value"]] = hits.get(lead["value"], 0) + 1
+    for row in rows:
+        row["as_sets_listing_it"] = hits.get(row["lead"], 0)
+    out["leads_checked"] = rows
+    if len(origin) > MAX_LEAD_AS_SETS:
+        out["lead_as_sets_not_checked"] = len(origin) - MAX_LEAD_AS_SETS
+    out["lead_note"] = ("as-sets reached through a name lead (maintainer, organisation or holder name of the "
+                        "ASN's prefixes) are weaker than a direct listing: the lead may be a later holder")
+
+
+def _holder_hints(asn: int, candidates: list[str], lead_fn: Any) -> dict[str, Any]:
     out: dict[str, Any] = {"asn": asn, "note": LEAD_NOTE}
     attrs, obj_err = get_object("aut-num", f"AS{asn}")
     if obj_err:
@@ -268,11 +458,32 @@ def _holder_hints(asn: int) -> dict[str, Any]:
     out["as_sets"] = [s for s in sets if s.get("member_windows") or s.get("error")]
     if len(names) > MAX_AS_SETS:
         out["as_sets_not_checked"] = len(names) - MAX_AS_SETS
+    leads = [{"value": c, "given": True, "basis": "given"} for c in candidates]
+    if out.get("aut_num_deleted") and lead_fn is not None:
+        try:
+            leads += list(lead_fn() or [])
+        except Exception as exc:  # a lead source never breaks the hints
+            out["leads_error"] = f"{type(exc).__name__}: {exc}"[:160]
+    leads = _clean_leads(leads)
+    given = [lead for lead in leads if lead.get("given")]
+    auto = [lead for lead in leads if not lead.get("given")]
+    leads = given[:MAX_LEADS * 2] + auto[:max(0, MAX_LEADS - len(given))]
+    if leads:
+        _check_leads(asn, leads, {n.upper() for n in names[:MAX_AS_SETS]}, out)
     peer_rows, peer_err = peers(asn)
     out["peers"] = peer_rows
     if peer_err:
         out["peers_error"] = peer_err
     return out
+
+
+def no_hint_text(hints: dict[str, Any]) -> str:
+    """Origin-history wording when no as-set window covers a period."""
+    leads = [r["lead"] for r in hints.get("leads_checked") or []]
+    text = "no current holder; " + NO_PAST_SEARCH
+    if leads:
+        text += f"; leads checked: {', '.join(leads[:4])}"
+    return text
 
 
 def window_text(window: dict[str, Any]) -> str:
@@ -290,5 +501,6 @@ def hint_for_period(hints: dict[str, Any], first: str | None, last: str | None) 
             w_lo, w_hi = w.get("from") or "", w.get("to") or "9999"
             if w_lo <= hi and lo <= w_hi:
                 mnt = ", ".join(item.get("mnt_by") or []) or "?"
-                out.append(f"{item['as_set']} (mnt-by {mnt}, {window_text(w)})")
+                via = f"; via {item['found_via']}" if item.get("found_via") else ""
+                out.append(f"{item['as_set']} (mnt-by {mnt}, {window_text(w)}{via})")
     return out

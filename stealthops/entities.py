@@ -109,6 +109,8 @@ def former_holder_entities(hints: dict[str, Any], source: str = "ripestat") -> l
         for window in item.get("member_windows") or []:
             end = window.get("to") or ("now" if window.get("still_listed") else "?")
             relation = f"as-set listing AS{asn}, {window.get('from') or '?'}-{end}"
+            if item.get("found_via"):
+                relation += f" (found via {item['found_via']})"
             extra = {"first_seen": window.get("from"), "last_seen": window.get("to")}
             out.append(_entity("rir_handle", item["as_set"], source, relation, kind="as-set",
                                link=link + item["as_set"], **extra))
