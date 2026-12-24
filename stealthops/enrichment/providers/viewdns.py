@@ -11,6 +11,25 @@ import requests
 from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, env_flag, extract_domain_from_url, passive_only_active, short_http_error
 
 
+_EPP_URL_RE = re.compile(r"\s*\(?\s*https?://\S*\)?\s*$")
+
+
+def epp_statuses(value: Any) -> list[str]:
+    """EPP status codes from a WHOIS status field: "clientTransferProhibited https://icann.org/epp#...",
+    "client Transfer Prohibited" or comma / newline separated lists -> camelCase tokens, deduplicated."""
+    parts = value if isinstance(value, list) else re.split(r"[\n,;]+", str(value or ""))
+    out: list[str] = []
+    for part in parts:
+        text = _EPP_URL_RE.sub("", str(part or "")).strip()
+        if not text:
+            continue
+        words = [w for w in re.split(r"[\s_-]+", text) if w]
+        token = words[0][:1].lower() + words[0][1:] + "".join(w[:1].upper() + w[1:] for w in words[1:])
+        if token and token not in out:
+            out.append(token)
+    return out
+
+
 def run(target: str, key: str) -> dict[str, Any]:
     target_type, normalized = classify_target(target)
     if target_type == "ip":
@@ -94,7 +113,7 @@ def run(target: str, key: str) -> dict[str, Any]:
             host = str((row.get("Address") or row.get("address") or "") if isinstance(row, dict) else row).strip().rstrip(".").lower()
             if host and host not in name_servers:
                 name_servers.append(host)
-        status = [part.split()[0] for part in re.split(r"[\n,]+", str(reg_dict.get("status") or "")) if part.strip()]
+        status = epp_statuses(reg_dict.get("status"))
         out.update({
             "registrar_iana_id": (node.get("registrarIANAID") or None) if isinstance(node, dict) else None,
             "whois_name_servers": name_servers,

@@ -18,6 +18,7 @@ from stealthops.console_parse import (
 
 
 _ACTIVITY = {
+    "asn_as_sets": "Searching the RIPE database for as-sets and peers naming the ASN",
     "email_auth": "Reading mail authentication records",
     "dns_history": "Reading passive DNS history",
     "file_lookup": "Asking the malware sources (VirusTotal, MalwareBazaar, Hybrid Analysis, Triage)",

@@ -107,6 +107,7 @@ from stealthops.service.active_tools import ActiveToolsMixin
 from stealthops.service.archive_tools import ArchiveToolsMixin
 from stealthops.service.otx_tools import OtxToolsMixin
 from stealthops.service.spur_tools import SpurToolsMixin
+from stealthops.service.ripedb_tools import RipeDbToolsMixin
 from stealthops.service.abuse_tools import AbuseToolsMixin
 from stealthops.service.file_tools import FileToolsMixin, SampleToolsMixin
 from stealthops.service.vt_sweep_tools import VtSweepMixin
@@ -182,6 +183,7 @@ class StealthService(
     ArchiveToolsMixin,
     OtxToolsMixin,
     SpurToolsMixin,
+    RipeDbToolsMixin,
     AbuseToolsMixin,
     FileToolsMixin,
     SampleToolsMixin,

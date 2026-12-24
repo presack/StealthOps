@@ -119,7 +119,63 @@ def run(target: str, key: str | None = None) -> dict[str, Any]:
         if rows:
             out["transfers"] = rows
 
+    if not str(out.get("holder") or "").strip():
+        # A deleted aut-num: as-overview has no holder and the RIPE database no versions.
+        from stealthops.enrichment.providers import ripedb
+        out["former_holder_hints"] = ripedb.holder_hints(int(normalized))
     return out
+
+
+ORIGIN_HOLDER_LOOKUPS = 4   # distinct past origins checked with as-overview
+ORIGIN_HINT_LOOKUPS = 2     # of those without a holder, how many get RIPE database hints
+
+
+def _annotate_origins(out: dict[str, Any]) -> None:
+    """origin_history rows get origin_holder (RIPEstat as-overview); an origin with no holder (deleted
+    aut-num) gets origin_holder_hints: the as-sets that listed it during that row's period."""
+    rows = out.get("origin_history") or []
+    if not rows:
+        return
+    known: dict[str, str] = {}
+    current = [str(o) for o in out.get("current_origins") or []]
+    holders = out.get("current_origin_holders") or []
+    if len(current) == len(holders):
+        known.update(zip(current, holders))
+    todo = []
+    for row in rows:
+        origin = str(row.get("origin") or "")
+        if origin.isdigit() and origin not in known and origin not in todo:
+            todo.append(origin)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        answers = dict(zip(todo[:ORIGIN_HOLDER_LOOKUPS],
+                           pool.map(lambda o: _get("as-overview", f"AS{o}"), todo[:ORIGIN_HOLDER_LOOKUPS])))
+    if answers:
+        out["calls_made"] = int(out.get("calls_made") or 0) + len(answers)
+    empty: list[str] = []
+    for origin, (data, err) in answers.items():
+        if err:
+            continue
+        holder = str(data.get("holder") or "").strip()
+        known[origin] = holder
+        if not holder:
+            empty.append(origin)
+    hints: dict[str, dict[str, Any]] = {}
+    if empty:
+        from stealthops.enrichment.providers import ripedb
+        for origin in empty[:ORIGIN_HINT_LOOKUPS]:
+            hints[origin] = ripedb.holder_hints(int(origin))
+    for row in rows:
+        origin = str(row.get("origin") or "")
+        if known.get(origin):
+            row["origin_holder"] = known[origin]
+        elif origin in hints:
+            from stealthops.enrichment.providers import ripedb
+            row["origin_holder"] = None
+            found = ripedb.hint_for_period(hints[origin], row.get("first_seen"), row.get("last_seen"))
+            row["origin_holder_hints"] = found or ["no current holder; no as-set listed this ASN in this period"]
+    if hints:
+        out["origin_holder_hints"] = hints
 
 
 def summary(payload: dict[str, Any]) -> str:
@@ -410,6 +466,7 @@ def _ip(ip: str) -> dict[str, Any]:
         out["abuse_contacts"] = [str(v) for v in abuse["abuse_contacts"]][:10]
 
     _apply_phase_two(ip, out, prefix, origins, round_two)
+    _annotate_origins(out)
 
     reasons = leasing_signals(out)
     if len(reasons) >= 2 or (reasons and reasons[0].startswith("announced by an AS")):

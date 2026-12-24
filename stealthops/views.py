@@ -900,6 +900,32 @@ def _spamhaus(p: dict) -> View:
     return v
 
 
+def _former_holder(v: View, hints: Any) -> None:
+    """RIPE database leads for an ASN with no holder (deleted aut-num): as-sets and peers."""
+    if not isinstance(hints, dict):
+        return
+    if hints.get("aut_num_note"):
+        v.fact("Aut-num object", hints["aut_num_note"], "warn")
+    rows = []
+    for item in hints.get("as_sets") or []:
+        windows = ", ".join(f"{w.get('from') or '?'} to {w.get('to') or ('now' if w.get('still_listed') else '?')}"
+                            for w in item.get("member_windows") or [])
+        rows.append({"as_set": item.get("as_set"), "mnt_by": ", ".join(item.get("mnt_by") or []),
+                     "admin_c": ", ".join(item.get("admin_c") or []), "org": ", ".join(item.get("org") or []),
+                     "member": windows or item.get("error") or ""})
+    v.table("as-sets that listed it (RIPE database)", rows,
+            [("as_set", "as-set"), ("member", "Member"), ("mnt_by", "Maintainer"), ("admin_c", "Admin-c"),
+             ("org", "Org")])
+    v.table("Networks whose routing policy names it", [dict(r, policy_text="; ".join(r.get("policy") or []))
+                                                       for r in hints.get("peers") or []],
+            [("aut_num", "Aut-num"), ("as_name", "Name"), ("policy_text", "Policy")])
+    if rows or hints.get("peers"):
+        v.fact("Note", hints.get("note"))
+    for key in ("as_sets_error", "peers_error", "aut_num_error"):
+        if hints.get(key):
+            v.fact("Failed: RIPE database", str(hints[key]), "warn")
+
+
 def _ripestat(p: dict) -> View:
     v = View()
     if p.get("target_type") == "ip":
@@ -927,9 +953,13 @@ def _ripestat(p: dict) -> View:
         v.table("Registered networks (most specific first)", p.get("networks"),
                 ["range", "name", "org", "status", "country", "created", "source"])
         v.table("Route objects", p.get("route_objects"), ["route", "origin", "maintainer", "source", "created"])
-        v.table("Origin history", p.get("origin_history"),
-                [("origin", "Origin AS"), ("prefix", "Prefix"), ("first_seen", "First seen"),
-                 ("last_seen", "Last seen"), ("current", "Current")])
+        origin_rows = [dict(r, holder_seen=r.get("origin_holder") or "; ".join(r.get("origin_holder_hints") or []))
+                       for r in p.get("origin_history") or [] if isinstance(r, dict)]
+        columns = [("origin", "Origin AS"), ("prefix", "Prefix"), ("first_seen", "First seen"),
+                   ("last_seen", "Last seen"), ("current", "Current")]
+        if any(r.get("holder_seen") for r in origin_rows):
+            columns.insert(1, ("holder_seen", "Holder (or as-set hint)"))
+        v.table("Origin history", origin_rows, columns)
         if p.get("rpki_invalid"):
             v.fact("RPKI", p.get("rpki_note") or "Invalid", "warn")
         v.table("RPKI", p.get("rpki"), ["origin", "prefix", "status"])
@@ -950,6 +980,7 @@ def _ripestat(p: dict) -> View:
         v.headline(head, _flag_tone("ripestat", p))
         v.fact("Country", p.get("country"))
         v.fact("Registry", p.get("rir"))
+        _former_holder(v, p.get("former_holder_hints"))
         if p.get("is_announced") is not None:
             v.fact("Announced", yes_no(p["is_announced"]), None if p["is_announced"] else "warn")
         v.fact("Upstreams seen", p.get("observed_upstreams"))

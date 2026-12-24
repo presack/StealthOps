@@ -246,7 +246,7 @@ STABLE_METHODS = (
     "shodan_search", "shodan_history", "censys_search", "censys_history", "censys_credits", "fingerprint_search", "bulk_lookup", "bulk_status", "baseline_check",
     "case_open", "case_close", "case_list", "case_show", "case_tag", "case_add", "export",
     "evidence_list", "evidence_get", "active_fetch", "asset_hash", "vt_download", "vt_file",
-    "wayback_versions", "wayback_snapshot", "wayback_urls", "otx_pulse", "spur_tag", "whois_history", "whois_history_bulk", "bazaar_file",
+    "wayback_versions", "wayback_snapshot", "wayback_urls", "otx_pulse", "spur_tag", "asn_as_sets", "whois_history", "whois_history_bulk", "bazaar_file",
     "ha_file",
     "triage_file",
     "file_lookup",

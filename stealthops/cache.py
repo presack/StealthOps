@@ -11,6 +11,10 @@ import time
 _TTL_TRAINING = 86400    # 24 h — training mode
 _TTL_DEFAULT  = 21600    # 6 h  — personal and server modes
 _SWEEP_AGE    = 172800   # 48 h — sweep threshold
+# Scopes whose readers use a longer TTL (records that never change, remembered quota blocks): the
+# startup sweep keeps them up to _LONG_SWEEP_AGE.
+LONG_LIVED_SCOPES = ("vt:whois_history:raw", "wayback:snapshot", "quota_block", "ripedb:")
+_LONG_SWEEP_AGE = 400 * 86400
 
 
 LEGACY_RELATIVE_PATH = os.path.join("cache", "stealthops.db")  # default before v1.1.43 (per working directory)
@@ -175,11 +179,15 @@ def delete(target: str, scope: str) -> bool:
 
 def sweep() -> None:
     """Delete entries older than 48 hours. Called once at app startup."""
-    cutoff = int(time.time()) - _SWEEP_AGE
+    now = int(time.time())
+    cutoff = now - _SWEEP_AGE
+    long_lived = " AND ".join("scope NOT LIKE ?" for _ in LONG_LIVED_SCOPES)
     try:
         conn = _open()
         try:
-            conn.execute("DELETE FROM result_cache WHERE fetched_at < ?", (cutoff,))
+            conn.execute(f"DELETE FROM result_cache WHERE fetched_at < ? AND {long_lived}",
+                         (cutoff, *[s.replace("%", "") + "%" for s in LONG_LIVED_SCOPES]))
+            conn.execute("DELETE FROM result_cache WHERE fetched_at < ?", (now - _LONG_SWEEP_AGE,))
             conn.commit()
         finally:
             conn.close()

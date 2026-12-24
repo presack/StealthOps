@@ -36,6 +36,7 @@ def _answers(holder: str, route_created_days: int, current_since_days: int) -> d
             _rec(("route", "198.51.100.0/24"), ("descr", "Proxy-registered route object"), ("origin", "AS64500"),
                  ("created", _day(3) + "Z"), ("source", "MIRROR")),
         ]},
+        "as-overview": {"holder": "Past Net"},
         "routing-history": {"query_endtime": now, "by_origin": [
             {"origin": "64500", "prefixes": [{"prefix": "198.51.100.0/24", "timelines": [
                 {"starttime": _day(current_since_days), "endtime": now}]}]},
@@ -82,7 +83,9 @@ class TestRipestatIp:
         _serve(netjail, _answers("OTHERNET - Other Networks", 40, 60))
         out = ripestat.run(IP, None)
         # 5 first-round calls + transfer-history, rpki-validation, historical-whois and its oldest version
-        assert out["calls_made"] == 9 and len(netjail.calls) == 9
+        # + as-overview of the past origin AS64501
+        assert out["calls_made"] == 10 and len(netjail.calls) == 10
+        assert [r.get("origin_holder") for r in out["origin_history"] if r["origin"] == "64501"] == ["Past Net"]
         assert out["networks"][0]["name"] == "EXAMPLE-HOSTING-NET"  # most specific first
         assert out["registrant"] == "Example Hosting Ltd"  # words, not the ORG- handle
         assert out["geofeed_url"] == "https://geo.example/feed.csv"

@@ -37,7 +37,24 @@ NS_WINDOW_NOTE = ("from/to = first/last snapshot that shows the name servers und
                   "VirusTotal samples WHOIS irregularly, so the true window can start as early as `after` "
                   "(previous snapshot) and end as late as `before` (next snapshot)")
 WHOIS_HISTORY_SCOPE = "vt:whois_history:raw"  # unversioned (cache._UNVERSIONED_PREFIXES): raw pages
-WHOIS_HISTORY_TTL = 86400
+WHOIS_HISTORY_TTL = 30 * 86400  # past snapshots never change; STEALTHOPS_WHOIS_HISTORY_TTL overrides
+
+
+def history_ttl() -> int:
+    """Seconds raw VirusTotal WHOIS-history pages stay cached: STEALTHOPS_WHOIS_HISTORY_TTL as seconds
+    or with a d / h suffix (30d, 12h); default 30 days.  fresh=True always refetches."""
+    import os
+    text = str(os.environ.get("STEALTHOPS_WHOIS_HISTORY_TTL") or "").strip().lower()
+    try:
+        if text.endswith("d"):
+            return max(0, int(float(text[:-1]) * 86400))
+        if text.endswith("h"):
+            return max(0, int(float(text[:-1]) * 3600))
+        if text:
+            return max(0, int(float(text)))
+    except ValueError:
+        pass
+    return WHOIS_HISTORY_TTL
 MAX_PAGES = 10
 BULK_MAX_PAGES = 3
 PIVOT_NOTE = ("VirusTotal replaces contact values with a keyed hash: an equal hash on two domains is a lead "
@@ -155,7 +172,7 @@ class WhoisHistoryMixin:
         page_cursor = cursor
         for _ in range(max_pages):
             key = f"{domain}\x1f{limit}\x1f{(page_cursor or '').encode().hex()}"
-            hit = None if fresh else cache.get(key, WHOIS_HISTORY_SCOPE, ttl=WHOIS_HISTORY_TTL)
+            hit = None if fresh else cache.get(key, WHOIS_HISTORY_SCOPE, ttl=history_ttl())
             if hit:
                 raw, fetched = hit
                 out["cached_pages"] += 1
@@ -363,7 +380,7 @@ class WhoisHistoryMixin:
             if len(asked) != len(clean):
                 warnings.append(f"{len(asked) - len(clean)} duplicate, non-domain or empty entries dropped")
             uncached = [d for d in clean if fresh or not cache.get(f"{d}\x1f40\x1f", WHOIS_HISTORY_SCOPE,
-                                                                   ttl=WHOIS_HISTORY_TTL)]
+                                                                   ttl=history_ttl())]
             self._sync_vt_budget()
             limits = budget.limits_for("virustotal") if self.enforce_budgets else {}
             remaining = (budget.snapshot("virustotal").get("remaining") or {}) if self.enforce_budgets else {}
@@ -466,6 +483,7 @@ class WhoisHistoryMixin:
             "possible_privacy_email_domains": summary.get("possible_privacy_email_domains") or [],
             "more_history": bool(view.get("next_cursor")),
             "from_cache": bool(view.get("pages")) and view.get("cached_pages") == view.get("pages"),
+            "cached_at": view.get("cached_at"),
         }
         if ns_filter:
             row["registrars_while_on_ns"] = wh.registrars_on_ns(view.get("periods") or [], ns_filter)

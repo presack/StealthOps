@@ -190,7 +190,9 @@ fp <kind> <value> [count]     hosts sharing a fingerprint: favicon, html, title,
 urlscan search <query>        search existing urlscan.io scans (never submits a scan)
 urlscan result <uuid>         a stored scan: page, scripts, trackers, statically decoded payloads
 otx pulse <id> [type=domain,ip] one OTX pulse: description, references, its indicators (n=N; more)
+                              focus=<ip|domain> [confirm]: why it is linked (direct, URL host, or via passive DNS)
 spur tag <TAG>                  Spur's profile of a VPN / proxy service (category, callback proxy, no-log, size)
+as-sets <ASN>                   RIPE database as-sets that list or listed an ASN (dated, maintainer), peers naming it
 whois history <domain>        dated WHOIS snapshots (VirusTotal): registrar at creation, transfers,
                               re-registration, privacy service; pages=N for older, all = every contact
 wb urls [domain] [n=N]        archived URLs under a domain (Wayback; slow, 25-60 s)
@@ -491,8 +493,9 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 | `censys_credits` | Censys organization credit balance and expiry (free) | Censys only |
 | `fingerprint_search` | Hosts sharing a favicon, title/HTML/header/DOM hash, JARM or certificate; favicon/title/HTML hashes can be computed from files in the evidence store | Shodan only |
 | `ct_search` | Certificate-transparency names for a domain and its subdomains (crt.sh), with validity windows, issuers and names on other domains sharing a certificate | crt.sh only |
+| `asn_as_sets` | RIPE database leads for an ASN: as-sets that list it now or listed it in an earlier, dated revision (maintainer, admin-c, organisation) and networks whose routing policy names it. RIPEstat adds the same block (`former_holder_hints`) on its own when an ASN has no holder (deleted aut-num), and past origins in an IP's origin history get their holder or as-set hint | RIPE database (keyless) |
 | `spur_tag` | Spur's profile of one VPN / proxy service (tag names come from `lookup`'s Spur data, e.g. PROTON_VPN, NEXUS_PROXY): categories, callback proxy, no-log, protocols, resellers, size. 1 Spur query, cached a week | Spur only |
-| `otx_pulse` | One AlienVault OTX pulse (IDs come from `lookup`'s OTX pulses): author, dates, TLP, malware families, ATT&CK IDs, curated/aggregator flags, description and references (returned as untrusted text), and its indicators, paged, as entities "co-listed in OTX pulse <id>" | OTX only |
+| `otx_pulse` | One AlienVault OTX pulse (IDs come from `lookup`'s OTX pulses): author, dates, TLP, malware families, ATT&CK IDs, curated/aggregator flags, description and references (returned as untrusted text), and its indicators, paged, as entities "co-listed in OTX pulse <id>" (URL hosts too). `focus=<indicator>` says why an indicator is linked: listed itself, host of a listed URL, or not listed (the pulse's domains to check in passive DNS; `confirm=True` checks them) | OTX only (confirm: passive DNS) |
 | `whois_history` | Dated WHOIS snapshots of a registered domain (VirusTotal historical WHOIS, public key) collapsed into periods with the changes between them: registrar transfers, re-registrations, name-server and registrant-contact changes, privacy services; registrar at creation. VirusTotal hashes contact values: equal hashes are a lead, privacy-service and placeholder values are flagged | VirusTotal only |
 | `whois_history_bulk` | The same for up to 500 domains as a background job (poll with `bulk_status`), budget planned first; flags registrant values shared by several domains | VirusTotal only |
 | `registration_batches` | Which domains were registered together: per domain the NS pair at registration, the registrar while on it, creation date and first passive-DNS sighting; per shared pair, how many domains use it. Graded batch / DNS-timing batch / same registrar / pair only, with the matched siblings and day gaps; re-registered domains flagged. Background job (`bulk_status`) | VirusTotal + passive DNS only |

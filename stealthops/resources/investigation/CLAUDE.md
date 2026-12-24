@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.78).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.79).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -173,6 +173,7 @@ closed last time.
 | Historical DNS | `dns_history` (`scope` name/subdomains/both; a hostname's `both` = its own records + names under it, not the apex) | DNSDB / Validin; Mnemonic (free) without DNSDB |
 | Reverse NS/MX/CNAME/WHOIS | `reverse_lookup` (`kind="cname"`: every name whose CNAME pointed at one host, DNSDB) | DNSDB, ViewDNS, SecurityTrails |
 | **Co-movement** | `comove(names, controls=[...], window_hours=6, min_shared=2)` → `bulk_status`: names first seen on the same new IP within the window; `coordinated` or `weak` (a control moved too, or CDN space); `pairs` with shared moves and period; clusters link pairs sharing ≥ `min_shared` moves; `sensitivity` table; `comove(job_id=..., min_shared=3)` re-groups without new queries | passive DNS |
+| **Who held a deleted ASN** | `lookup(AS<n>)` → RIPEstat `former_holder_hints`; `asn_as_sets(AS<n>)` for any ASN (as-sets with dated membership, maintainer, peers) | RIPE database |
 | **Who uses an IP** (VPN, proxy, residential proxy) | `lookup` (Spur block + `flags`); `bulk_lookup` for log lists (Spur is in the default set; `Spur` column); `spur_tag(<TAG>)` profiles one service (category, callback proxy, no-log, size) | Spur |
 | Shared TXT tokens | `record_search` | passive DNS |
 | Certificate transparency | `ct_search` | crt.sh, no key |
@@ -185,7 +186,7 @@ closed last time.
 | **Malware ↔ infrastructure** | `malware_contacts` (samples that contacted, were downloaded from or link to a domain/IP/URL: VirusTotal, Hybrid Analysis, Triage, ThreatFox, URLhaus, merged per hash) | those keys |
 | Sibling samples | `similar_samples(kind, value)`: imphash, dhash_icon, signer, serial, yara, similar_to, ssdeep, family, tag ... (`file_lookup` lists the calls worth making in `file_summary.pivot_queries`) | abuse.ch, Hybrid Analysis, Triage |
 | File report / sandbox | `file_lookup` first (every source below side by side; `lookup` with a hash does the same), then `vt_file` (`behaviour=` for sandbox data), `bazaar_file` (MalwareBazaar + YARAify rules), `ha_file` (Hybrid Analysis), `triage_file` (Triage: extracted C2 config). MalwareBazaar's block adds ThreatFox C2 IOCs and URLhaus download URLs for the file; VirusTotal's adds IDS alerts (with destinations) and Sigma rules from its sandboxes | VirusTotal, abuse.ch, Hybrid Analysis, Triage |
-| Threat-intel pulses | `otx_pulse` | OTX |
+| Threat-intel pulses | `otx_pulse` (`focus=<ip>`: why `lookup` listed it) | OTX |
 | Archived pages | `wayback_urls` (domain: archived URLs, slow), `wayback_versions`, `wayback_snapshot` | Wayback, no key |
 | Is a recurring name noise? | `baseline_check` | DNSDB, RIPEstat |
 | Case store / export | `case_*`, `export` (JSON/CSV defanged by default; `format="stix"` = STIX 2.1 bundle for MISP / OpenCTI, raw values) | local |

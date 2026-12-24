@@ -4,7 +4,7 @@ Each entity is one observation with its provenance, the unit the future case
 store ingests:
 
     {"type": "ip" | "domain" | "url" | "asn" | "email" | "hash" | "tracker" | "contact" | "pulse"
-             | "registrar",
+             | "registrar" | "rir_handle",
      "value": "...", "source": "<provider>", "relation": "<how it relates>",
      "first_seen": "...", "last_seen": "...", "link": "..."}
 
@@ -94,6 +94,33 @@ def _entity(etype: str, value: str, source: str, relation: str, **extra: Any) ->
     for key in ("first_seen", "last_seen", "link", "count", "kind"):
         if extra.get(key) not in (None, ""):
             out[key] = extra[key]
+    return out
+
+
+def former_holder_entities(hints: dict[str, Any], source: str = "ripestat") -> list[dict[str, Any]]:
+    """RIPE database leads for an ASN with no holder: the as-sets that listed it, their maintainer and
+    organisation (rir_handle, with kind), and networks whose routing policy names it (asn)."""
+    asn = hints.get("asn")
+    out: list[dict[str, Any]] = []
+    link = "https://apps.db.ripe.net/db-web-ui/query?searchtext="
+    for item in hints.get("as_sets") or []:
+        if not isinstance(item, dict) or not item.get("as_set"):
+            continue
+        for window in item.get("member_windows") or []:
+            end = window.get("to") or ("now" if window.get("still_listed") else "?")
+            relation = f"as-set listing AS{asn}, {window.get('from') or '?'}-{end}"
+            extra = {"first_seen": window.get("from"), "last_seen": window.get("to")}
+            out.append(_entity("rir_handle", item["as_set"], source, relation, kind="as-set",
+                               link=link + item["as_set"], **extra))
+            for kind, values in (("mntner", item.get("mnt_by")), ("organisation", item.get("org"))):
+                for value in values or []:
+                    out.append(_entity("rir_handle", value, source, f"maintains the {relation}"
+                                       if kind == "mntner" else f"organisation of the {relation}",
+                                       kind=kind, link=link + value, **extra))
+    for peer in hints.get("peers") or []:
+        value = str(peer.get("aut_num") or "")
+        if classify(value) == "asn":
+            out.append(_entity("asn", value, source, f"routing policy names AS{asn} (RIPE database)"))
     return out
 
 
@@ -198,6 +225,11 @@ def extract(source: str, payload: Any, exclude: Iterable[str] = ()) -> list[dict
                         found.append(_entity(etype, value, source, relation,
                                              first_seen=item.get("first_seen"), last_seen=item.get("last_seen")))
                         break
+    if source == "ripestat":
+        hint_sets = [payload.get("former_holder_hints")] + list((payload.get("origin_holder_hints") or {}).values())
+        for hints in hint_sets:
+            if isinstance(hints, dict):
+                found.extend(former_holder_entities(hints, source))
     if source == "mnemonic":
         for row in payload.get("records") or []:
             if not isinstance(row, dict):
