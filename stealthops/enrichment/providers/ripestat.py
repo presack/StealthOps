@@ -345,8 +345,24 @@ def _ip(ip: str) -> dict[str, Any]:
     from concurrent.futures import ThreadPoolExecutor
     out: dict[str, Any] = {"source": "ripestat", "target_type": "ip", "ip": ip, "calls_made": 5}
     endpoints = ("prefix-overview", "whois", "routing-history", "maxmind-geo-lite", "abuse-contact-finder")
-    with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
-        answers = dict(zip(endpoints, pool.map(lambda ep: _get(ep, ip), endpoints)))
+    # Round two (transfers, RPKI, RIPE object history) starts as soon as the answer it needs is in, not
+    # after the slowest first-round call (GeoLite took 8 s live while prefix-overview took 0.8 s).
+    with ThreadPoolExecutor(max_workers=len(endpoints) + 4) as pool:
+        futures = {ep: pool.submit(_get, ep, ip) for ep in endpoints}
+        jobs: dict[str, Any] = {"transfer": pool.submit(_get, "transfer-history", ip, SLOW_TIMEOUT)}
+        overview_answer = futures["prefix-overview"].result()
+        prefix = overview_answer[0].get("resource") if not overview_answer[1] else None
+        origins = [a.get("asn") for a in overview_answer[0].get("asns") or []
+                   if isinstance(a, dict) and a.get("asn")][:2] if prefix else []
+        for origin in origins:
+            jobs[f"rpki:{origin}"] = pool.submit(_get, "rpki-validation", f"AS{origin}", prefix=prefix)
+        whois_answer = futures["whois"].result()
+        if not whois_answer[1] and any(str(n.get("source") or "").upper().startswith("RIPE")
+                                       for n in _parse_whois(whois_answer[0]).get("networks") or []):
+            # Only the RIPE database keeps object history; other space gets a RIPE placeholder object.
+            jobs["history"] = pool.submit(_get, "historical-whois", ip, SLOW_TIMEOUT)
+        answers = {ep: f.result() for ep, f in futures.items()}
+        round_two = {k: f.result() for k, f in jobs.items()}
 
     overview, err = answers["prefix-overview"]
     if err:
@@ -393,7 +409,7 @@ def _ip(ip: str) -> dict[str, Any]:
     elif abuse.get("abuse_contacts"):
         out["abuse_contacts"] = [str(v) for v in abuse["abuse_contacts"]][:10]
 
-    _ip_phase_two(ip, out)
+    _apply_phase_two(ip, out, prefix, origins, round_two)
 
     reasons = leasing_signals(out)
     if len(reasons) >= 2 or (reasons and reasons[0].startswith("announced by an AS")):
@@ -492,21 +508,10 @@ def _registration_history(ip: str, base: dict[str, Any]) -> tuple[dict[str, Any]
     return hist, calls, ""
 
 
-def _ip_phase_two(ip: str, out: dict[str, Any]) -> None:
-    """Calls that need the first round's answers (origin + prefix) or are independent extras."""
-    from concurrent.futures import ThreadPoolExecutor
-    prefix = out.get("announced_prefix")
-    origins = [o for o in out.get("current_origins") or [] if o][:2] if prefix else []
-    jobs: dict[str, Any] = {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        jobs["transfer"] = pool.submit(_get, "transfer-history", ip, SLOW_TIMEOUT)
-        # Only the RIPE database keeps object history; other space gets a RIPE placeholder object.
-        if any(str(n.get("source") or "").upper().startswith("RIPE") for n in out.get("networks") or []):
-            jobs["history"] = pool.submit(_get, "historical-whois", ip, SLOW_TIMEOUT)
-        for origin in origins:
-            jobs[f"rpki:{origin}"] = pool.submit(_get, "rpki-validation", f"AS{origin}", prefix=prefix)
-        results = {k: f.result() for k, f in jobs.items()}
-    calls = len(jobs)
+def _apply_phase_two(ip: str, out: dict[str, Any], prefix: Any, origins: list[Any],
+                     results: dict[str, Any]) -> None:
+    """Fold the second-round answers (transfer / rpki:<origin> / history) into out."""
+    calls = len(results)
     data, err = results["transfer"]
     if err:
         out["transfers_error"] = err

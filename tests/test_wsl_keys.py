@@ -88,8 +88,34 @@ def test_disabled_and_outside_wsl(wsl, monkeypatch) -> None:  # noqa: ANN001
     assert keystore.windows_user_env() == {}
     monkeypatch.delenv("STEALTHOPS_WINDOWS_KEYS")
     monkeypatch.setattr(keystore, "in_wsl", lambda: False)
+    monkeypatch.setattr(keystore.sys, "platform", "linux")      # native Linux: no Windows store at all
     assert keystore.windows_user_env() == {}
     assert wsl == []
+
+
+def test_native_windows_reads_user_environment(isolated_env, monkeypatch) -> None:  # noqa: ANN001
+    """A console / web started from a shell older than a key still sees it (2026-12-23 review)."""
+    import sys
+    import types
+
+    class Key:
+        def __enter__(self): return self  # noqa: ANN204, E704
+        def __exit__(self, *a): return False  # noqa: ANN002, ANN204, E704
+    values = [("VIRUSTOTAL_API_KEY", VT, 1), ("PATH", "C:\\x", 2)]
+
+    def enum(key, i):  # noqa: ANN001, ANN202
+        if i >= len(values):
+            raise OSError
+        return values[i]
+    fake = types.SimpleNamespace(HKEY_CURRENT_USER=1, OpenKey=lambda *a: Key(), EnumValue=enum)
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    monkeypatch.delenv("STEALTHOPS_WINDOWS_KEYS", raising=False)
+    monkeypatch.setattr(keystore, "in_wsl", lambda: False)
+    monkeypatch.setattr(keystore.sys, "platform", "win32")
+    monkeypatch.delenv("VIRUSTOTAL_API_KEY", raising=False)
+    assert keystore.windows_user_env() == {"VIRUSTOTAL_API_KEY": VT}
+    keystore.sync_into_environ()
+    assert os.environ["VIRUSTOTAL_API_KEY"] == VT and keystore.key_source("VIRUSTOTAL_API_KEY") == "Windows env"
 
 
 def test_reg_failure_is_silent(wsl, monkeypatch) -> None:  # noqa: ANN001

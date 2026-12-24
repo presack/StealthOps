@@ -456,6 +456,10 @@ class CoMoveMixin:
         if not row["arrivals"] and errors:
             row["status"] = "lookup_failed"
             row["note"] = "passive DNS failed or answered in part for this name: rerun it (failures are not cached)"
+        elif not row["arrivals"] and pdns.get("summary"):
+            row["status"] = "not_parsed"
+            row["note"] = ("passive DNS answered but its rows were summarized to counts before comove read them: "
+                           "a bug, please report it")
         elif not row["arrivals"] and rows_found:
             row["status"] = "not_parsed"
             row["note"] = (f"{rows_found} A/AAAA rows found but no dated address read from them: a parsing gap, "

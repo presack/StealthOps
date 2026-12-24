@@ -272,3 +272,56 @@ class TestProviderFlags:
             "virustotal": {"last_analysis_stats": {"malicious": 2, "harmless": 8}}}}})
         assert row["Provider Flags"] == "virustotal: 2 malicious of 10 engines" and "AbuseIPDB Risk" not in row
         assert len(bulk.TRIAGE_COLUMNS) == 29
+
+
+class TestWebLayoutReview:
+    """2026-12-23 review: provider overview first, long low-value panels folded."""
+
+    WHOIS = ("Domain Name: EVIL-TARGET.EXAMPLE\nRegistrar:   Example Registrar\n\nRegistrant:\n"
+             "\tREDACTED FOR PRIVACY\n\tREDACTED FOR PRIVACY\n\nDomain record activated:     01-Jan-2020\n"
+             "Domain expires:              01-Jan-2030\n")
+    NETWORK = ("Handle: NET-192-0-2-0-1\nNet Name: EXAMPLE-NET\n\nEntities:\n- Handle: EX1\nName: Example Org\n"
+               "Roles: registrant\nEmail: noc@evil-target.example\n- Handle: EX2\nName: Abuse\nRoles: abuse\n")
+
+    def _page(self, **extra):  # noqa: ANN003, ANN202
+        results = {"address": {"query": "192.0.2.1", "derived_domain": "evil-target.example"},
+                   "whois": {"domain_whois_record": self.WHOIS},
+                   "network_whois": {"network_whois_record": self.NETWORK},
+                   "headers": {"skipped": True},
+                   "enrichment": {"enabled": True, "providers": {"virustotal": PAYLOADS["virustotal"]},
+                                  "skipped": []}}
+        results.update(extra)
+        return web_render.render_results(results, False)
+
+    def test_enrichment_overview_comes_before_core_sections(self) -> None:
+        page = self._page()
+        assert page.index("data-enrich-tab-btn='overview'") < page.index("Address lookup")
+
+    def test_ip_whois_summary_and_folded_record(self) -> None:
+        page = self._page()
+        top, _, folded = page.partition("Whole record</summary>")
+        assert "EVIL-TARGET.EXAMPLE" in top and "01-Jan-2030" in top and "REDACTED" not in top
+        assert "REDACTED FOR PRIVACY" in folded and "reverse-DNS name" in top
+
+    def test_network_contacts_folded(self) -> None:
+        page = self._page()
+        assert "Contacts (2): Example Org, Abuse</summary>" in page
+        assert page.index("EXAMPLE-NET") < page.index("Contacts (2)") < page.index("noc@evil-target.example")
+
+    def test_headers_not_fetched_is_one_line(self) -> None:
+        page = self._page()
+        assert "Not fetched: the target would see" in page and "Status Code" not in page
+        fetched = self._page(headers={"url": "https://evil-target.example", "status_code": 200,
+                                      "headers": {"server": "x"}})
+        assert "Status Code" in fetched and "server" in fetched
+
+    def test_console_ip_whois_summary(self) -> None:
+        from stealthops.formatter import format_cli_report
+        result = {"address": {"query": "192.0.2.1", "derived_domain": "evil-target.example"},
+                  "whois": {"domain_whois_record": self.WHOIS}}
+        short = format_cli_report(result)
+        assert "EVIL-TARGET.EXAMPLE" in short and "REDACTED" not in short and "not the IP's holder" in short
+        assert "REDACTED FOR PRIVACY" in format_cli_report(result, full=True)
+        domain = format_cli_report({"address": {"query": "evil-target.example"},
+                                    "whois": {"domain_whois_record": self.WHOIS}})
+        assert "REDACTED FOR PRIVACY" in domain          # a domain target keeps its whole record

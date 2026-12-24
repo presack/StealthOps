@@ -764,7 +764,9 @@ class StealthService(
                 compact = {n: dict(e, data=_summarize_payload(e.get("data"))) for n, e in results.items()}
                 return self._envelope(_tool, clean, results=compact, summary=True, **common)
             out = self._envelope(_tool, clean, results=results, **common)
-            if self.max_result_bytes is not None and len(json.dumps(out, default=str)) > self.max_result_bytes:
+            # Sub-calls (comove, file_lookup, malware_contacts...) read the rows themselves: never summarize them.
+            if (self.max_result_bytes is not None and not _SUBCALL.get()
+                    and len(json.dumps(out, default=str)) > self.max_result_bytes):
                 compact = {n: dict(e, data=_summarize_payload(e.get("data"))) for n, e in results.items()}
                 common["warnings"] = warnings + [
                     f"result exceeded {self.max_result_bytes // 1000} KB: provider data summarized (lists shown as "
@@ -873,11 +875,19 @@ class StealthService(
                         "limit": verdict.limit, "used": verdict.used, "limits_source": budget.limits_source(provider)}
         payload: dict[str, Any] = {"error": "missing_api_key"}
         for key in (keys if keys is not None else self.manager._keys.get(provider, [])):
+            held = self.manager._quota_blocked(provider, key) if key else None
+            if held:   # this key said "quota used up": not asked again before the reset
+                payload = {"error": f"quota_used_up: the key answered 'quota used up' ({held.get('seen')}); "
+                                    f"not asked again until {held.get('until_text')}. Add another key with set-key",
+                           "quota_blocked_until": held.get("until_text")}
+                continue
             payload = fn(key)
             calls = payload.get("calls_made") if isinstance(payload, dict) else None
             budget.record(provider, calls if isinstance(calls, int) and calls > 0 else 1)
             setattr(self._last_key, provider, key)
             err = str(payload.get("error") or "")
+            if key:
+                self.manager._note_quota(provider, key, err)
             if not any(f"http {code}" in err for code in retry_codes):
                 break
         return redact_obj(payload, self._secrets())

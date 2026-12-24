@@ -28,6 +28,7 @@ from stealthops.service._common import (
     DEFAULT_FETCH_BYTES,
     MAX_FETCH_BYTES,
     MAX_LIST_CAP,
+    _fit_count,
 )
 
 ARCHIVE_BUDGET = "wayback_archive"
@@ -194,6 +195,77 @@ class ArchiveToolsMixin:
                                   result_cap=MAX_LIST_CAP, cap=MAX_LIST_CAP,
                                   next_cursor=raw.get("resume_key"))
         return self._safe("wayback_versions", url, run)
+
+    # ----------------------------------------------------------------- URL list
+
+    def wayback_urls(self, domain: str, limit: int = 200, url_offset: int = 0, fresh: bool = False,
+                     defang: bool = False) -> dict[str, Any]:
+        """Archived URLs under a domain and its subdomains (Wayback CDX, one row per URL with its
+        first capture, status and type), plus subdomains and notable paths (admin, login, ...).
+        Slow: archive.org answers this in 25-60 s, which is why lookups don't ask for it.  The whole
+        list is fetched once and cached; with a result size limit (MCP) the URLs come in pages:
+        pass next_url_offset back as url_offset (free, from the cache).  Reads archive.org only."""
+        def run() -> dict[str, Any]:
+            from stealthops.enrichment.providers import wayback
+            from stealthops.enrichment.providers._shared import classify_target
+            kind, clean = classify_target(refang(str(domain or "").strip()))
+            if kind == "url":
+                clean = (urlparse(clean).hostname or "").lower()
+            elif kind != "domain":
+                return self._envelope("wayback_urls", domain, error="domain_required: give a domain (or a URL)")
+            rows = max(1, min(int(limit or 200), 1000))
+            proxies, route, route_error = self._archive_route()
+            if route_error:
+                return self._envelope("wayback_urls", clean, target_type="domain", error="tor_unavailable",
+                                      detail=route_error, route=route, sent=False)
+            key = _hex_key(domain=clean, limit=rows)
+            hit = None if fresh else cache.get(key, "wayback:urls", ttl=VERSIONS_TTL)
+            cached_at = None
+            if hit:
+                raw, fetched = hit
+                cached_at = _iso(fetched)
+            else:
+                raw = self._archive_call(lambda: wayback.url_list(clean, rows, proxies))
+                if not raw.get("transient") and not raw.get("error"):
+                    cache.put(key, "wayback:urls", raw)
+            warnings: list[str] = []
+            if raw.get("error"):
+                if raw["error"] == "budget_exhausted":
+                    warnings.append(f"wayback_archive budget exhausted ({raw.get('window')}); "
+                                    "STEALTHOPS_BUDGET_WAYBACK_ARCHIVE changes the limit")
+                else:
+                    warnings.append("Wayback's URL index is slow and often overloaded: try again in a few minutes")
+                entry = {"ok": False, "class": "passive-third-party", "cached_at": None, "error": raw["error"],
+                         "data": {"transient": bool(raw.get("transient"))}}
+                return self._envelope("wayback_urls", clean, target_type="domain", results={"wayback": entry},
+                                      warnings=warnings, route=route, error=raw["error"])
+            data = {k: v for k, v in raw.items() if k not in ("calls_made", "transient")}
+            data["domain"] = clean
+            all_urls = list(raw.get("urls") or [])
+            start = max(0, int(url_offset or 0))
+            page = all_urls[start:]
+            if self.max_result_bytes is not None:   # keep the page under the result limit: page on instead
+                page = page[:_fit_count(page, self.max_result_bytes // 2)]
+            data["urls"] = page
+            if start or len(page) < len(all_urls) - start:
+                data["urls_shown"] = (f"{start + 1}-{start + len(page)} of {len(all_urls)}" if page
+                                      else f"none (url_offset {start} is past the {len(all_urls)} URLs)")
+            next_url_offset = start + len(page) if start + len(page) < len(all_urls) else None
+            if next_url_offset is not None:
+                warnings.append(f"URLs {start + 1}-{start + len(page)} of {len(all_urls)} shown: call again with "
+                                f"url_offset={next_url_offset} for the next page (from the cache, no new query)")
+            if raw.get("url_discovery_error"):
+                warnings.append(raw["url_discovery_error"])
+            if raw.get("url_cap_hit") and not raw.get("url_discovery_error"):
+                warnings.append(f"{len(raw.get('urls') or [])} URLs = limit: raise limit (up to 1000) for more")
+            found = ent.extract("wayback", data)
+            entry = {"ok": True, "class": "passive-third-party", "cached_at": cached_at, "error": None,
+                     "data": data}
+            return self._envelope("wayback_urls", clean, target_type="domain", results={"wayback": entry},
+                                  entities=found, warnings=warnings, route=route, defang=defang,
+                                  result_cap=max(MAX_LIST_CAP, len(page)), cap=MAX_LIST_CAP,
+                                  next_url_offset=next_url_offset)
+        return self._safe("wayback_urls", domain, run)
 
     # ----------------------------------------------------------------- snapshot
 

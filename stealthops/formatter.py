@@ -159,6 +159,22 @@ def format_headers_section(headers_data: dict) -> list[str]:
     return lines
 
 
+_WHOIS_SUMMARY_KEYS = ("domain name", "registrar", "registrant organization", "registrant org", "creation date",
+                       "created", "domain record activated", "registry expiry date", "expiry date",
+                       "domain expires", "expires")
+
+
+def whois_summary_lines(record: str) -> list[str]:
+    """Domain, registrar and dates from a WHOIS record (the derived-domain WHOIS of an IP target:
+    the PTR name's domain, rarely the IP's owner, so only a summary is shown by default)."""
+    out: list[str] = []
+    for line in str(record or "").splitlines():
+        key = line.split(":", 1)[0].strip().lower() if ":" in line else ""
+        if key in _WHOIS_SUMMARY_KEYS and line.split(":", 1)[1].strip() and line.strip() not in out:
+            out.append(line.strip())
+    return out
+
+
 def format_cli_report(result: dict, full: bool = False) -> str:
     address_data = result.get("address", {})
     dns_data = result.get("dns", {})
@@ -234,9 +250,14 @@ def format_cli_report(result: dict, full: bool = False) -> str:
     show_whois = not ip_target or bool(whois_record or address_data.get("derived_domain"))
     if show_whois:
         lines.append("")
-        lines.append("=== WHOIS ===  [source: whois <domain>]")
+        lines.append("=== WHOIS ===  [source: whois <domain>]" if not ip_target else
+                     f"=== WHOIS ===  [source: whois {address_data.get('derived_domain') or '<domain>'}: "
+                     "the reverse-DNS name's domain, not the IP's holder]")
     if not show_whois:
         pass
+    elif whois_record and ip_target and not full and whois_summary_lines(whois_record):
+        lines.extend(whois_summary_lines(whois_record))
+        lines.append("(whole record: console 'full', the PDF report or --json; the IP's holder is under NETWORK WHOIS)")
     elif whois_record:
         lines.extend(whois_record.splitlines())
     elif whois_error:

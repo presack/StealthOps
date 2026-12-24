@@ -612,6 +612,89 @@ def build_app(
             _cache_module.put(target_value, full_scope, results)
         return JSONResponse({"html": render_results(results, False, job_id=job_id), "ok": not headers.get("header_error")})
 
+    _wayback_services: dict[str, Any] = {}
+
+    def _wayback_service(mode: str) -> Any:
+        """One StealthService per route mode for the Wayback URL list (keyless; the job's mode decides
+        whether archive.org is reached through Tor)."""
+        if mode not in _wayback_services:
+            from stealthops.service import StealthService
+            _wayback_services[mode] = StealthService(tor_engine=tor_engine, route_mode=mode, max_result_bytes=None)
+        return _wayback_services[mode]
+
+    def _wayback_job(job_id: str) -> tuple[dict | None, dict | None, JSONResponse | None]:
+        """(job, the job's Wayback payload, error response).  Call with jobs_lock held."""
+        job = jobs.get(job_id)
+        if not job:
+            return None, None, JSONResponse({"error": "query not found (results expire; run it again)"},
+                                            status_code=404)
+        if not job.get("done") or job.get("bulk"):
+            return None, None, JSONResponse({"error": "query still running"}, status_code=409)
+        payload = (((job.get("results") or {}).get("enrichment") or {}).get("providers") or {}).get("wayback")
+        if not isinstance(payload, dict) or not payload.get("domain"):
+            return None, None, JSONResponse({"error": "no Wayback result for this query"}, status_code=400)
+        return job, payload, None
+
+    @app.post("/query/wayback-urls/{job_id}", response_class=JSONResponse)
+    async def query_wayback_urls(job_id: str, request: Request) -> JSONResponse:
+        """Fetch the archived-URL list a lookup leaves out (25-60 s) in the background; the page polls
+        GET of the same path.  archive.org only: the site is never contacted."""
+        rate_limit_error = enforce_rate_limit(client_ip(request))
+        if rate_limit_error:
+            return JSONResponse({"error": rate_limit_error}, status_code=429)
+        with jobs_lock:
+            job, payload, problem = _wayback_job(job_id)
+            if problem:
+                return problem
+            domain = str(payload["domain"])
+            mode = _form_mode(str(job.get("route_mode") or "stealth"))
+            start = not payload.get("_urls_pending")
+            payload["_urls_pending"] = True
+            payload.pop("_urls_error", None)
+            page = render_results(job.get("results") or {}, False, job_id=job_id)   # under the lock: the
+            # fetch thread changes the same payload when it finishes
+
+        def fetch() -> None:
+            try:
+                env = _wayback_service(mode).wayback_urls(domain)
+            except Exception as exc:  # noqa: BLE001 - shown in the panel
+                env = {"error": f"{type(exc).__name__}"}
+            with jobs_lock:
+                current = jobs.get(job_id)
+                target = (((current or {}).get("results") or {}).get("enrichment") or {}).get("providers", {}).get(
+                    "wayback") if current else None
+                if not isinstance(target, dict):
+                    return
+                target.pop("_urls_pending", None)
+                if env.get("error"):
+                    target["_urls_error"] = ("Wayback did not answer (" + str(env["error"])[:160]
+                                             + "): it is often overloaded, try again in a few minutes.")
+                    return
+                data = ((env.get("results") or {}).get("wayback") or {}).get("data") or {}
+                for key in ("urls", "unique_urls", "url_cap_hit", "subdomains", "notable_subdomains",
+                            "notable_paths"):
+                    if key in data:
+                        target[key] = data[key]
+                if data.get("url_discovery_error"):
+                    target["url_discovery_error"] = data["url_discovery_error"]
+                target.pop("url_list_note", None)
+                current["updated_at"] = time.time()
+
+        if start:
+            threading.Thread(target=fetch, daemon=True, name="wayback-urls").start()
+        return JSONResponse({"html": page, "done": False})
+
+    @app.get("/query/wayback-urls/{job_id}", response_class=JSONResponse)
+    def query_wayback_urls_status(job_id: str) -> JSONResponse:
+        with jobs_lock:
+            job, payload, problem = _wayback_job(job_id)
+            if problem:
+                return problem
+            done = not payload.get("_urls_pending")
+            results = job.get("results") or {}
+            page = render_results(results, False, job_id=job_id)
+        return JSONResponse({"html": page, "done": done})
+
     @app.get("/query/report/{job_id}")
     def query_report(job_id: str) -> Response:
         with jobs_lock:

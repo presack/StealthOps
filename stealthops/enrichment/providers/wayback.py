@@ -25,6 +25,12 @@ _TIMELINE_TIMEOUT = (6, 20)
 # (a read timeout is per recv, so a trickling server could otherwise run far past it).
 _URL_TIMEOUT = (6, 25)
 _URL_DEADLINE = 35.0
+# The URL list on its own (service.wayback_urls, console `wb urls`): live 2026-12-23 it answered in
+# 25-55 s for four big domains, so it is no longer part of every lookup and gets a minute here.
+URL_LIST_TIMEOUT = (6, 60)
+URL_LIST_DEADLINE = 75.0
+URL_LIST_HINT = ("URL list not fetched in lookups (Wayback answers it in 25-60 s): console `wb urls <domain>`, "
+                 "MCP wayback_urls")
 
 # Rows asked for (CDX `limit`). WAYBACK_URL_LIMIT overrides, clamped to [1, _URL_LIMIT_MAX].
 _URL_LIMIT_DEFAULT = 200
@@ -165,7 +171,7 @@ def _fetch_timeline(domain: str) -> dict[str, Any]:
     }
 
 
-def _read_url_rows(resp: requests.Response, limit: int) -> tuple[list[list[str]], str]:
+def _read_url_rows(resp: requests.Response, limit: int, deadline: float | None = None) -> tuple[list[list[str]], str]:
     """Stream space-separated CDX lines; stop at the row limit, byte cap or deadline.
 
     Text output (not JSON) so a cut-off body still parses line by line.
@@ -191,7 +197,7 @@ def _read_url_rows(resp: requests.Response, limit: int) -> tuple[list[list[str]]
                     return rows, ""
         if len(buffer) > _URL_MAX_BYTES:  # one endless line
             return rows, "byte_cap"
-        if time.monotonic() - started > _URL_DEADLINE:
+        if time.monotonic() - started > (_URL_DEADLINE if deadline is None else deadline):
             return rows, "deadline"
     tail = buffer.decode("utf-8", "replace").strip().split(" ")
     if len(tail) >= 2 and tail[0] and len(rows) < limit:
@@ -199,9 +205,13 @@ def _read_url_rows(resp: requests.Response, limit: int) -> tuple[list[list[str]]
     return rows, ""
 
 
-def _fetch_urls(domain: str) -> dict[str, Any]:
+def _fetch_urls(domain: str, limit: int | None = None, timeout: tuple[float, float] | None = None,
+                deadline: float | None = None, proxies: dict[str, str] | None = None) -> dict[str, Any]:
     """Wildcard URL/subdomain discovery for the domain."""
-    limit = _url_limit()
+    limit = limit or _url_limit()
+    timeout = timeout or _URL_TIMEOUT
+    deadline = _URL_DEADLINE if deadline is None else deadline
+    extra: dict[str, Any] = {"proxies": proxies} if proxies else {}
     try:
         resp = _get_with_retry(
             _CDX_BASE,
@@ -212,11 +222,12 @@ def _fetch_urls(domain: str) -> dict[str, Any]:
                 "collapse": "urlkey",
                 "limit": str(limit),
             },
-            timeout=_URL_TIMEOUT,
+            timeout=timeout,
             stream=True,
+            **extra,
         )
     except requests.RequestException as exc:
-        return {"url_discovery_error": _timeout_text(exc, _URL_TIMEOUT)}
+        return {"url_discovery_error": _timeout_text(exc, timeout)}
     try:
         if "html" in str(resp.headers.get("content-type", "")).lower():
             return {"url_discovery_error": f"http {resp.status_code}: Wayback CDX answered with an HTML page "
@@ -224,9 +235,9 @@ def _fetch_urls(domain: str) -> dict[str, Any]:
         if resp.status_code >= 400:
             return {"url_discovery_error": short_http_error(resp)}
         try:
-            url_data, stop = _read_url_rows(resp, limit)
+            url_data, stop = _read_url_rows(resp, limit, deadline)
         except requests.RequestException as exc:
-            return {"url_discovery_error": _timeout_text(exc, _URL_TIMEOUT)}
+            return {"url_discovery_error": _timeout_text(exc, timeout)}
     finally:
         resp.close()
 
@@ -277,7 +288,7 @@ def _fetch_urls(domain: str) -> dict[str, Any]:
         "notable_paths": notable_paths,
     }
     if stop:
-        why = "2 MB read cap" if stop == "byte_cap" else f"{int(_URL_DEADLINE)}s read deadline"
+        why = "2 MB read cap" if stop == "byte_cap" else f"{int(deadline)}s read deadline"
         out["url_discovery_error"] = f"partial: URL list cut at the {why} ({len(url_data)} rows kept)"
         out["partial"] = True
     return out
@@ -609,7 +620,25 @@ def snapshot(url: str, timestamp: str, max_bytes: int, proxies: dict[str, str] |
         session.close()
 
 
-def run(target: str, key: str) -> dict[str, Any]:
+def url_list(domain: str, limit: int = _URL_LIMIT_DEFAULT, proxies: dict[str, str] | None = None) -> dict[str, Any]:
+    """Archived URLs under a domain and its subdomains (CDX matchType=domain, one row per URL):
+    url, first_seen, status, mimetype; subdomains and notable paths.  Slow (25-60 s live)."""
+    rows = max(1, min(int(limit or _URL_LIMIT_DEFAULT), _URL_LIMIT_MAX))
+    out = _fetch_urls(domain, rows, URL_LIST_TIMEOUT, URL_LIST_DEADLINE, proxies)
+    out["calls_made"] = 1
+    err = out.get("url_discovery_error")
+    if err and not out.get("urls"):
+        out["error"] = err
+        out["transient"] = True
+    elif err:
+        out["partial"] = True
+        out["transient"] = True
+    return out
+
+
+def run(target: str, key: str, urls: bool = False) -> dict[str, Any]:
+    """Archive timeline (first / last capture, months, status profile).  urls=True also asks for the
+    URL list with the lookup limits (35 s); lookups leave it to url_list (see URL_LIST_HINT)."""
     target_type, normalized = classify_target(target)
     if target_type not in ("domain", "url"):
         return {
@@ -632,9 +661,13 @@ def run(target: str, key: str) -> dict[str, Any]:
     pool = ThreadPoolExecutor(max_workers=2)
     try:
         f_timeline = pool.submit(_fetch_timeline, domain)
-        f_urls = pool.submit(_fetch_urls, domain)
-        wait([f_timeline, f_urls], timeout=_URL_DEADLINE + _URL_TIMEOUT[0] + _URL_TIMEOUT[1] + 5)
-        for future, err_key in ((f_timeline, "timeline_error"), (f_urls, "url_discovery_error")):
+        jobs = [(f_timeline, "timeline_error")]
+        if urls:
+            jobs.append((pool.submit(_fetch_urls, domain), "url_discovery_error"))
+        else:
+            out["url_list_note"] = URL_LIST_HINT
+        wait([f for f, _k in jobs], timeout=_URL_DEADLINE + _URL_TIMEOUT[0] + _URL_TIMEOUT[1] + 5)
+        for future, err_key in jobs:
             if not future.done():
                 out[err_key] = "timed out (Wayback CDX is slow or degraded; try again later)"
                 continue
@@ -645,7 +678,7 @@ def run(target: str, key: str) -> dict[str, Any]:
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
-    if out.get("timeline_error") and out.get("url_discovery_error") and not out.get("urls"):
+    if out.get("timeline_error") and (out.get("url_discovery_error") or not urls) and not out.get("urls"):
         out["error"] = "wayback_unavailable"
     elif out.get("timeline_error") or out.get("url_discovery_error"):
         out["partial"] = True

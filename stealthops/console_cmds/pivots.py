@@ -27,6 +27,7 @@ _ACTIVITY = {
     "registration_batches": "Reading WHOIS history and passive DNS",
     "comove": "Reading passive DNS history",
     "vt_search": "Searching VirusTotal Intelligence",
+    "wayback_urls": "Asking the Wayback Machine for archived URLs (often 25-60 s)",
 }
 
 

@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 import requests
 
-from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, extract_domain_from_url, short_http_error
+from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, extract_domain_from_url, short_http_error, request_error
 
 
 LOW_VALUE_RRTYPES = ("SOA", "HINFO")  # SOA serial churn, RFC 8482 HINFO answers
@@ -562,7 +562,7 @@ def _v2_get(path: str, key: str, params: dict[str, Any]) -> tuple[list[dict[str,
         response = requests.get(f"{root}/{path}", params=params, timeout=(6, 60),
                                 headers={"accept": "application/x-ndjson", "X-API-Key": key})
     except requests.RequestException as exc:
-        return [], f"dnsdb: {type(exc).__name__}"
+        return [], request_error("dnsdb", exc)
     if response.status_code == 404:
         return [], ""  # APIv2 404 = no results
     if response.status_code >= 400:

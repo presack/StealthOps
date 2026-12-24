@@ -28,7 +28,8 @@ PIVOT_USAGE = {
              "[type=..] [nonoise]\n       case tag <value> <pivot|detect|review|context> [note] | "
              "case add <value ...> [tier=..] [note=..]"),
     "export": "usage: export [json|csv|stix] [tier=pivot,detect] [noise] [raw] [case=<name>]",
-    "wayback": ("usage: wb versions <url> [from=YYYYMMDD] [to=YYYYMMDD] [all|day] [n=N]\n"
+    "wayback": ("usage: wb urls [domain] [n=N]   (archived URLs under the domain; slow, 25-60 s)\n"
+                "       wb versions <url> [from=YYYYMMDD] [to=YYYYMMDD] [all|day] [n=N]\n"
                 "       wb snap <url> <timestamp> [vs=<timestamp>] [body] [tag=<label>]   (archive.org only)"),
     "otx": "usage: otx pulse <id|link> [type=domain,ip] [n=N]",
     "spur": "usage: spur tag <TAG>   (e.g. spur tag PROTON_VPN: Spur's profile of a VPN / proxy service)",
@@ -270,8 +271,8 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
         if len(parts) != 3:
             return PIVOT_USAGE["spur"]
         return "spur_tag", {"tag": parts[2]}
-    elif cmd in ("wb", "wayback", "ar") and sub in ("versions", "ver", "snap", "snapshot"):
-        return _parse_wayback(sub, parts[2:])
+    elif cmd in ("wb", "wayback", "ar") and sub in ("urls", "url", "versions", "ver", "snap", "snapshot"):
+        return _parse_wayback(sub, parts[2:], last_target)
     elif cmd in ("whois", "wh") and sub in ("history", "hist"):
         words, opts = _split_options(parts[2:], {"pages", "n", "ns"})
         flags = {w.lower() for w in words if w.lower() == "all"}
@@ -401,8 +402,17 @@ def _parse_fingerprint(parts: list[str]) -> tuple[str, dict] | str:
     return "fingerprint_search", kwargs
 
 
-def _parse_wayback(sub: str, tokens: list[str]) -> tuple[str, dict] | str:
+def _parse_wayback(sub: str, tokens: list[str], last_target: str = "") -> tuple[str, dict] | str:
     """wb versions <url> [from=] [to=] [all|day] [n=N]  |  wb snap <url> <ts> [vs=<ts>] [body] [tag=..]."""
+    if sub in ("urls", "url"):
+        words, opts = _split_options(tokens, {"n"})
+        domain = refang(words[0]) if len(words) == 1 else (last_target if not words else "")
+        if not domain:
+            return PIVOT_USAGE["wayback"]
+        kwargs = {"domain": domain}
+        if opts.get("n", "").isdigit():
+            kwargs["limit"] = int(opts["n"])
+        return "wayback_urls", kwargs
     if sub in ("versions", "ver"):
         words, opts = _split_options(tokens, {"from", "to", "n"})
         flags = {w.lower() for w in words if w.lower() in ("all", "day")}

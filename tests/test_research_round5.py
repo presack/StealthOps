@@ -154,6 +154,40 @@ class TestCoMoveFailuresAndParsing:
         assert row["status"] == "ok", row
         assert row["ip_count"] == 7 and row["address_rows"] == 2
 
+    def test_large_history_is_not_summarized_away(self, svc_keyed, netjail, monkeypatch) -> None:  # noqa: ANN001
+        """Round 7: names with 100+ A rrsets came back as "no history": the dns_history envelope passed
+        40 KB and lookup replaced the provider data with counts, also inside comove's sub-call."""
+        import json as _json
+        from conftest import make_response
+        monkeypatch.setenv("DNSDB_API_KEY", "k")
+        svc_keyed._refresh_keys()
+        nets = ("192.0.2.", "198.51.100.", "203.0.113.")
+
+        def responder(m, url, kw):  # noqa: ANN001, ANN202
+            name = url.split("/rrset/name/")[1].split("/")[0]
+            lines = []
+            if url.rstrip("/").endswith("/A") or "/A?" in url:
+                for i in range(150):   # 150 rrsets, 6 addresses each (round robin)
+                    ips = [f"{nets[(i + j) % 3]}{(i * 6 + j) % 250 + 1}" for j in range(6)]
+                    lines.append({"obj": {"rrname": name + ".", "rrtype": "A", "rdata": ips, "count": 9,
+                                          "time_first": 1700000000 + i * 86400,
+                                          "time_last": 1700000000 + i * 86400 + 3600, "bailiwick": name + "."}})
+            body = "\n".join(_json.dumps(x) for x in [{"cond": "begin"}, *lines, {"cond": "succeeded"}])
+            resp = make_response(url, 200, {})
+            resp._content = body.encode()
+            return resp
+        netjail.responder = responder
+        assert svc_keyed.max_result_bytes   # the MCP setting, where the cut happened
+        row = svc_keyed._comove_row("example-a.eu", "study", True)
+        assert row["status"] == "ok", row
+        assert row["address_rows"] == 150 and row["ip_count"] > 100
+
+    def test_summarized_history_is_not_parsed_not_no_history(self, svc, monkeypatch) -> None:  # noqa: ANN001
+        monkeypatch.setattr(svc, "dns_history", lambda name, **kw: {
+            "results": {"dnsdb": {"ok": True, "data": {"rrsets": 150}}}, "summary": True, "warnings": []})
+        row = svc._comove_row("example-a.eu", "study", False)
+        assert row["status"] == "not_parsed" and "summarized" in row["note"]
+
     def test_dnsdb_failure_is_an_error_not_no_history(self, svc_keyed, netjail, monkeypatch) -> None:  # noqa: ANN001
         from conftest import make_response
         monkeypatch.setenv("DNSDB_API_KEY", "k")

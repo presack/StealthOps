@@ -9,7 +9,7 @@ from typing import Any
 
 import requests
 
-from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, short_http_error
+from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, short_http_error, request_error
 
 
 def run(target: str, key: str) -> dict[str, Any]:
@@ -218,7 +218,7 @@ def relations(target: str, relationship: str, key: str, limit: int = 10, cursor:
         response = requests.get(f"{_API}/{collection}/{normalized}/{relationship}", params=params,
                                 headers={"x-apikey": key}, timeout=RELATION_TIMEOUT)
     except requests.RequestException as exc:
-        return {"source": "virustotal", "relationship": relationship, "error": f"virustotal: {type(exc).__name__}"}
+        return {"source": "virustotal", "relationship": relationship, "error": request_error("virustotal", exc)}
     if response.status_code >= 400:
         err = short_http_error(response)
         try:
@@ -261,7 +261,7 @@ def historical_whois_raw(domain: str, key: str, limit: int = HISTORICAL_WHOIS_MA
         response = requests.get(f"{_API}/domains/{domain}/historical_whois", params=params,
                                 headers={"x-apikey": key}, timeout=RELATION_TIMEOUT)
     except requests.RequestException as exc:
-        return {"source": "virustotal", "error": f"virustotal: {type(exc).__name__}"}
+        return {"source": "virustotal", "error": request_error("virustotal", exc)}
     if response.status_code == 404:
         return {"source": "virustotal", "found": False, "total": 0, "records": [], "next_cursor": None}
     if response.status_code >= 400:
@@ -428,7 +428,7 @@ def intelligence_search(query: str, key: str, limit: int = 20, cursor: str | Non
         response = requests.get(f"{_API}/intelligence/search", params=params, headers={"x-apikey": key},
                                 timeout=SEARCH_TIMEOUT)
     except requests.RequestException as exc:
-        return {"source": "virustotal", "error": f"virustotal: {type(exc).__name__}"}
+        return {"source": "virustotal", "error": request_error("virustotal", exc)}
     if response.status_code >= 400:
         out = {"source": "virustotal", "error": short_http_error(response)}
         if response.status_code == 403:
@@ -454,7 +454,7 @@ def file_report(file_hash: str, key: str) -> dict[str, Any]:
     try:
         response = requests.get(f"{_API}/files/{value}", headers={"x-apikey": key}, timeout=RELATION_TIMEOUT)
     except requests.RequestException as exc:
-        return {"source": "virustotal", "error": f"virustotal: {type(exc).__name__}"}
+        return {"source": "virustotal", "error": request_error("virustotal", exc)}
     if response.status_code == 404:
         return {"source": "virustotal", "error": "not_found: VirusTotal has no file with this hash", "found": False}
     if response.status_code >= 400:
@@ -606,7 +606,7 @@ def behaviours(file_hash: str, key: str) -> dict[str, Any]:
         response = requests.get(f"{_API}/files/{value}/behaviours", params={"limit": 40},
                                 headers={"x-apikey": key}, timeout=(6, 40))
     except requests.RequestException as exc:
-        return {"source": "virustotal", "error": f"virustotal: {type(exc).__name__}"}
+        return {"source": "virustotal", "error": request_error("virustotal", exc)}
     if response.status_code == 404:
         return {"source": "virustotal", "found": False, "reports": []}
     if response.status_code >= 400:
@@ -636,7 +636,7 @@ def behaviour_summary(file_hash: str, key: str) -> dict[str, Any]:
         response = requests.get(f"{_API}/files/{value}/behaviour_summary", headers={"x-apikey": key},
                                 timeout=RELATION_TIMEOUT)
     except requests.RequestException as exc:
-        return {"source": "virustotal", "error": f"virustotal: {type(exc).__name__}"}
+        return {"source": "virustotal", "error": request_error("virustotal", exc)}
     if response.status_code == 404:
         return {"source": "virustotal", "found": False, "note": "no sandbox reports for this file"}
     if response.status_code >= 400:
@@ -688,7 +688,7 @@ def download(file_hash: str, key: str, max_bytes: int) -> dict[str, Any]:
     try:
         r = requests.get(f"{_API}/files/{value}/download_url", headers={"x-apikey": key}, timeout=RELATION_TIMEOUT)
     except requests.RequestException as exc:
-        return {"error": f"virustotal: {type(exc).__name__}"}
+        return {"error": request_error("virustotal", exc)}
     if r.status_code >= 400:
         err = short_http_error(r)
         if r.status_code in (401, 403):

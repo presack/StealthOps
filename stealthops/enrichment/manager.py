@@ -38,7 +38,7 @@ from .providers import (
     virustotal,
     wayback,
 )
-from .providers._shared import _PASSIVE_ONLY, classify_target
+from .providers._shared import _PASSIVE_ONLY, classify_target, is_quota_error
 
 from stealthops.utils import expand_secret, redact, redact_obj, secret_values_from_env
 
@@ -668,7 +668,7 @@ class EnrichmentManager:
             try:
                 payload = self._run_provider_with_fallback(provider, target, keys)
                 payload = self._redacted(self._with_summary(provider, payload))
-                self._record_usage(provider, error=bool(payload.get("error")))
+                self._record_usage(provider, error=bool(payload.get("error")), calls=payload.get("calls_made", 1))
                 return payload
             except Exception as exc:
                 self._record_usage(provider, error=True)
@@ -841,7 +841,8 @@ class EnrichmentManager:
         # queries per lookup (DNSDB) report `calls_made`: quotas count queries, not lookups.
         try:
             from stealthops import budget
-            budget.record(provider, calls if isinstance(calls, int) and calls > 0 else 1)
+            if calls != 0:   # 0 = nothing was sent (a key skipped for a used-up quota)
+                budget.record(provider, calls if isinstance(calls, int) and calls > 0 else 1)
         except Exception:
             pass
         with self._usage_lock:
@@ -869,6 +870,8 @@ class EnrichmentManager:
             error = str(payload.get("error") or "").lower() if isinstance(payload, dict) else ""
             if not (error and any(m in error for m in _TRANSIENT_429_MARKERS) and "429" in error):
                 return payload
+            if is_quota_error(error):   # a used-up daily / monthly allowance: waiting seconds changes nothing
+                break
             if attempt < len(RATE_LIMIT_RETRY_DELAYS):
                 time.sleep(RATE_LIMIT_RETRY_DELAYS[attempt])
         if isinstance(payload, dict):
@@ -921,12 +924,61 @@ class EnrichmentManager:
             self._record_usage(provider, error=True)
             return self._error_payload(exc)
 
+    # ------------------------------------------------------------ used-up quotas
+    # A provider that answered "quota used up" for a key is not asked with that key again until the
+    # quota can have reset (next UTC midnight, or the 1st of next month when it said "month"):
+    # before, every lookup re-sent the call (and retried it).  Kept in the cache DB so every process
+    # (console, web, MCP) knows; keyed by a hash of the key, so a new key is tried at once.
+    QUOTA_BLOCK_SCOPE = "quota_block"
+
+    @staticmethod
+    def _quota_block_key(provider: str, key: str) -> str:
+        import hashlib
+        return f"{provider}:{hashlib.sha256(key.encode()).hexdigest()[:16]}"
+
+    def _quota_blocked(self, provider: str, key: str) -> dict[str, Any] | None:
+        try:
+            from stealthops import cache
+            hit = cache.get(self._quota_block_key(provider, key), self.QUOTA_BLOCK_SCOPE, ttl=32 * 86400)
+        except Exception:
+            return None
+        if hit and float(hit[0].get("until") or 0) > time.time():
+            return hit[0]
+        return None
+
+    def _note_quota(self, provider: str, key: str, error_text: str) -> None:
+        if not (("http 429" in error_text or "http 402" in error_text) and is_quota_error(error_text)):
+            return
+        import datetime as _dt
+        now = _dt.datetime.now(_dt.timezone.utc)
+        if "month" in error_text.lower():
+            until = (now.replace(day=28) + _dt.timedelta(days=4)).replace(day=1, hour=0, minute=0, second=0,
+                                                                         microsecond=0)
+        else:
+            until = (now + _dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        try:
+            from stealthops import cache
+            cache.put(self._quota_block_key(provider, key), self.QUOTA_BLOCK_SCOPE,
+                      {"until": until.timestamp(), "until_text": until.strftime("%Y-%m-%d %H:%M UTC"),
+                       "seen": now.strftime("%Y-%m-%d %H:%M UTC"), "error": error_text[:200]})
+        except Exception:
+            pass
+
     def _run_provider_with_fallback(self, provider: str, target: str, keys: list[str],
                                     options: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self._provider_requires_key(provider):
             return self._run_provider(provider, target, "", options)
 
         candidates = keys or [""]
+        blocked = {k: b for k in candidates if k and (b := self._quota_blocked(provider, k))}
+        if blocked and len(blocked) == len(candidates):
+            b = next(iter(blocked.values()))
+            many = len(blocked) > 1
+            return {"error": f"quota_used_up: {'every key' if many else 'the key'} answered 'quota used up' "
+                             f"({b.get('seen')}); not asked again until {b.get('until_text')}. "
+                             "Add another key with set-key to use it now",
+                    "quota_blocked_until": b.get("until_text"), "transient": True, "calls_made": 0}
+        candidates = [k for k in candidates if k not in blocked]
         errors: list[str] = []
         calls = 0
         for index, key in enumerate(candidates):
@@ -941,6 +993,8 @@ class EnrichmentManager:
                     payload["key_attempts"] = index + 1
                 return payload
             errors.append(error_text)
+            if key:
+                self._note_quota(provider, key, error_text)
             if index >= len(candidates) - 1 or not self._should_retry_with_next_key(error_text):
                 if index > 0:
                     payload["key_fallback_used"] = True

@@ -8,7 +8,7 @@ from typing import Any
 
 import requests
 
-from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, short_http_error
+from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, short_http_error, request_error
 
 
 def run(target: str, key: str) -> dict[str, Any]:
@@ -360,7 +360,7 @@ def _call(path: str, key: str, params: dict[str, Any] | None = None) -> tuple[di
             r = requests.get(f"{_API}{path}", params={"key": key, **(params or {})}, timeout=SEARCH_TIMEOUT,
                              headers={"accept": "application/json"})
         except requests.RequestException as exc:
-            return {}, f"shodan: {type(exc).__name__}"
+            return {}, request_error("shodan", exc)
         if r.status_code != 429 or attempt == 2:
             break
         time.sleep(1.2)
@@ -522,7 +522,7 @@ def scan_submit(ips: list[str], key: str) -> dict[str, Any]:
             r = requests.post(f"{_API}/shodan/scan", params={"key": key}, data={"ips": ",".join(ips)},
                               timeout=SEARCH_TIMEOUT, headers={"accept": "application/json"})
         except requests.RequestException as exc:
-            return {"source": "shodan", "error": f"shodan: {type(exc).__name__}"}
+            return {"source": "shodan", "error": request_error("shodan", exc)}
         if r.status_code != 429 or attempt == 2:
             break
         time.sleep(1.2)

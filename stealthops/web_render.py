@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 from stealthops.core_ops import ROUTE_MODE_SUMMARY, normalize_route_mode
 from stealthops.enrichment import PROVIDER_SPECS, parse_enrichment_selection
+from stealthops.formatter import whois_summary_lines
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -177,6 +178,47 @@ def render_kv_rows(data: dict) -> str:
             f"<td class='py-1 pl-2 align-top text-slate-100 break-all'>{html.escape(value_str)}</td></tr>"
         )
     return "".join(rows)
+
+
+def wayback_urls_control(payload: dict, job_id: str) -> str:
+    """The Wayback tab's "Load archived URLs" button (lookups leave the 25-60 s URL list out), its
+    progress line while the fetch runs, or the failure with a Retry button."""
+    if not job_id or not (payload.get("url_list_note") or payload.get("_urls_pending") or payload.get("_urls_error")):
+        return ""
+    jid = html.escape(job_id)
+    if payload.get("_urls_pending"):
+        return (f"<p class='mt-3 text-sm text-cyan-300 animate-pulse' data-wayback-poll='{jid}'>Asking the Wayback "
+                "Machine for archived URLs… (often 25-60 s; fills in automatically)</p>")
+    button = (f"<button type='button' data-wayback-urls='{jid}' class='text-cyan-400 underline hover:text-cyan-300'>"
+              + ("Retry" if payload.get("_urls_error") else "Load archived URLs") + "</button>")
+    if payload.get("_urls_error"):
+        return ("<p class='mt-3 text-sm text-amber-300'>" + html.escape(str(payload["_urls_error"])) + " " + button
+                + "</p>")
+    return ("<p class='mt-3 text-sm'>" + button + " <span class='text-slate-400 text-xs'>every archived URL under "
+            "this domain, its subdomains and notable paths (takes 25-60 s; read from archive.org only, the site "
+            "is not contacted)</span></p>")
+
+
+def render_network_record(record_text: str) -> str:
+    """Network WHOIS (RDAP) record: the registration fields, with the contact entities (handles,
+    roles, e-mails, phones: often 20-40 lines) folded behind a one-line summary."""
+    lines = record_text.splitlines()
+    cut = next((i for i, line in enumerate(lines) if line.strip().lower() == "entities:"), None)
+    if cut is None:
+        return render_record_lines(record_text)
+    main = "\n".join(lines[:cut]).rstrip()
+    contacts = lines[cut + 1:]
+    names = []
+    for line in contacts:
+        key, _, value = line.partition(":")
+        if key.strip().lower() == "name" and value.strip() and value.strip() != "-" and value.strip() not in names:
+            names.append(value.strip())
+    count = sum(1 for line in contacts if line.strip().lower().startswith("- handle"))
+    label = f"Contacts ({count or len(names)})" + (": " + ", ".join(names[:4]) + (" ..." if len(names) > 4 else "")
+                                                  if names else "")
+    return (render_record_lines(main)
+            + "<details class='mt-2 text-sm'><summary class='cursor-pointer text-cyan-300'>"
+            + html.escape(label) + "</summary>" + render_record_lines("\n".join(contacts)) + "</details>")
 
 
 def render_record_lines(record_text: str) -> str:
@@ -633,7 +675,9 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
             f"<td class='py-1 text-slate-100 break-all'>{html.escape(str(value))}</td>"
             "</tr>"
         )
-    if not headers_rows and header_data.get("skipped") and not header_data.get("skip_reason"):
+    headers_not_fetched = (not headers_rows and bool(header_data.get("skipped"))
+                           and not header_data.get("skip_reason"))
+    if headers_not_fetched:
         fetch_now = (
             f" <button type='button' data-headers-retry='{html.escape(job_id)}' "
             "class='ml-2 text-cyan-400 underline hover:text-cyan-300' title='Fetch the headers now "
@@ -922,6 +966,8 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
                 panel_body = "<p class='text-xs text-slate-500 italic'>Not applicable for this target type.</p>"
             else:
                 panel_body = render_view(provider_view(provider, payload, query_value))
+                if provider == "wayback" and isinstance(payload, dict):
+                    panel_body += wayback_urls_control(payload, job_id)
                 if raw_rows:
                     panel_body += (
                         "<details class='mt-3 border-t border-slate-700/60 pt-2'>"
@@ -989,6 +1035,15 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
 
     if whois_missing_domain:
         whois_panel_html = "<p class='text-slate-300 text-sm'>Don't have a domain name for which to get a record</p>"
+    elif whois_record and is_ip_query and whois_summary_lines(whois_record):
+        derived = address_data.get("derived_domain") or "the reverse-DNS name's domain"
+        whois_panel_html = (
+            "<p class='text-slate-400 text-xs mb-2'>WHOIS of " + html.escape(str(derived))
+            + ", the domain of this IP's reverse-DNS name: who runs that name, rarely who holds the IP "
+              "(see Network Whois record).</p>"
+            + render_pre_block("\n".join(whois_summary_lines(whois_record)), compact=True)
+            + "<details class='mt-2 text-sm'><summary class='cursor-pointer text-cyan-300'>Whole record</summary>"
+            + render_pre_block(whois_record, compact=True) + "</details>")
     elif whois_record:
         whois_panel_html = render_pre_block(whois_record, compact=True)
     elif whois_error:
@@ -999,14 +1054,36 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
         whois_panel_html = "<p class='text-slate-400 text-sm'>Awaiting data...</p>"
 
     if network_whois_record:
-        network_panel_html = render_record_lines(network_whois_record)
-        network_panel_min_h = "min-h-[12rem]"
+        network_panel_html = render_network_record(network_whois_record)
+        network_panel_min_h = "min-h-[4rem]"
     elif network_notice:
         network_panel_html = "<p class='text-slate-300 text-sm'>No network WHOIS record to display.</p>"
         network_panel_min_h = "min-h-[4rem]"
     else:
         network_panel_html = "<p class='text-slate-400 text-sm'>Awaiting data...</p>"
         network_panel_min_h = "min-h-[12rem]"
+
+    if headers_not_fetched:
+        headers_section_html = (
+            "<section class='bg-slate-800/70 rounded-xl px-4 py-3 shadow-xl mt-4 text-sm'>"
+            f"<span class='font-semibold pr-3' title='{http_cmd}'>HTTP Headers</span>"
+            f"<table class='inline'><tbody>{headers_rows}</tbody></table></section>")
+    else:
+        headers_section_html = f"""<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>
+  <h3 class='font-semibold mb-2' title='{http_cmd}'>HTTP Headers</h3>
+  <table class='text-sm w-full'>
+    <tbody>
+      <tr><td class='py-1 pr-3 text-slate-400'>URL</td><td class='py-1 break-all'>{html.escape(str(header_data.get('url', '-')))}</td></tr>
+      <tr><td class='py-1 pr-3 text-slate-400'>Status Code</td><td class='py-1'>{html.escape(str(header_data.get('status_code', '-')))}</td></tr>
+      <tr><td class='py-1 pr-3 text-slate-400'>Final URL</td><td class='py-1 break-all'>{html.escape(str(header_data.get('final_url', '-')))}</td></tr>
+      <tr><td class='py-1 pr-3 text-slate-400'>Tor Routed</td><td class='py-1'>{html.escape(str(header_data.get('tor_routed', '-')))}</td></tr>
+    </tbody>
+  </table>
+  <table class='text-sm w-full mt-3'>
+    <thead><tr><th class='text-left py-1 pr-3 text-slate-400'>Header</th><th class='text-left py-1 text-slate-400'>Value</th></tr></thead>
+    <tbody>{headers_rows}</tbody>
+  </table>
+</section>"""
 
     download_bar = (
         "<div class='flex justify-end mt-4 mb-1'>"
@@ -1089,8 +1166,8 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
         )
         return cache_banner + download_bar + passive_banner + asn_html + enrichment_html + json_panel
 
-    return cache_banner + download_bar + passive_banner + context_html + f"""
-<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-2'>
+    return cache_banner + download_bar + passive_banner + context_html + enrichment_html + f"""
+<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>
   <h3 class='font-semibold mb-2'>Address lookup</h3>
   <div class='min-h-[4rem]'>
     {address_panel_html}
@@ -1122,22 +1199,7 @@ def render_results(results: dict, show_json: bool, job_id: str = "", cached_at: 
 {tenant_section_html}
 {mail_section_html}
 {cloud_section_html}
-<section class='bg-slate-800/70 rounded-xl p-5 shadow-xl mt-4'>
-  <h3 class='font-semibold mb-2' title='{http_cmd}'>HTTP Headers</h3>
-  <table class='text-sm w-full'>
-    <tbody>
-      <tr><td class='py-1 pr-3 text-slate-400'>URL</td><td class='py-1 break-all'>{html.escape(str(header_data.get('url', '-')))}</td></tr>
-      <tr><td class='py-1 pr-3 text-slate-400'>Status Code</td><td class='py-1'>{html.escape(str(header_data.get('status_code', '-')))}</td></tr>
-      <tr><td class='py-1 pr-3 text-slate-400'>Final URL</td><td class='py-1 break-all'>{html.escape(str(header_data.get('final_url', '-')))}</td></tr>
-      <tr><td class='py-1 pr-3 text-slate-400'>Tor Routed</td><td class='py-1'>{html.escape(str(header_data.get('tor_routed', '-')))}</td></tr>
-    </tbody>
-  </table>
-  <table class='text-sm w-full mt-3'>
-    <thead><tr><th class='text-left py-1 pr-3 text-slate-400'>Header</th><th class='text-left py-1 text-slate-400'>Value</th></tr></thead>
-    <tbody>{headers_rows}</tbody>
-  </table>
-</section>
-{enrichment_html}
+{headers_section_html}
 {json_panel}
 """
 
@@ -1629,10 +1691,49 @@ def render_page(
         btn.disabled = false;
       }}
 
+      function showWayback(html) {{
+        panel.innerHTML = html;
+        initEnrichmentTabs(panel);
+        const tab = panel.querySelector("[data-enrich-tab-btn='wayback']");
+        if (tab) tab.click();
+        const poll = panel.querySelector('[data-wayback-poll]');
+        if (poll) setTimeout(function() {{ pollWayback(poll.getAttribute('data-wayback-poll')); }}, 2500);
+      }}
+
+      async function pollWayback(jobId) {{
+        try {{
+          const res = await fetch(`/query/wayback-urls/${{jobId}}`);
+          const data = await res.json();
+          if (res.ok && typeof data.html === 'string') {{
+            if (data.done) {{ showWayback(data.html); return; }}
+          }} else {{
+            return;
+          }}
+        }} catch (_) {{}}
+        setTimeout(function() {{ pollWayback(jobId); }}, 2500);
+      }}
+
+      async function loadWaybackUrls(btn) {{
+        const jobId = btn.getAttribute('data-wayback-urls');
+        btn.disabled = true;
+        btn.textContent = 'Starting...';
+        try {{
+          const res = await fetch(`/query/wayback-urls/${{jobId}}`, {{ method: 'POST', headers: {{ 'X-CSRF-Token': (document.querySelector('meta[name=csrf-token]') || {{}}).content || '' }} }});
+          const data = await res.json();
+          if (res.ok && typeof data.html === 'string') {{ showWayback(data.html); return; }}
+          btn.textContent = (data && data.error) ? ('Failed: ' + data.error) : 'Failed';
+        }} catch (_) {{
+          btn.textContent = 'Failed';
+        }}
+        btn.disabled = false;
+      }}
+
       panel.addEventListener('click', function(ev) {{
         if (ev.target && ev.target.id === 'refresh-btn') runQuery(true);
         const retry = ev.target && ev.target.closest ? ev.target.closest('[data-headers-retry]') : null;
         if (retry) retryHeaders(retry);
+        const wb = ev.target && ev.target.closest ? ev.target.closest('[data-wayback-urls]') : null;
+        if (wb) loadWaybackUrls(wb);
       }});
 
       form.addEventListener('submit', function(ev) {{

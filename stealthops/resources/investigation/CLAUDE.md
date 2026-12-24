@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.77).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.78).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -186,7 +186,7 @@ closed last time.
 | Sibling samples | `similar_samples(kind, value)`: imphash, dhash_icon, signer, serial, yara, similar_to, ssdeep, family, tag ... (`file_lookup` lists the calls worth making in `file_summary.pivot_queries`) | abuse.ch, Hybrid Analysis, Triage |
 | File report / sandbox | `file_lookup` first (every source below side by side; `lookup` with a hash does the same), then `vt_file` (`behaviour=` for sandbox data), `bazaar_file` (MalwareBazaar + YARAify rules), `ha_file` (Hybrid Analysis), `triage_file` (Triage: extracted C2 config). MalwareBazaar's block adds ThreatFox C2 IOCs and URLhaus download URLs for the file; VirusTotal's adds IDS alerts (with destinations) and Sigma rules from its sandboxes | VirusTotal, abuse.ch, Hybrid Analysis, Triage |
 | Threat-intel pulses | `otx_pulse` | OTX |
-| Archived pages | `wayback_versions`, `wayback_snapshot` | Wayback, no key |
+| Archived pages | `wayback_urls` (domain: archived URLs, slow), `wayback_versions`, `wayback_snapshot` | Wayback, no key |
 | Is a recurring name noise? | `baseline_check` | DNSDB, RIPEstat |
 | Case store / export | `case_*`, `export` (JSON/CSV defanged by default; `format="stix"` = STIX 2.1 bundle for MISP / OpenCTI, raw values) | local |
 | Evidence store | `evidence_list`, `evidence_get` | local |

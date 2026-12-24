@@ -229,7 +229,7 @@ def key_source(env_var: str) -> str | None:
         return "keys.env"
     if not os.environ.get(env_var):
         return None
-    return "Windows env (WSL)" if env_var in FROM_WINDOWS else "environment"
+    return windows_source_label() if env_var in FROM_WINDOWS else "environment"
 
 
 def precedence_lines(width: int = 100, indent: str = "  ") -> list[str]:
@@ -305,18 +305,38 @@ def _reg_exe() -> str | None:
 
 
 def windows_user_env(names: set[str] | None = None, fresh: bool = False) -> dict[str, str]:
-    """Key variables from the Windows user environment, read from inside WSL.
-    Empty outside WSL, when disabled, or on any error (never raises)."""
+    """Key variables from the Windows user environment (HKCU\\Environment): read with winreg on
+    Windows (a shell opened before a key was added never inherited it) and through reg.exe inside
+    WSL.  Empty elsewhere, when disabled, or on any error (never raises)."""
     global _win_env_cache
     if os.environ.get("STEALTHOPS_WINDOWS_KEYS", "").strip().lower() in ("off", "0", "false", "no"):
         return {}
-    if not in_wsl():
+    wsl = in_wsl()
+    native = not wsl and sys.platform == "win32"
+    if not native and not wsl:
         return {}
     names = {n.upper() for n in (names or key_env_names())}
     import time
     now = time.monotonic()
     if not fresh and _win_env_cache and now - _win_env_cache[0] < WINDOWS_ENV_TTL:
         allvars = _win_env_cache[1]
+    elif native:
+        allvars = {}
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as reg:
+                i = 0
+                while True:
+                    try:
+                        name, value, _ = winreg.EnumValue(reg, i)
+                    except OSError:
+                        break
+                    i += 1
+                    if isinstance(value, str) and value.strip():
+                        allvars[name.upper()] = value.strip()
+        except Exception:
+            allvars = {}
+        _win_env_cache = (now, allvars)
     else:
         allvars = {}
         exe = _reg_exe()
@@ -364,6 +384,14 @@ def sync_into_environ() -> None:
     for env_var in list(_FROM_FILE):
         if not data.get(env_var):
             _release_file_value(env_var)
+    for env_var, value in windows_user_env().items():   # a key added since start-up (cached 30 s)
+        if env_var not in os.environ:
+            os.environ[env_var] = value
+            FROM_WINDOWS.add(env_var)
+
+
+def windows_source_label() -> str:
+    return "Windows env (WSL)" if in_wsl() else "Windows env"
 
 
 def set_key(provider: str, key: str) -> bool:
@@ -480,7 +508,7 @@ def get_all() -> dict[str, dict]:
             "display_name": spec.display_name,
             "env_var": env_var,
             "source_label": ("keys.env" if source == "file"
-                             else "Windows env (WSL)" if source == "env" and env_var in FROM_WINDOWS
+                             else windows_source_label() if source == "env" and env_var in FROM_WINDOWS
                              else "environment" if source == "env" else None),
             "optional": is_optional_key(provider),
             "target_label": _target_label(provider),

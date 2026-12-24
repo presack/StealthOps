@@ -6,7 +6,7 @@ from typing import Any
 
 import requests
 
-from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, extract_domain_from_url, short_http_error
+from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, extract_domain_from_url, short_http_error, request_error
 
 
 def run(target: str, key: str) -> dict[str, Any]:
@@ -143,7 +143,7 @@ def domain_search(kind: str, value: str, key: str, page: int = 1) -> dict[str, A
                                  params={"page": max(1, int(page or 1))}, json={"filter": {field: value}},
                                  headers={"accept": "application/json", "APIKEY": key}, timeout=(6, 30))
     except requests.RequestException as exc:
-        return {"source": "securitytrails", "error": f"securitytrails: {type(exc).__name__}"}
+        return {"source": "securitytrails", "error": request_error("securitytrails", exc)}
     if response.status_code >= 400:
         err = short_http_error(response)
         if response.status_code in (402, 403):

@@ -530,3 +530,57 @@ class TestChallengePages:
         out = svc.wayback_snapshot(PAGE, "20200101000000", compare_to="20220101000000")
         assert out["results"]["wayback"]["data"]["comparison"]["other_challenge_page_suspected"] is True
         assert any("one side of the comparison" in w for w in out["warnings"])
+
+
+class TestUrlListTool:
+    """2026-12-23 review: the slow URL list is its own tool (lookups keep the timeline)."""
+
+    @staticmethod
+    def _serve(netjail, body, status=200, ctype="text/plain"):  # noqa: ANN001, ANN205
+        netjail.responder = lambda m, url, kw: make_response(url, status, body, content_type=ctype)
+
+    def test_envelope_cache_and_route(self, svc, netjail):  # noqa: ANN001
+        lines = "".join(f"http://admin.evil-target.example/login{i} 2020010{i + 1}000000 200 text/html\n"
+                        for i in range(3))
+        self._serve(netjail, lines)
+        out = svc.wayback_urls("hxxps://evil-target[.]example/x")
+        assert not out.get("error") and out["target"] == "evil-target.example"
+        data = out["results"]["wayback"]["data"]
+        assert data["unique_urls"] == 3 and "admin" in data["subdomains"]
+        assert out["route"]["touches_target"] is False
+        call = netjail.calls[0]
+        assert call.host == "web.archive.org" and "matchType=domain" in call.url
+        assert svc.wayback_urls("evil-target.example")["results"]["wayback"]["cached_at"]
+        assert len(netjail.calls) == 1
+        json.dumps(out)
+
+    def test_failure_not_cached_and_says_retry(self, svc, netjail):  # noqa: ANN001
+        self._serve(netjail, "<html><title>Temporarily Offline</title></html>", 503, "text/html")
+        out = svc.wayback_urls("evil-target.example")
+        assert out["error"] and any("try again" in w for w in out["warnings"])
+        self._serve(netjail, "http://evil-target.example/ 20200101000000 200 text/html\n")
+        assert svc.wayback_urls("evil-target.example")["results"]["wayback"]["data"]["unique_urls"] == 1
+
+    def test_refuses_ip_and_parses_console(self, svc) -> None:  # noqa: ANN001
+        from stealthops.console_parse import parse_pivot_command
+        assert svc.wayback_urls("192.0.2.1")["error"].startswith("domain_required")
+        assert parse_pivot_command(["wb", "urls", "evil-target[.]example", "n=500"]) == (
+            "wayback_urls", {"domain": "evil-target.example", "limit": 500})
+        assert parse_pivot_command(["wb", "urls"]).startswith("usage: wb urls")
+        assert parse_pivot_command(["wb", "urls"], "evil-target.example") == (
+            "wayback_urls", {"domain": "evil-target.example"})   # last target, like ct / pdns
+
+
+class TestUrlListPaging:
+    def test_pages_fit_the_result_limit(self, svc, netjail):  # noqa: ANN001
+        lines = "".join(f"http://evil-target.example/{'p' * 250}{i} 2020010{i % 9 + 1}000000 200 text/html\n"
+                        for i in range(300))
+        netjail.responder = lambda m, url, kw: make_response(url, 200, lines, content_type="text/plain")
+        first = svc.wayback_urls("evil-target.example", limit=300)
+        rows = first["results"]["wayback"]["data"]["urls"]
+        assert 10 < len(rows) < 300 and first["next_url_offset"] == len(rows)
+        assert len(json.dumps(first)) <= svc.max_result_bytes and not first.get("truncated_fields", {}).get(
+            "results.wayback.data.urls")
+        second = svc.wayback_urls("evil-target.example", limit=300, url_offset=first["next_url_offset"])
+        assert second["results"]["wayback"]["data"]["urls"][0]["url"].endswith(f"{len(rows)}")
+        assert len(netjail.calls) == 1                     # later pages come from the cache

@@ -227,3 +227,57 @@ class TestFileHashQuery:
         from stealthops.web_render import is_file_hash
         assert is_file_hash("a" * 32) and is_file_hash("A" * 40) and is_file_hash("0" * 64)
         assert not is_file_hash("a" * 33) and not is_file_hash("g" * 32) and not is_file_hash("example.com")
+
+
+class TestWaybackUrlButton:
+    """The Wayback tab's "Load archived URLs" button (lookups leave the slow URL list out)."""
+
+    def test_button_fetches_and_fills_the_tab(self, netjail, isolated_env, monkeypatch) -> None:  # noqa: ANN001
+        import json
+        from conftest import make_response
+        from stealthops import web_ui
+        from stealthops.core_ops import StealthQueryEngine
+
+        monkeypatch.setattr(StealthQueryEngine, "run_all_staged",
+                            lambda self, t, on_update=None, include_headers=True: {"address": {"query": t}})
+        monkeypatch.setattr(web_ui, "internet_available", lambda timeout=1.0: True)
+        monkeypatch.setattr(web_ui.TorEngine, "warm_up_async", lambda self, **k: False)
+        timeline = [["timestamp", "statuscode"], ["20190105120000", "200"]]
+        urls = "".join(f"http://admin.evil-target.example/login{i} 2020010{i + 1}000000 200 text/html\n"
+                       for i in range(3))
+
+        def responder(method, url, kw):  # noqa: ANN001, ANN202
+            if "web.archive.org" in url and "matchType=domain" in url:
+                return make_response(url, 200, urls, content_type="text/plain")
+            if "web.archive.org" in url:
+                return make_response(url, 200, timeline)
+            return make_response(url, 404, {})
+        netjail.responder = responder
+        app = web_ui.build_app()
+        job_id, status = _run_job(app, {"target": "evil-target.example", "route_mode": "public"})
+        assert f"data-wayback-urls='{job_id}'" in status["html"] and "Load archived URLs" in status["html"]
+
+        from starlette.requests import Request
+        scope = {"type": "http", "method": "POST", "path": "/", "query_string": b"", "client": ("127.0.0.1", 1),
+                 "headers": []}
+        start = next(r for r in app.routes if getattr(r, "path", "") == "/query/wayback-urls/{job_id}"
+                     and "POST" in r.methods)
+        first = json.loads(_run_endpoint(start.endpoint(job_id, Request(scope))).body)
+        assert "data-wayback-poll" in first["html"]
+        poll = next(r for r in app.routes if getattr(r, "path", "") == "/query/wayback-urls/{job_id}"
+                    and "GET" in r.methods)
+        for _ in range(500):
+            out = json.loads(_run_endpoint(poll.endpoint(job_id)).body)
+            if out["done"]:
+                break
+            time.sleep(0.01)
+        assert out["done"] and "admin.evil-target.example/login2" in out["html"]
+        assert "data-wayback-urls" not in out["html"] and "data-wayback-poll" not in out["html"]
+        assert sum("matchType=domain" in c.url for c in netjail.calls) == 1
+        assert _run_endpoint(poll.endpoint("nope")).status_code == 404
+
+    def test_failure_offers_retry(self) -> None:
+        html_out = web_render.wayback_urls_control({"domain": "evil-target.example", "_urls_error": "Wayback did "
+                                                    "not answer (timed out): try again"}, "job1")
+        assert "Retry" in html_out and "data-wayback-urls='job1'" in html_out
+        assert web_render.wayback_urls_control({"domain": "evil-target.example", "urls": []}, "job1") == ""

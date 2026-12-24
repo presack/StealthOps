@@ -21,7 +21,7 @@ from typing import Any
 
 import requests
 
-from ._shared import classify_target, short_http_error
+from ._shared import classify_target, short_http_error, request_error
 
 _BASE = "https://otx.alienvault.com/api/v1"
 TIMEOUT = (6, 20)           # OTX's /general is slow on popular indicators
@@ -33,14 +33,18 @@ _AGGREGATOR_RE = re.compile(
     r"phishtank|openphish|daily|weekly|monthly|bulk|automated|collection|indicators? (?:dump|list)")
 
 
-def _get(path: str, key: str, params: dict[str, Any] | None = None) -> requests.Response:
+SEARCH_TIMEOUT = (4, 5)     # the approximate pulse search took 12-20 s live (2026-12-23): extra, never waited on
+
+
+def _get(path: str, key: str, params: dict[str, Any] | None = None,
+         timeout: tuple[float, float] = TIMEOUT, retry: bool = True) -> requests.Response:
     """GET with one retry on timeout (OTX intermittently stalls)."""
     for attempt in (1, 2):
         try:
             return requests.get(f"{_BASE}{path}", params=params,
-                                headers={"X-OTX-API-KEY": key, "accept": "application/json"}, timeout=TIMEOUT)
+                                headers={"X-OTX-API-KEY": key, "accept": "application/json"}, timeout=timeout)
         except requests.Timeout:
-            if attempt == 2:
+            if attempt == 2 or not retry:
                 raise
     raise RuntimeError("unreachable")
 
@@ -137,7 +141,7 @@ def pulse_detail(pulse_id: str, key: str) -> dict[str, Any]:
     try:
         response = _get(f"/pulses/{pulse_id}", key)
     except requests.RequestException as exc:
-        return {"error": f"otx: {type(exc).__name__}", "calls_made": 1}
+        return {"error": request_error("otx", exc), "calls_made": 1}
     if response.status_code == 404:
         return {"error": "not_found", "calls_made": 1}
     if response.status_code >= 400:
@@ -167,7 +171,7 @@ def pulse_indicators(pulse_id: str, key: str, page: int = 1, limit: int = 100) -
     try:
         response = _get(f"/pulses/{pulse_id}/indicators", key, {"page": page, "limit": limit})
     except requests.RequestException as exc:
-        return {"error": f"otx: {type(exc).__name__}", "calls_made": 1}
+        return {"error": request_error("otx", exc), "calls_made": 1}
     if response.status_code == 404:
         return {"error": "not_found", "calls_made": 1}
     if response.status_code >= 400:
@@ -217,7 +221,7 @@ def run(target: str, key: str) -> dict[str, Any]:
     try:
         response = _get(path, key)
     except requests.RequestException as exc:
-        return {"source": "otx", "target_type": target_type, "error": f"otx: {type(exc).__name__}"}
+        return {"source": "otx", "target_type": target_type, "error": request_error("otx", exc)}
     if response.status_code >= 400:
         return {"source": "otx", "target_type": target_type, "error": short_http_error(response)}
 
@@ -263,7 +267,7 @@ def run(target: str, key: str) -> dict[str, Any]:
 
     if capped:
         try:
-            search = _get("/search/pulses", key, {"q": normalized, "limit": 1})
+            search = _get("/search/pulses", key, {"q": normalized, "limit": 1}, timeout=SEARCH_TIMEOUT, retry=False)
             if search.status_code < 400:
                 out["pulse_search_hits"] = search.json().get("count")
                 out["pulse_search_note"] = "full-text search hits (approximate: pulses mentioning the string)"

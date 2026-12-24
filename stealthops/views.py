@@ -24,7 +24,7 @@ from urllib.parse import quote
 # Bookkeeping fields: how the answer was obtained, not what it says.  Never shown as findings
 # (the metered-call cost gets its own line), always kept in the data.
 HIDDEN: frozenset[str] = frozenset({
-    "source", "target_type", "summary", "calls_made", "auth_model", "organization_id_used", "api_mode",
+    "source", "target_type", "summary", "url_list_note", "calls_made", "auth_model", "organization_id_used", "api_mode",
     "api_model", "key_fallback_used", "key_attempts", "key_errors", "result_keys", "pages_fetched",
     "max_results_used", "include_expired", "scope", "rrset_limit", "subdomain_limit", "report_window_days",
     "category_counts_basis", "transient", "partial", "risk_level", "risk", "cached_at", "fetch_limit_hit", "typed_limit_hit", "rrtype_filter",
@@ -992,6 +992,9 @@ def _wayback(p: dict) -> View:
     v.values("Subdomains", p.get("subdomains"))
     v.table("URLs", p.get("urls"), [("first_seen", "First capture"), ("status", "Status"),
                                     ("mimetype", "Type"), ("url", "URL")])
+    if p.get("url_list_note"):
+        v.note("Archived URLs", "Not fetched with lookups (Wayback takes 25-60 s): console 'wb urls "
+               f"{p.get('domain') or '<domain>'}', MCP wayback_urls")
     if p.get("domain"):
         v.link("Open in the Wayback Machine", f"https://web.archive.org/web/*/{p['domain']}/*")
     return v

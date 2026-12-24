@@ -38,7 +38,7 @@ StealthOps: privacy-hardened infrastructure OSINT (domains, IPs, URLs, ASNs).
 Rules this server enforces:
 - Passive tools (lookup, dns_history, rdap_domain, urlscan_search, vt_relations, vt_file, reverse_lookup,
   record_search, shodan_search, shodan_history, censys_search, censys_history, fingerprint_search, bulk_lookup, bulk_status, urlscan_result, ct_search,
-  baseline_check, wayback_versions, wayback_snapshot, otx_pulse, spur_tag, whois_history, whois_history_bulk, bazaar_file, ha_file,
+  baseline_check, wayback_urls, wayback_versions, wayback_snapshot, otx_pulse, spur_tag, whois_history, whois_history_bulk, bazaar_file, ha_file,
   list_providers) use
   third-party data only and never contact the target or its nameservers. evidence_list / evidence_get
   read the local evidence store and use no network.
@@ -411,6 +411,20 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         wayback_archive budget (15/minute)."""
         return await call(service.wayback_versions, url, from_date=from_date, to_date=to_date, collapse=collapse,
                           limit=limit, cursor=cursor, fresh=fresh, defang=defang)
+
+    @server.tool(annotations=passive)
+    async def wayback_urls(domain: str, limit: int = 200, url_offset: int = 0, fresh: bool = False,
+                           defang: bool = False) -> dict[str, Any]:
+        """Archived URLs under a domain and its subdomains in the Wayback Machine (passive: archive.org
+        only, the site is never contacted): one row per URL with url, first_seen, status, mimetype;
+        plus `subdomains`, `notable_subdomains` and `notable_paths` (admin, login, upload, api, ...).
+        limit up to 1000 (fetched once, cached a day). The URLs come in pages that fit the result
+        size: pass next_url_offset back as url_offset for the next page (from the cache, no new
+        query). Slow: archive.org takes 25-60 s for this, which is why lookup's Wayback entry has
+        only the timeline. A failure is usually a brief overload: retry later (failures
+        are not cached). Then wayback_versions(url) for one URL's history."""
+        return await call(service.wayback_urls, domain, limit=limit, url_offset=url_offset, fresh=fresh,
+                          defang=defang)
 
     @server.tool(annotations=passive)
     async def wayback_snapshot(url: str, timestamp: str, max_bytes: int = 524288, include_body: bool = False,

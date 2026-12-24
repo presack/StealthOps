@@ -17,6 +17,8 @@ from typing import Any
 
 import requests
 
+from ._shared import request_error
+
 URL = "https://crt.sh/"
 TIMEOUT = (6, 90)
 MAX_CERTS = 5000
@@ -43,7 +45,7 @@ def _certspotter(domain: str) -> tuple[dict[int, dict[str, Any]], str | None]:
         r = requests.get(CERTSPOTTER_URL, timeout=CERTSPOTTER_TIMEOUT, params=[
             ("domain", domain), ("include_subdomains", "true"), ("expand", "dns_names"), ("expand", "issuer")])
     except requests.RequestException as exc:
-        return {}, f"certspotter: {type(exc).__name__}"
+        return {}, request_error("certspotter", exc)
     if r.status_code == 429:
         return {}, "certspotter: rate limited (keyless quota), retry later"
     if r.status_code >= 400:
@@ -80,7 +82,7 @@ def search(domain: str, include_expired: bool = False, timeout: tuple[float, flo
             error = "crt.sh: timed out"
             break  # a slow crt.sh stays slow: don't wait twice
         except requests.RequestException as exc:
-            error = f"crt.sh: {type(exc).__name__}"
+            error = request_error("crt.sh", exc)
         else:
             if r.status_code < 400:
                 try:

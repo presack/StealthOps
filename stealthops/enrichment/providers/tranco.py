@@ -12,6 +12,7 @@ import time
 from typing import Any
 
 import requests
+from ._shared import request_error
 
 URL = "https://tranco-list.eu/api/ranks/domain/{}"
 MIN_INTERVAL = 1.1
@@ -37,7 +38,7 @@ def rank(domain: str, proxies: dict[str, str] | None = None) -> dict[str, Any]:
             try:
                 r = _get(URL.format(domain), proxies)
             except requests.RequestException as exc:
-                return {"source": "tranco", "domain": domain, "error": f"tranco: {type(exc).__name__}"}
+                return {"source": "tranco", "domain": domain, "error": request_error("tranco", exc)}
             finally:
                 _last[0] = time.monotonic()
         if r.status_code == 429 and attempt == 1:

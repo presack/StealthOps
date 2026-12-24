@@ -144,7 +144,7 @@ stealthops --console
 
 The prompt shows the routing mode, color-coded like the banner: `stealthops[stealth]>`, `stealthops[strict+passive]>` with passive-only on, `stealthops[public|my-case]>` with a case open. The banner's "If Tor Fails" line says what happens to Tor-routed steps when Tor is down in the current mode (see `block on|off` below); "Target Contact" says what the target can see right now: live DNS only, live DNS plus a header fetch (`headers on`), or nothing (`passive on`, which also overrides `headers on`).
 
-Key commands (a selection: `help` in the console lists every command and option):
+Key commands (a selection: `help` in the console lists the core commands, `help advanced` the pivot and investigation tools, `help <command>` one command):
 
 ```
 # Query
@@ -193,6 +193,7 @@ otx pulse <id> [type=domain,ip] one OTX pulse: description, references, its indi
 spur tag <TAG>                  Spur's profile of a VPN / proxy service (category, callback proxy, no-log, size)
 whois history <domain>        dated WHOIS snapshots (VirusTotal): registrar at creation, transfers,
                               re-registration, privacy service; pages=N for older, all = every contact
+wb urls [domain] [n=N]        archived URLs under a domain (Wayback; slow, 25-60 s)
 wb versions <url> [all|day]   archived versions of one URL (Wayback): content changes by digest;
                               from=YYYYMMDD to=YYYYMMDD n=N; archive.org only, never the site
 wb snap <url> <ts> [vs=<ts>]  one archived capture -> evidence store, plus a text diff against
@@ -243,7 +244,7 @@ json on|off                   raw JSON instead of the report
 report [target] [path]        PDF report (default: ~/Downloads)
 
 # Other
-help                          grouped command reference
+help [advanced|<command>]     core commands; advanced = pivot and investigation tools
 status  (or Enter)            route mode, Tor proxy and exit IP, provider readiness
 clear   (or Ctrl-L)           clear the screen (Ctrl-L works in Windows consoles too)
 web                           launch web server in background
@@ -496,6 +497,7 @@ On Windows use the full path if `stealthops` isn't on the client's PATH, e.g. `"
 | `whois_history_bulk` | The same for up to 500 domains as a background job (poll with `bulk_status`), budget planned first; flags registrant values shared by several domains | VirusTotal only |
 | `registration_batches` | Which domains were registered together: per domain the NS pair at registration, the registrar while on it, creation date and first passive-DNS sighting; per shared pair, how many domains use it. Graded batch / DNS-timing batch / same registrar / pair only, with the matched siblings and day gaps; re-registered domains flagged. Background job (`bulk_status`) | VirusTotal + passive DNS only |
 | `comove` | Did several names switch to the same new IP within hours of each other (account-level evidence on shared hosting, where co-hosting alone means little)? Per name the A/AAAA arrivals from passive DNS with the IP before; events graded coordinated, or weak when a control name moved in the same window or the IP is CDN space; per pair the shared moves and their period; clusters of pairs sharing at least `min_shared` moves, with bridge names; a sensitivity table (window × `min_shared`); `job_id` re-groups a finished job. Background job (`bulk_status`) | passive DNS only |
+| `wayback_urls` | Archived URLs under a domain and its subdomains in the Wayback Machine: each URL with its first capture, status and type, plus subdomains and notable paths (admin, login, ...). Slow (archive.org takes 25–60 s), so lookups show only the archive timeline |
 | `wayback_versions` | Archived versions of one URL in the Wayback Machine: timestamp, status, type, content digest; a table of distinct contents (first/last capture) and the points where the content changed (`collapse`: digest, none, timestamp:N; date range; cursor paging) | archive.org only |
 | `wayback_snapshot` | One archived capture as it was captured (no archive toolbar or rewritten links), saved to the evidence store and analysed like `active_fetch` (title, trackers, contacts, asset URLs, page hashes, the original response headers); `compare_to` adds a text diff against another capture | archive.org only |
 | `baseline_check` | Background rate of a recurring name on random IPs (same ASN or global) via reverse passive DNS, with a verdict against your observed rate | DNSDB + RIPEstat only |

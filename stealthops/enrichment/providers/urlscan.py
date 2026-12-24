@@ -7,7 +7,7 @@ from typing import Any
 
 import requests
 
-from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, passive_only_active, short_http_error
+from ._shared import ENRICHMENT_TIMEOUT_SECONDS, classify_target, passive_only_active, short_http_error, request_error
 
 
 SEARCH_URL = "https://urlscan.io/api/v1/search/"
@@ -186,7 +186,7 @@ def _fetch(url: str, key: str, max_bytes: int | None = None) -> tuple[Any, str |
     try:
         r = requests.get(url, headers={"API-Key": key}, timeout=RESULT_TIMEOUT, stream=max_bytes is not None)
     except requests.RequestException as exc:
-        return None, f"urlscan: {type(exc).__name__}"
+        return None, request_error("urlscan", exc)
     if r.status_code == 404:
         return None, "not_found"
     if r.status_code >= 400:
