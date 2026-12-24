@@ -2,7 +2,7 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
-## Unreleased
+## v1.1.78
 
 - `comove` (research feedback): names with a large A/AAAA history (about 100 rrsets or more) were reported as "no A/AAAA history". Over MCP, a `dns_history` result over 40 KB has its provider rows replaced by counts, and that also happened inside `comove`'s own query, so it had no rows to read. Tools that read a sub-query's rows themselves (`comove`, `file_lookup`, `malware_contacts`) now always get the full rows; should rows ever arrive as counts, the name says `not_parsed` instead of `no_history`.
 - Console `help` is split: `help` lists the core commands (lookups, enrichment, common pivots, cases, routing), `help advanced` the pivot and investigation tools mostly driven by Claude over MCP (Shodan / Censys search, fingerprints, urlscan, Wayback versions, VirusTotal search, co-movement, registration batches...), `help <command>` one command (`help comove`, `help wh`), `help all` everything.
