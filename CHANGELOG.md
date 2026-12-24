@@ -2,7 +2,7 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
-## Unreleased
+## v1.1.79
 
 - `otx_pulse(focus=<indicator>)` (console `otx pulse <id> focus=<ip|domain> [confirm]`; research feedback): says why a `lookup` listed a pulse for an indicator. `focus_match` is `direct` (listed itself), `url_host` (the host of a listed URL) or `not_listed`: OTX also links an IP to pulses that only list hostnames which resolved to it, so `not_listed` comes with the pulse's domains and hostnames as `dns_candidates` (50 per page, `candidate_offset`). `confirm=True` runs `dns_history` on up to 10 of them and says which resolved to the IP and when (spends passive-DNS budget; off by default). All of the pulse's indicator pages are read (cached), not only the first.
 - `otx_pulse`: the host of every URL indicator (IP or domain, port dropped) is now an entity too ("host of URL in OTX pulse <id>"), so an IP that appears only inside URLs is no longer missed. The pulse's `indicator_count` / `subscriber_count` were always empty (OTX's pulse detail does not return them) and are left out; `indicator_total` has the count.
