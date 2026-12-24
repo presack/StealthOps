@@ -2,7 +2,7 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
-## Unreleased
+## v1.1.80
 
 - Triage (tria.ge) checked against a live researcher key and tuned:
   - **File reports** (`triage_file`, `tg <hash>`, `file_lookup`) now read the behavioral runs too: connections with destination port, domain, protocol and process; DNS answers with CNAME chains; HTTP requests with status; command lines. That's 3-4 calls, about 2 s. The sandbox's DNS resolver, certificate-revocation hosts and Windows background (including addresses behind their CNAME chains) are tagged `sandbox_background`. Loopback addresses are dropped. Samples that scan or spread (more than 100 connections, e.g. Mirai) keep only the destinations they chose by name, so scan targets and exploit URLs no longer become leads (one sample went from 61 entities to 11). Reports add `tlsh` and signature descriptions. The console now shows a readable report: score, family, config with C2 / botnet / mutex, connections, DNS, HTTP, command lines, ATT&CK, signatures.
