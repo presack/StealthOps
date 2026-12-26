@@ -247,12 +247,18 @@ class VtSweepMixin:
         page_items = [i for i in first.get("items") or [] if item_key(i)]
         unseen_on_page = [i for i in page_items if item_key(i) not in known]
         row["total"] = total
+        # when VirusTotal's total last changed: a total that stays put for days means VT records no new
+        # sightings (checked 2026-12-24: paging does not stop at 100 pages, EICAR paged past 4,400 items)
+        total_since = (old or {}).get("total_since") if old and total == old.get("total") else _utcnow()
+        if old and total == old.get("total") and total_since:
+            row["total_unchanged_since"] = total_since
         if isinstance(total, int):
             row["calls_planned"] = min(pages, max(1, math.ceil(total / PAGE_SIZE)))
         baseline = not (old or {}).get("ever_complete")   # no complete sweep yet: nothing counts as "new"
         if old and old.get("complete") and not force and total == old.get("total") and not unseen_on_page:
             row.update(status="unchanged", new=0, stored=len(known))
             old["checked_at"] = _utcnow()
+            old["total_since"] = total_since
             _save(store_key, relationship, old)
             return row, []
         # Changed (or first sweep, or forced): page through everything.  In refuse mode, a full
@@ -305,10 +311,15 @@ class VtSweepMixin:
             row["no_longer_listed_sample"] = dropped[:10]
         if not complete:
             row["note"] = "partial sweep: new items found so far are stored; run again to finish"
+        elif isinstance(total, int) and len(seen) < total - PAGE_SIZE:
+            row["possibly_capped"] = True
+            row["cap_note"] = (f"VirusTotal reports {total} items but the pages ended after {len(seen)}: the "
+                               "listing stops short of the total (items past that point aren't reachable this way)")
         _save(store_key, relationship, {
             "target": target, "kind": kind, "relationship": relationship, "total": total,
             # complete = this sweep reached the last page; a partial one must be finished next time
             "complete": complete, "ever_complete": complete or bool((old or {}).get("ever_complete")),
+            "total_since": total_since,
             "swept_at": now if complete else (old or {}).get("swept_at"), "checked_at": now,
             "items": merged,
         })
@@ -324,4 +335,6 @@ def sweep_extras(job: dict[str, Any], limit: int = 200) -> dict[str, Any]:
     """bulk_status additions for a vt_sweep job: the new items across targets, newest submission first."""
     items = sorted(job.get("new_items") or [], key=lambda i: str(i.get("first_submission") or ""), reverse=True)
     return {"relationship": job.get("relationship"), "new_item_count": len(items), "new_items": items[:limit],
+            "order_note": ("VirusTotal lists relationship items in no date order (pages are not newest first); "
+                           "total_unchanged_since = the date VirusTotal's total last changed"),
             "unchanged_targets": sum(1 for r in (job.get("rows") or {}).values() if r.get("status") == "unchanged")}

@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.80).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.81).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -165,6 +165,7 @@ closed last time.
 |---|---|---|
 | Enrich a domain/IP/URL/ASN | `lookup` (Validin only when named) | providers with keys + the free ones |
 | Bulk triage (up to 500) | `bulk_lookup` → `bulk_status` | providers |
+| Job results | every `→ bulk_status` job answers with its data at the top level (`rows`, `plan`, plus `batches` / `events` / `clusters` / `shared_contact_values`); `results` is empty | - |
 | Current registration | `rdap_domain` (privacy-proxy ID in `privacy_proxy.id`) | registries, no key |
 | **Registration history** | `whois_history` (one domain), `whois_history_bulk` → `bulk_status` (many). `ns_filter=` gives the registrar(s) while on given name servers | VirusTotal (1 call per 40 snapshots) |
 | **Registration batches** | `registration_batches(domains, known=[...])` → `bulk_status`: graded batch / DNS-timing batch / same registrar / pair only per domain, `batches`, `pair_small` (how widely the NS pair is shared) | VirusTotal + passive DNS |
@@ -172,18 +173,19 @@ closed last time.
 | Mail authentication | `email_auth` (DMARC / TLS-RPT report mailboxes, SPF includes and ranges, MTA-STS, BIMI, DKIM keys for `dkim_selectors`, DNSSEC; `leads` = values that aren't a shared mail service (hosted-SPF services such as Valimail are shared), `record_searches` = exact records worth a `record_search`, `meanings` = what each term means) | Tor, no key |
 | Historical DNS | `dns_history` (`scope` name/subdomains/both; a hostname's `both` = its own records + names under it, not the apex) | DNSDB / Validin; Mnemonic (free) without DNSDB |
 | Reverse NS/MX/CNAME/WHOIS | `reverse_lookup` (`kind="cname"`: every name whose CNAME pointed at one host, DNSDB) | DNSDB, ViewDNS, SecurityTrails |
-| **Co-movement** | `comove(names, controls=[...], window_hours=6, min_shared=2)` → `bulk_status`: names first seen on the same new IP within the window; `coordinated` or `weak` (a control moved too, or CDN space); `pairs` with shared moves and period; clusters link pairs sharing ≥ `min_shared` moves; `sensitivity` table; `comove(job_id=..., min_shared=3)` re-groups without new queries | passive DNS |
-| **Who held a deleted ASN** | `lookup(AS<n>)` → RIPEstat `former_holder_hints`; `asn_as_sets(AS<n>)` for any ASN (as-sets with dated membership, maintainer, peers); `candidates=[...]` (as-set, maintainer, org, the IP owner's name) finds as-sets that no longer list it | RIPE database |
+| **Co-movement** | `comove(names, controls=[...], window_hours=6, min_shared=2)` → `bulk_status`: names first seen on the same new IP within the window; `coordinated` or `weak` (a control moved too, or CDN space); `pairs` with shared moves and period; clusters link pairs sharing ≥ `min_shared` moves; `sensitivity` table; `comove(job_id=..., min_shared=3)` re-groups without new queries; `names_from=[apex,...]` / `case=` expand apex domains into their host names (moves happen on subdomains) | passive DNS |
+| **Who held a deleted ASN** | `lookup(AS<n>)` → RIPEstat `former_holder_hints`; `asn_as_sets(AS<n>)` for any ASN (as-sets with dated membership, maintainer, peers); `candidates=[...]` (as-set, maintainer, org, the IP owner's name) finds as-sets that no longer list it; an ASN held by ARIN/APNIC/LACNIC/AFRINIC is reported as registered there (`aut_num_elsewhere`), not deleted | RIPE database |
 | **Who uses an IP** (VPN, proxy, residential proxy) | `lookup` (Spur block + `flags`); `bulk_lookup` for log lists (Spur is in the default set; `Spur` column); `spur_tag(<TAG>)` profiles one service (category, callback proxy, no-log, size) | Spur |
 | Shared TXT tokens | `record_search` | passive DNS |
 | Certificate transparency | `ct_search` | crt.sh, no key |
 | URLScan index / one scan | `urlscan_search`, `urlscan_result` | urlscan.io |
 | Shodan | `shodan_search` (1 credit per page), `shodan_history` (free), `fingerprint_search` | Shodan |
-| Censys | `censys_search`, `censys_history`, `censys_credits` (free) | Censys (paid organization for search/history) |
+| Censys | `censys_search`, `censys_history`, `censys_history_bulk` (many IPs: short rows + IPs that changed the same way together), `censys_credits` (free) | Censys (paid organization for search/history) |
 | VirusTotal relations | `vt_relations` (domains, IPs, URLs and files: `itw_urls`, `contacted_*`, `referrer_files`, `resolutions`) | VirusTotal |
 | **Content / behaviour search** | `vt_search(query)` or `vt_search(kind, value)` (`screenconnect_thumbprint`, `relay`, `behaviour`, `content`, `imphash`); `vt_file` behaviour results suggest calls in `search_queries` | VirusTotal Intelligence (a key with search quota) |
-| New relation items | `vt_relations_sweep(targets)` (default `itw_urls`): stores the full list, later runs report only new items; 1 call when page 1's total is unchanged. A first sweep's size is unknown until page 1: the plan gives `calls_needed_max` | VirusTotal |
-| **Malware ↔ infrastructure** | `malware_contacts` (samples that contacted, were downloaded from or link to a domain/IP/URL: VirusTotal, Hybrid Analysis, Triage, ThreatFox, URLhaus, merged per hash) | those keys |
+| New relation items | `vt_relations_sweep(targets)` (default `itw_urls`): stores the full list, later runs report only new items; 1 call when page 1's total is unchanged. A first sweep's size is unknown until page 1: the plan gives `calls_needed_max`. `total_unchanged_since` shows when VirusTotal's total last moved; `possibly_capped` when the pages end short of it | VirusTotal |
+| **Malware ↔ infrastructure** | `malware_contacts` (samples that contacted, were downloaded from or link to a domain/IP/URL: VirusTotal, Hybrid Analysis, Triage, AlienVault OTX, ThreatFox, URLhaus, merged per hash) | those keys |
+| What a family / actor is | `malware_family(name)`, `threat_actor(name)` (Malpedia: aliases, attribution, reports, YARA rule names; `file_lookup` adds `family_context`); `malpedia_sample(hash)` with a key | none (optional `MALPEDIA_API_KEY`) |
 | Sibling samples | `similar_samples(kind, value)`: imphash, dhash_icon, signer, serial, yara, similar_to, ssdeep, family, tag ... (`file_lookup` lists the calls worth making in `file_summary.pivot_queries`) | abuse.ch, Hybrid Analysis, Triage |
 | File report / sandbox | `file_lookup` first (every source below side by side; `lookup` with a hash does the same), then `vt_file` (`behaviour=` for sandbox data), `bazaar_file` (MalwareBazaar + YARAify rules), `ha_file` (Hybrid Analysis), `triage_file` (Triage: extracted C2 config, plus the run's connections with ports, DNS answers, HTTP requests and command lines). MalwareBazaar's block adds ThreatFox C2 IOCs and URLhaus download URLs for the file; VirusTotal's adds IDS alerts (with destinations) and Sigma rules from its sandboxes | VirusTotal, abuse.ch, Hybrid Analysis, Triage |
 | Threat-intel pulses | `otx_pulse` (`focus=<ip>`: why `lookup` listed it; `not_found_in_checked` is not a negative); `indicator_offset` pages indicators, `offset` entities | OTX |
@@ -570,7 +572,7 @@ Avoid these overclaims:
   DROP) download in the background when StealthOps or its MCP server starts and are kept on disk; the first lookup
   after a fresh install may wait a few seconds for them.
 - **Censys:** search covers the current index only; host history goes back about 90 days.
-- **Shodan:** search covers about the last month; `shodan_history` goes further back.
+- **Shodan:** search covers about the last month; `shodan_history` goes further back, but at most 1,000 banners: on a busy IP that is days. A port missing from history may be older than `history_window_start`; `port_summary.in_current_data` tells closed-recently from aged-out.
 - **Long-running jobs:** run them in the background and record progress in the data store, not only in stdout.
 
 ## Working conventions

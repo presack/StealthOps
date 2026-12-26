@@ -277,6 +277,7 @@ class TestRemoteAccessParser:
         assert configs == [{"tool": "screenconnect", "relay_host": "relay.example.com", "relay_port": 8041,
                             "session_id": SC_GUID, "session_type": "Access",
                             "instance_key_sha256": SC_KEY_SHA, "instance_key_bits": 2048,
+                            "instance_key_hash_def": remote_access.INSTANCE_KEY_HASH_DEF,
                             "instance_thumbprint": SC_THUMB}]
 
     def test_thumbprint_from_service_name_folds_in(self) -> None:
@@ -296,10 +297,11 @@ class TestRemoteAccessParser:
         trmm, mesh = remote_access.parse([TRMM_CMD, MESH_TEXT])
         assert trmm["api_url"] == "https://api.example.com" and trmm["relay_host"] == "api.example.com"
         assert trmm["client_id"] == "3" and trmm["site_id"] == "7" and len(trmm["auth_token_sha256"]) == 64
+        assert trmm["auth_token_hash_def"] == remote_access.TEXT_HASH_DEF
         assert mesh.pop("evidence")[0]["text"].endswith("MeshID=[sha256:" + mesh["mesh_id_sha256"][:16] + "]")
         assert mesh == {"tool": "meshcentral", "server_url": "wss://mesh.example.com:4443/agent.ashx",
                         "relay_host": "mesh.example.com", "relay_port": 4443, "server_id": "aabbccdd",
-                        "mesh_id_sha256": mesh["mesh_id_sha256"]}
+                        "mesh_id_sha256": mesh["mesh_id_sha256"], "mesh_id_hash_def": remote_access.TEXT_HASH_DEF}
         assert "SYNTHETIC" not in json.dumps([trmm, mesh])
 
     def test_unrelated_query_strings_ignored(self) -> None:

@@ -187,6 +187,12 @@ class ShodanToolsMixin:
             warnings = [f"shodan: {error}"] if error else []
             if payload.get("note"):
                 warnings.append(payload["note"])
+            if payload.get("history_note"):
+                warnings.append(payload["history_note"])
+            gone = sorted(p for p, row in (payload.get("port_summary") or {}).items() if not row.get("in_current_data"))
+            if gone:
+                warnings.append(f"not in Shodan's current data (seen only in history): {', '.join(gone[:20])}; "
+                                "port_summary.last_seen says when each was last seen")
             queries: list[dict[str, Any]] = []
             seen: set[str] = set()
             found: list[dict[str, Any]] = []

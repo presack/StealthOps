@@ -510,6 +510,21 @@ def _pat_ip(ip: str, credentials: str) -> dict[str, Any]:
     return {k: v for k, v in out.items() if v not in (None, "", [])}
 
 
+# With `fields`, Censys returns ONLY the fields asked for (checked live 2026-12-24: a hit asked for
+# host.services.cert.names had no ip / asn / location).  These are always added so every host / web /
+# cert row keeps what normalize_hit reads; types that don't apply to a hit are ignored by Censys.
+BASE_FIELDS = (
+    "host.ip", "host.autonomous_system.asn", "host.autonomous_system.name", "host.location.country_code",
+    "host.services.port", "host.services.protocol", "host.services.transport_protocol", "host.dns.names",
+    "web.hostname", "web.port", "web.endpoints.http.html_title", "web.endpoints.http.status_code",
+    "web.cert.fingerprint_sha256", "web.scan_time",
+    "cert.fingerprint_sha256", "cert.names", "cert.parsed.issuer_dn", "cert.parsed.validity_period.not_before",
+    "cert.parsed.validity_period.not_after", "cert.added_at",
+)
+FIELDS_MATCHED_NOTE = ("with fields=, Censys leaves out matched_services (which service matched the query): "
+                       "the fields values carry their port instead")
+
+
 def search(query: str, credentials: str, page_size: int = SAMPLE_SIZE, page_token: str | None = None,
            fields: list[str] | None = None) -> dict[str, Any]:
     """One page of a CenQL search (1 credit).  Hits normalised to host / web / cert rows."""
@@ -517,7 +532,7 @@ def search(query: str, credentials: str, page_size: int = SAMPLE_SIZE, page_toke
     if page_token:
         body["page_token"] = page_token
     if fields:
-        body["fields"] = list(fields)
+        body["fields"] = list(dict.fromkeys([*BASE_FIELDS, *fields]))
     if not org_configured():
         return {"source": "censys", "query": query, "error": "organization_id_required", "hint": ORG_REQUIRED_HINT}
     data, error = _request("POST", "/global/search/query", credentials, body=body)
@@ -533,8 +548,11 @@ def search(query: str, credentials: str, page_size: int = SAMPLE_SIZE, page_toke
                 row["fields"] = {f: _field_values(hit, f) for f in fields}
             rows.append(row)
     total = result.get("total_hits")
-    return {"source": "censys", "query": query, "total": int(total) if isinstance(total, (int, float)) else None,
-            "hits": rows, "next_page_token": result.get("next_page_token") or None, "calls_made": 1}
+    out = {"source": "censys", "query": query, "total": int(total) if isinstance(total, (int, float)) else None,
+           "hits": rows, "next_page_token": result.get("next_page_token") or None, "calls_made": 1}
+    if fields and any(r.get("kind") == "host" for r in rows):
+        out["fields_note"] = FIELDS_MATCHED_NOTE
+    return out
 
 
 def normalize_hit(hit: dict[str, Any]) -> dict[str, Any]:
@@ -710,6 +728,7 @@ def _pat_asn(asn: str, credentials: str) -> dict[str, Any]:
 _SPAN_ATTRS = ("protocol", "title", "status", "server", "software", "cert_sha256", "jarm", "ssh", "ssh_host_key",
                "html_assets")
 MAX_SPANS_PER_PORT = 20
+_PAGE_ATTRS = ("title", "server", "html_assets")   # read from the page an HTTP scan fetched
 
 
 def _event_attrs(kind: str, body: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
@@ -815,6 +834,10 @@ def summarize_timeline(events: list[dict[str, Any]]) -> dict[str, Any]:
                                 "fields": changed, "before": {a: span[a] for a in changed},
                                 "after": {a: attrs[a] for a in changed}})
                 carried = {a: span[a] for a in _SPAN_ATTRS if a in span and a not in attrs}
+                if kind == "endpoint_scanned" and attrs.get("protocol") == "HTTP":
+                    # an HTTP scan saw the whole page: a title / server / build file it lacks is not on
+                    # the new page (a nginx 400 page must not inherit the panel's assets)
+                    carried = {a: v for a, v in carried.items() if a not in _PAGE_ATTRS}
             else:
                 carried = {}
             span = {"first_seen": when, "last_seen": when, "observations": 0, **carried}

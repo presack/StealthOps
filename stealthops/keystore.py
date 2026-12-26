@@ -41,6 +41,7 @@ WIZARD_ORDER = [
     "ipinfo",
     "peeringdb",
     "mnemonic",
+    "malpedia",
 ]
 
 # Non-key configuration values shown inline with provider key rows in all UIs.

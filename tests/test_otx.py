@@ -96,3 +96,59 @@ class TestOTX:
         block = noise.assess(TARGET_IP, "ip", {"otx": {"data": {"otx_asn": "AS852 TELUS"}},
                                                "ipinfo": {"data": {"asn": "AS40676", "org": "AS40676 Psychz"}}})
         assert block["geo_disagreement"] == "OTX says AS852 TELUS, other providers say AS40676 Psychz: OTX's geolocation is its own view"
+
+
+SAMPLE_A = "a" * 64
+SAMPLE_B = "b" * 64
+
+
+def _malware(rows, count):  # noqa: ANN001
+    return {"data": rows, "size": count, "count": count}
+
+
+class TestMalwareSamples:
+    """GET <indicator>/malware (shape checked live 2026-12-26: count = rows so far + 1 when more exist)."""
+
+    def _serve(self, netjail, malware) -> None:  # noqa: ANN001
+        def responder(m, url, kw):  # noqa: ANN001, ANN202
+            if url.split("?")[0].endswith("/malware"):
+                return make_response(url, 200, malware)
+            return make_response(url, 200, _general([]))
+        netjail.responder = responder
+
+    def test_samples_parsed_with_more(self, netjail) -> None:  # noqa: ANN001
+        from stealthops.enrichment.providers import otx
+        rows = [{"hash": SAMPLE_A.upper(), "date": "2026-12-20T10:00:00", "datetime_int": 1,
+                 "detections": {"avast": None, "clamav": "Win.Trojan.Example", "msdefender": "Trojan:Win32/Example"}}]
+        rows += [{"hash": SAMPLE_B, "date": "2026-12-19T10:00:00", "detections": {"avast": None}}] * 19
+        self._serve(netjail, _malware(rows, 21))
+        out = otx.run(TARGET_DOMAIN, "k")
+        first = out["malware_samples"][0]
+        assert first["sha256"] == SAMPLE_A and first["detected_by"] == 2 and first["seen"] == "2026-12-20T10:00:00"
+        assert out["malware_sample_count"] == "20+" and out["malware_note"] and out["calls_made"] == 2
+        hashes = [e for e in ent.extract("otx", out) if e["type"] == "hash"]
+        assert hashes[0]["value"] == SAMPLE_A and hashes[0]["last_seen"] == "2026-12-20T10:00:00"
+
+    def test_empty_and_exact_count(self, netjail) -> None:  # noqa: ANN001
+        from stealthops.enrichment.providers import otx
+        self._serve(netjail, _malware([], 0))
+        out = otx.run(TARGET_IP, "k")
+        assert out["malware_samples"] == [] and out["malware_sample_count"] == 0 and "malware_note" not in out
+
+    def test_malware_failure_is_partial(self, netjail) -> None:  # noqa: ANN001
+        from stealthops.enrichment.providers import otx
+        def responder(m, url, kw):  # noqa: ANN001, ANN202
+            if url.split("?")[0].endswith("/malware"):
+                return make_response(url, 500, {})
+            return make_response(url, 200, _general([]))
+        netjail.responder = responder
+        out = otx.run(TARGET_DOMAIN, "k")
+        assert out["malware_samples_error"].startswith("partial:") and "error" not in out
+
+    def test_view_table(self) -> None:
+        from stealthops import views
+        payload = {"source": "otx", "pulse_count": 0, "malware_sample_count": 1, "malware_note": "n",
+                   "malware_samples": [{"sha256": SAMPLE_A, "seen": "2026-12-20T10:00:00",
+                                        "detections": {"clamav": "Win.Trojan.Example"}, "detected_by": 1}]}
+        table = next(i for i in views.build("otx", payload) if str(i.get("label", "")).startswith("Files seen"))
+        assert table["rows"][0]["sha256"] == SAMPLE_A

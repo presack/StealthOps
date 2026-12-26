@@ -155,7 +155,7 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
     sub = parts[1].lower() if len(parts) > 1 else ""
     if cmd in ("shodan", "sh") and sub in ("history", "search", "count"):
         cmd = "shodan"
-    elif cmd in ("censys", "cs") and sub in ("history", "search", "count"):
+    elif cmd in ("censys", "cs") and sub in ("history", "search", "count", "bulk"):
         cmd = "censys"
     elif cmd in ("urlscan", "us") and sub in ("search", "result"):
         cmd = "urlscan"
@@ -220,17 +220,40 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
             if opts.get(key, "").isdigit():
                 kwargs[name] = int(opts[key])
         return "registration_batches", kwargs
+    elif cmd in ("mp", "malpedia"):
+        words = [w for w in parts[1:] if w]
+        sub_word = words[0].lower() if words else ""
+        if sub_word in ("family", "actor") and len(words) > 1:
+            name = " ".join(words[1:])
+            return ("malware_family", {"name": name}) if sub_word == "family" else ("threat_actor", {"name": name})
+        if words and re.fullmatch(r"[A-Fa-f0-9]{32}|[A-Fa-f0-9]{64}", words[0]):
+            return "malpedia_sample", {"file_hash": words[0].lower()}
+        if words and sub_word not in ("family", "actor"):
+            return "malware_family", {"name": " ".join(words)}
+        return ("usage: mp family <name>  |  mp actor <name>  |  mp <md5|sha256> (needs MALPEDIA_API_KEY)   "
+                "(Malpedia: family / actor reference; no IP or domain search)")
     elif cmd in ("comove", "co-move"):
         opts = {k.lower(): v for k, v in (a.split("=", 1) for a in parts[1:] if "=" in a)}
         names = ",".join(refang(a) for a in parts[1:] if "=" not in a)
         if opts.get("job"):
             kwargs = {"job_id": opts["job"]}
-        elif not names:
-            return ("usage: comove <name1,name2,...> [controls=c1,c2] [window=6] [min=2]   "
-                    "(did these names move to the same new IP together? hours; min = shared moves to link a "
-                    "pair)   comove job=<id> [window=] [min=]  re-groups a finished job without new queries")
+        elif not (names or opts.get("from") or opts.get("case")):
+            return ("usage: comove <name1,name2,...> [from=apex1,apex2] [case=<name>] [per=10] [controls=c1,c2] "
+                    "[window=6] [min=2]   (did these names move to the same new IP together? from/case expand "
+                    "apex domains into host names seen in passive DNS; hours; min = shared moves to link a pair)   "
+                    "comove job=<id> [window=] [min=]  re-groups a finished job without new queries")
         else:
-            kwargs = {"names": names, "wait_seconds": 120}
+            kwargs = {"wait_seconds": 120}
+            if names:
+                kwargs["names"] = names
+            if opts.get("from"):
+                kwargs["names_from"] = refang(opts["from"])
+            if opts.get("case"):
+                kwargs["case"] = opts["case"]
+            if opts.get("per"):
+                if not opts["per"].isdigit():
+                    return "comove: per= must be a whole number (host names per apex domain)"
+                kwargs["per_apex"] = int(opts["per"])
         if opts.get("controls"):
             kwargs["controls"] = refang(opts["controls"])
         try:
@@ -352,7 +375,25 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
             return PIVOT_USAGE["ct"]
         return "ct_search", {"domain": domain, "include_expired": any(w.lower() == "expired" for w in parts[1:])}
     if cmd == "censys":
-        words, opts = _split_options(parts[2:], {"days", "pages", "size", "by", "n"})
+        words, opts = _split_options(parts[2:], {"days", "pages", "size", "by", "n", "window", "controls", "min"})
+        if sub == "bulk":
+            ips = ",".join(refang(w) for w in words)
+            if not ips:
+                return ("usage: censys bulk <ip1,ip2,...> [days=30] [pages=3] [window=6] [controls=ip,ip] [min=1]   "
+                        "(short Censys histories + IPs whose service changed the same way together; credits planned "
+                        "first)")
+            kwargs = {"ips": ips, "wait_seconds": 120}
+            for key, name in (("days", "days"), ("pages", "max_pages"), ("min", "min_shared")):
+                if opts.get(key, "").isdigit():
+                    kwargs[name] = int(opts[key])
+            if opts.get("controls"):
+                kwargs["controls"] = refang(opts["controls"])
+            try:
+                if opts.get("window"):
+                    kwargs["window_hours"] = float(opts["window"])
+            except ValueError:
+                return "censys bulk: window= must be a number of hours"
+            return "censys_history_bulk", kwargs
         if sub == "history":
             ip = refang(words[0]) if words else last_target
             if not ip:

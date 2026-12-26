@@ -53,6 +53,12 @@ _MASK_RES = (
 )
 
 
+# Hash conventions, stated in every record next to the value so stored copies keep their definition.
+# instance_key_sha256 changed in v1.1.57 (was sha256 of the k= text): older stored values don't match.
+INSTANCE_KEY_HASH_DEF = "sha256(decoded PUBLICKEYBLOB, cut to its declared bit length)"
+TEXT_HASH_DEF = "sha256(UTF-8 text as found)"
+
+
 def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -85,7 +91,9 @@ def canonical_key(value: str) -> tuple[bytes | None, dict[str, Any]]:
 def _key_fields(value: str) -> dict[str, Any]:
     data, fields = canonical_key(value)
     if data is not None:
-        fields = {"instance_key_sha256": hashlib.sha256(data).hexdigest(), **fields}
+        fields = {"instance_key_sha256": hashlib.sha256(data).hexdigest(),
+                  "instance_key_hash_def": INSTANCE_KEY_HASH_DEF if "instance_key_bits" in fields
+                  else "sha256(decoded k= bytes)", **fields}
     return fields
 
 
@@ -155,6 +163,7 @@ def _meshcentral(text: str) -> dict[str, Any] | None:
         out["server_id"] = found["serverid"].lower()
     if found.get("meshid"):
         out["mesh_id_sha256"] = sha256_text(found["meshid"])
+        out["mesh_id_hash_def"] = TEXT_HASH_DEF
     if found.get("meshname"):
         out["mesh_name"] = found["meshname"]
     return {k: v for k, v in out.items() if v is not None}
@@ -173,6 +182,7 @@ def _tacticalrmm(text: str) -> dict[str, Any] | None:
             out[key.replace("-", "_")] = found[key]
     if found.get("auth"):
         out["auth_token_sha256"] = sha256_text(found["auth"])
+        out["auth_token_hash_def"] = TEXT_HASH_DEF
     return {k: v for k, v in out.items() if v is not None}
 
 

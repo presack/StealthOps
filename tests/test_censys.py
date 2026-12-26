@@ -346,7 +346,9 @@ class TestResearchFeedback:
             return make_response(url, 200, {"result": {"total_hits": 0, "hits": []}})
         netjail.responder = responder
         svc_keyed.censys_search("host.services.port=8443", fields=["host.ip", "host.services.endpoints.http.body"])
-        assert bodies[-1]["fields"] == ["host.ip", "host.services.endpoints.http.body"]
+        sent = bodies[-1]["fields"]   # the basic fields always ride along (Censys returns only what is asked)
+        assert sent[:len(censys.BASE_FIELDS)] == list(censys.BASE_FIELDS)
+        assert sent[len(censys.BASE_FIELDS):] == ["host.services.endpoints.http.body"]   # host.ip not repeated
         assert "fields" in svc_keyed.censys_search("x", fields=["bad field!"])["error"]
 
     def test_history_spans_split_on_assets_not_body(self) -> None:

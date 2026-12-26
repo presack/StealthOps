@@ -33,6 +33,14 @@ from stealthops.service._common import (
 )
 
 
+# Every background job (bulk_lookup, whois_history_bulk, registration_batches, comove, vt_relations_sweep,
+# censys_history_bulk)
+# answers through bulk_status with its data at the top level, not under results.<provider>.data.
+JOB_RESULT_SHAPE = ("job result: data at the top level (job, rows, rows_total, next_rows_offset, plan, plus the "
+                    "job kind's own keys such as batches / events / clusters / shared_contact_values); "
+                    "results is empty")
+
+
 class BulkToolsMixin:
 
     # ------------------------------------------------------------ Bulk triage
@@ -327,6 +335,18 @@ class BulkToolsMixin:
             if kind_extra.get("no_name_servers"):
                 warnings.append(f"{len(kind_extra['no_name_servers'])} domain(s) have no NS pair from any source "
                                 "(no_name_servers): graded none")
+        if job.get("kind") == "censys_history_bulk":
+            from stealthops.service.censys_bulk_tools import censys_bulk_extras
+            page = [dict(r) for r in page]
+            with job["lock"]:
+                kind_extra = censys_bulk_extras(job, page) if done else {"note": "events appear when the job is done"}
+            counts = kind_extra.get("event_counts") or {}
+            if counts.get("coordinated"):
+                warnings.append(f"{counts['coordinated']} co-change event(s): IPs whose service changed to the same new "
+                                f"value within {kind_extra['window_hours']} h with no control alongside (events); a "
+                                "lead to one operator, see method_note")
+            if kind_extra.get("rerun_ips"):
+                warnings.append(f"Censys history failed for {len(kind_extra['rerun_ips'])} IP(s) (rerun_ips)")
         if job.get("kind") == "comove":
             from stealthops.service.comove_tools import comove_extras
             page = [dict(r) for r in page]
@@ -364,4 +384,4 @@ class BulkToolsMixin:
             cap=MAX_LIST_CAP, warnings=warnings, job=progress, rows=page, rows_total=len(rows),
             next_rows_offset=off + lim if off + lim < len(rows) or not done else None, networks=clusters,
             plan=job["plan"], skipped=job["skipped"], trimmed=job["trimmed"],
-            quota={p: budget.snapshot(p) for p in job["plan"]}, **kind_extra)
+            quota={p: budget.snapshot(p) for p in job["plan"]}, result_shape=JOB_RESULT_SHAPE, **kind_extra)

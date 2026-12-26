@@ -25,6 +25,8 @@ from stealthops.utils import refang
 from stealthops.service._common import BULK_KEEP_JOBS, _host, _utcnow
 
 COMOVE_MAX_NAMES = 50
+COMOVE_PER_APEX = 10      # host names taken under each names_from / case apex
+COMOVE_MAX_APEXES = 10
 COMOVE_MAX_CONTROLS = 20
 COMOVE_RRSET_LIMIT = 1000      # per record type; same cost as 200 (one query per type), keeps old arrivals
 METHOD_NOTE = ("arrival = the first time passive DNS saw the name on that IP (sensor first-seen, not the change "
@@ -310,11 +312,15 @@ def analyze(rows: list[dict[str, Any]], window_hours: float, min_shared: int = 2
 class CoMoveMixin:
     def comove(self, names: list[str] | str | None = None, window_hours: float = 6,
                controls: list[str] | str | None = None, wait_seconds: float = 20.0, fresh: bool = False,
-               min_shared: int = 2, job_id: str | None = None) -> dict[str, Any]:
+               min_shared: int = 2, job_id: str | None = None, names_from: list[str] | str | None = None,
+               case: str | None = None, per_apex: int = COMOVE_PER_APEX) -> dict[str, Any]:
         """Did these names move to the same new IP within window_hours?  Background job (poll with
         bulk_status; events appear when it is done).  controls = names believed unrelated on the same hosting.
         min_shared = coordinated moves a pair must share to link it in a cluster.  job_id = re-analyse a
-        finished comove job with new window_hours / min_shared (no new queries; returns a new job id)."""
+        finished comove job with new window_hours / min_shared (no new queries; returns a new job id).
+        names_from = apex domains to expand into the host names passive DNS saw under them (DNSDB, one
+        subdomain query per apex; up to per_apex names each, most recently seen first); case = the same for
+        the registered domains of a case's domain entities (its own host names are kept too)."""
         try:
             min_shared = max(1, min(int(min_shared if min_shared is not None else 2), 50))
         except (TypeError, ValueError):
@@ -356,7 +362,49 @@ class CoMoveMixin:
                 return [_host(refang(str(d).strip())).lower().rstrip(".") for d in raw if str(d).strip()]
             warnings: list[str] = []
             roles: dict[str, str] = {}
-            for role, hosts in (("study", parse(names)), ("control", parse(controls))):
+            study_in = parse(names)
+            apexes = parse(names_from)
+            if case:
+                from stealthops import cases, psl
+                try:
+                    hosts = [str(e["value"]).lower() for e in cases.get_entities(str(case), etype="domain",
+                                                                                include_noise=False)]
+                except Exception as exc:
+                    return self._envelope("comove", None, error=f"case {case}: {type(exc).__name__}: {exc}"[:200])
+                if not hosts:
+                    return self._envelope("comove", None, error=f"case {case} has no domain entities "
+                                                                "(noise excluded)")
+                study_in += hosts
+                apexes += [a for a in (psl.registration_domain(h) for h in hosts) if a]
+            apexes = list(dict.fromkeys(a for a in apexes if ent.classify(a) == "domain"))
+            if apexes:
+                try:
+                    cap = max(1, min(int(per_apex or COMOVE_PER_APEX), COMOVE_MAX_NAMES))
+                except (TypeError, ValueError):
+                    return self._envelope("comove", None, error="per_apex must be a whole number")
+                if not self.manager._keys.get("dnsdb"):
+                    warnings.append("no DNSDB key: names_from / case can't list host names under a domain (the "
+                                    "free passive-DNS fallback answers exact names only); the apex names are used")
+                    study_in += apexes
+                else:
+                    if len(apexes) > COMOVE_MAX_APEXES:
+                        warnings.append(f"{len(apexes) - COMOVE_MAX_APEXES} apex domains not expanded (at most "
+                                        f"{COMOVE_MAX_APEXES})")
+                        apexes = apexes[:COMOVE_MAX_APEXES]
+                    for apex, (found, error, total) in zip(apexes, _parallel_map(
+                            lambda a: self._comove_expand(a, cap, fresh), apexes)):
+                        study_in += [apex] + found
+                        if error:
+                            warnings.append(f"{apex}: host names unavailable ({error}); the apex alone is used")
+                        elif total > len(found):
+                            warnings.append(f"{apex}: {len(found)} of {total} host names used (per_apex={cap}, "
+                                            "most recently seen first)")
+                study_in = list(dict.fromkeys(study_in))
+                if len(study_in) > COMOVE_MAX_NAMES:
+                    warnings.append(f"{len(study_in) - COMOVE_MAX_NAMES} names dropped: at most "
+                                    f"{COMOVE_MAX_NAMES} per job (lower per_apex or split the domains)")
+                    study_in = study_in[:COMOVE_MAX_NAMES]
+            for role, hosts in (("study", study_in), ("control", parse(controls))):
                 for host in hosts:
                     if ent.classify(host) != "domain":
                         warnings.append(f"not a host name, skipped: {host[:80]}")
@@ -420,6 +468,31 @@ class CoMoveMixin:
             thread.join(max(0.0, min(float(wait_seconds or 0), 120.0)))
             return self.bulk_status(new_job, _tool="comove")
         return self._safe("comove", None, run)
+
+    def _comove_expand(self, apex: str, cap: int, fresh: bool) -> tuple[list[str], str | None, int]:
+        """(host names under apex with A/AAAA history, most recently seen first; error; how many there were)."""
+        from stealthops.service import _SUBCALL
+        token = _SUBCALL.set(True)
+        try:
+            pdns = self.dns_history(apex, providers=["dnsdb"], scope="subdomains", fresh=fresh)
+        finally:
+            _SUBCALL.reset(token)
+        block = (pdns.get("results") or {}).get("dnsdb") or {}
+        if pdns.get("error") or block.get("error"):
+            return [], str(pdns.get("error") or block.get("error"))[:120], 0
+        data = block.get("data") or {}
+        latest: dict[str, str] = {}
+        for row in data.get("subdomain_rrsets") or []:
+            name = str(row.get("rrname") or "").lower().rstrip(".")
+            if str(row.get("rrtype") or "").upper() in ("A", "AAAA") and name != apex and name.endswith("." + apex) \
+                    and not name.startswith("*."):
+                latest[name] = max(latest.get(name, ""), str(row.get("last_seen") or ""))
+        ordered = sorted(latest, key=lambda n: latest[n], reverse=True)
+        for name in data.get("subdomains") or []:
+            name = str(name).lower().rstrip(".")
+            if name not in latest and name != apex and name.endswith("." + apex) and not name.startswith("*."):
+                ordered.append(name)
+        return ordered[:cap], None, len(ordered)
 
     def _comove_row(self, name: str, role: str, fresh: bool) -> dict[str, Any]:
         from stealthops.service import _SUBCALL
@@ -529,3 +602,12 @@ def comove_extras(job: dict[str, Any], page: list[dict[str, Any]]) -> dict[str, 
     if out["control_summary"] is None:
         out.pop("control_summary")
     return out
+
+
+def _parallel_map(fn: Any, items: list[Any], workers: int = 4) -> list[Any]:
+    from concurrent.futures import ThreadPoolExecutor
+    import contextvars
+    if len(items) <= 1:
+        return [fn(i) for i in items]
+    with ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+        return list(pool.map(lambda i: contextvars.copy_context().run(fn, i), items))

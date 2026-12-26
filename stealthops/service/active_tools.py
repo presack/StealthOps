@@ -372,7 +372,8 @@ class ActiveToolsMixin:
 
     def _tor_fetch(self, url: str, max_bytes: int, follow_redirects: bool = True,
                    verify_tls: bool = True, headers: dict[str, str] | None = None,
-                   circuit_key: str | None = None, timeout: Any = FETCH_TIMEOUT) -> dict[str, Any]:
+                   circuit_key: str | None = None, timeout: Any = FETCH_TIMEOUT,
+                   sni: str | None = None) -> dict[str, Any]:
         """One GET through a verified Tor circuit.  Caller has already verified Tor.  Thread-safe:
         each call has its own session (no shared cookies or connections).  circuit_key: a one-off
         SOCKS isolation key (its own circuit) instead of the process's."""
@@ -384,6 +385,8 @@ class ActiveToolsMixin:
         session.proxies = {"http": proxy, "https": proxy}
         session.max_redirects = MAX_REDIRECTS
         session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))  # never store/send cookies
+        if sni:
+            session.mount("https://", _SniAdapter(sni))
         try:
             if not verify_tls:
                 import urllib3
@@ -478,9 +481,10 @@ class ActiveToolsMixin:
                               route=self._active_route(circuit, is_onion))
 
     def active_fetch(self, url: str, max_bytes: int = DEFAULT_FETCH_BYTES, include_body: bool = False,
-                     save_evidence: bool = True, follow_redirects: bool = True, verify_tls: bool = True,
+                     save_evidence: bool = True, follow_redirects: bool | None = None, verify_tls: bool = True,
                      evidence_tag: str | None = None, user_agent: str | None = None,
-                     new_circuit: bool = False, advertised_on: str | None = None) -> dict[str, Any]:
+                     new_circuit: bool = False, advertised_on: str | None = None,
+                     host_header: str | None = None, sni: str | None = None) -> dict[str, Any]:
         """One GET through a verified Tor circuit (new_circuit=True: a one-off circuit, normally another
         exit, for this call only; route.exit_ip says which exit the circuit check saw).  follow_redirects=False returns the first response
         (a 30x with its Location).  verify_tls=False accepts self-signed certificates (still Tor-only,
@@ -493,6 +497,9 @@ class ActiveToolsMixin:
         `attempts`); advertised_on=<clearnet URL> checks the saved copy of that page (evidence store,
         never fetched here) for the onion address -> `onion_verification`.  Every page reports the v3
         onion addresses it names and its Onion-Location header (`onion_addresses`).
+        host_header (+ sni, default = host_header) on an https://<ip>/ URL asks that IP for a host name: does
+        the origin behind a CDN serve it?  `origin_check` reports the status, title, body hash and whether
+        the certificate covers the name; redirects are not followed unless follow_redirects=True.
         Needs StealthService(allow_active=True).  Safe to call from several threads."""
         def run() -> dict[str, Any]:
             if not self.allow_active:
@@ -504,6 +511,16 @@ class ActiveToolsMixin:
                 req_headers = _fetch_headers(user_agent)
             except ValueError as exc:
                 return self._envelope("active_fetch", clean, error=str(exc), sent=False)
+            vhost = str(host_header).strip().lower().rstrip(".") if host_header else None
+            server_name = str(sni).strip().lower().rstrip(".") if sni else (
+                vhost if vhost and clean.lower().startswith("https:") else None)
+            if vhost or server_name:
+                problem = _host_header_problem(clean, vhost, server_name)
+                if problem:
+                    return self._envelope("active_fetch", clean, error=problem, sent=False)
+                if vhost:
+                    req_headers = dict(req_headers, Host=vhost)
+            follow = (not (vhost or server_name)) if follow_redirects is None else bool(follow_redirects)
             cap = max(1024, min(int(max_bytes or DEFAULT_FETCH_BYTES), MAX_FETCH_BYTES))
             is_onion = onion.is_onion_host(urlparse(clean).hostname)
             circuit = self._open_circuit(new_circuit)
@@ -513,8 +530,8 @@ class ActiveToolsMixin:
                 return out
             started = time.monotonic()
             got, circuit, attempts, exc = self._fetch_with_retry(
-                clean, cap, circuit, is_onion, follow_redirects=follow_redirects, verify_tls=verify_tls,
-                headers=req_headers)
+                clean, cap, circuit, is_onion, follow_redirects=follow, verify_tls=verify_tls,
+                headers=req_headers, **({"sni": server_name} if server_name else {}))
             if got is None:
                 return self._fetch_failed("active_fetch", clean, exc, circuit, is_onion=is_onion, attempts=attempts)
             got["exit_ip"] = circuit.get("exit_ip")
@@ -541,7 +558,7 @@ class ActiveToolsMixin:
                 "final_url": resp.url,
                 "status_code": resp.status_code,
                 "location": resp.headers.get("location") if resp.is_redirect else None,
-                "redirects_followed": bool(follow_redirects),
+                "redirects_followed": follow,
                 "tls_verified": bool(verify_tls) if clean.lower().startswith("https:") else None,
                 "encoding": encoding,
                 "user_agent": req_headers["User-Agent"] if user_agent else "default",
@@ -560,6 +577,17 @@ class ActiveToolsMixin:
                 "tor_challenge_suspected": StealthQueryEngine._looks_like_tor_challenge(resp),
                 "elapsed_seconds": round(time.monotonic() - started, 2),
             }
+            if vhost or server_name:
+                data["host_header"] = vhost
+                data["sni"] = server_name
+                name = vhost or server_name
+                covers = cert_covers(got.get("certificate"), name) if server_name else None
+                data["origin_check"] = {
+                    "asked_ip": urlparse(clean).hostname, "name": name, "status_code": resp.status_code,
+                    "title": title, "body_sha256": got["sha256"], "cert_covers_name": covers,
+                    "note": ("compare title / body_sha256 with the page fetched by name (through the CDN): the same "
+                             "page means this IP serves the name; a default page, 400/421 or a dropped connection "
+                             "means it doesn't (or it only answers the CDN's addresses)")}
             if is_onion:
                 data["onion"] = True
                 data["attempts"] = attempts
@@ -649,7 +677,8 @@ class ActiveToolsMixin:
                      "tls_verified", "certificate", "headers", "content_type", "title",
                      "tor_challenge_suspected", "obfuscated_inline_script", "obfuscation_signals",
                      "noscript_decoy_suspected", "noscript_signals", "trackers", "contacts", "asset_url_count",
-                     "onion", "onion_addresses", "onion_location", "onion_verification")
+                     "onion", "onion_addresses", "onion_location", "onion_verification", "host_header", "sni",
+                     "origin_check")
         metadata = {k: data[k] for k in meta_keys if k in data}
         metadata["route"] = {"via": "tor", "exit_ip": got.get("exit_ip", getattr(self.tor, "last_exit_ip", None))}
         if data.get("onion"):
@@ -754,3 +783,56 @@ class ActiveToolsMixin:
                                   if not got["truncated"] else [],
                                   warnings=warnings, sent=True, route=self._active_route(circuit, is_onion))
         return self._safe("asset_hash", url, run)
+
+
+class _SniAdapter(requests.adapters.HTTPAdapter):
+    """Sends `sni` as the TLS server name (and checks the certificate against it) while connecting to the
+    URL's IP literal: the origin-behind-a-CDN check.  The Tor SOCKS proxy still carries the connection."""
+
+    def __init__(self, sni: str, **kw: Any) -> None:
+        self._sni = sni
+        super().__init__(**kw)
+
+    def init_poolmanager(self, *args: Any, **kw: Any) -> None:
+        kw.update(server_hostname=self._sni, assert_hostname=self._sni)
+        super().init_poolmanager(*args, **kw)
+
+    def proxy_manager_for(self, proxy: str, **kw: Any) -> Any:
+        kw.update(server_hostname=self._sni, assert_hostname=self._sni)
+        return super().proxy_manager_for(proxy, **kw)
+
+
+def _host_header_problem(url: str, host_header: str | None, sni: str | None) -> str | None:
+    """host_header / sni only for an IP-literal URL, and only as plain host names."""
+    for label, value in (("host_header", host_header), ("sni", sni)):
+        if value is None:
+            continue
+        text = str(value)
+        if any(c in text for c in "\r\n\t /:@") or ent.classify(text) != "domain":
+            return f"{label} must be a host name such as panel.example.com"
+    host = urlparse(url).hostname or ""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return "host_header / sni need an IP-literal URL (https://<ip>/): with a host name the name is already sent"
+    if sni and not url.lower().startswith("https:"):
+        return "sni needs an https:// URL"
+    return None
+
+
+def cert_covers(cert: dict[str, Any] | None, name: str) -> bool | None:
+    """Does the certificate's SAN (or CN when there is no SAN) cover `name`?  None when unknown."""
+    if not cert:
+        return None
+    name = name.lower().rstrip(".")
+    names = [str(n).lower() for n in cert.get("san") or []]
+    if not names:
+        m = re.search(r"(?:^|,)CN=([^,]+)", str(cert.get("subject") or ""))
+        names = [m.group(1).lower()] if m else []
+    if not names:
+        return None
+    for pattern in names:
+        if pattern == name or (pattern.startswith("*.") and name.count(".") == pattern.count(".")
+                               and name.endswith(pattern[1:])):
+            return True
+    return False

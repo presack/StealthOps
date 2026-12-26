@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="370" viewBox="0 0 880 370" role="img" aria-label="Works with: DNSDB, SecurityTrails, DNSDumpster, Validin, ViewDNS, MXToolbox, Shodan, Censys, urlscan.io, VirusTotal, AbuseIPDB, GreyNoise, AlienVault OTX, abuse.ch, Hybrid Analysis, Triage, Spur. Free: RDAP / WHOIS, DNS over HTTPS + DNSSEC, Microsoft 365 / Entra, Google Workspace, Mail authentication, Tranco, Mnemonic, RIPEstat, PeeringDB, ipinfo, crt.sh, Wayback Machine, Spamhaus DROP, Tor relay lists; published cloud IP ranges.">
-<title>Works with: DNSDB, SecurityTrails, DNSDumpster, Validin, ViewDNS, MXToolbox, Shodan, Censys, urlscan.io, VirusTotal, AbuseIPDB, GreyNoise, AlienVault OTX, abuse.ch, Hybrid Analysis, Triage, Spur. Free: RDAP / WHOIS, DNS over HTTPS + DNSSEC, Microsoft 365 / Entra, Google Workspace, Mail authentication, Tranco, Mnemonic, RIPEstat, PeeringDB, ipinfo, crt.sh, Wayback Machine, Spamhaus DROP, Tor relay lists; published cloud IP ranges.</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="370" viewBox="0 0 880 370" role="img" aria-label="Works with: DNSDB, SecurityTrails, DNSDumpster, Validin, ViewDNS, MXToolbox, Shodan, Censys, urlscan.io, VirusTotal, AbuseIPDB, GreyNoise, AlienVault OTX, abuse.ch, Hybrid Analysis, Triage, Spur. Free: RDAP / WHOIS, DNS over HTTPS + DNSSEC, Microsoft 365 / Entra, Google Workspace, Mail authentication, Tranco, Mnemonic, RIPEstat, PeeringDB, ipinfo, crt.sh, Wayback Machine, Spamhaus DROP, Malpedia, Tor relay lists; published cloud IP ranges.">
+<title>Works with: DNSDB, SecurityTrails, DNSDumpster, Validin, ViewDNS, MXToolbox, Shodan, Censys, urlscan.io, VirusTotal, AbuseIPDB, GreyNoise, AlienVault OTX, abuse.ch, Hybrid Analysis, Triage, Spur. Free: RDAP / WHOIS, DNS over HTTPS + DNSSEC, Microsoft 365 / Entra, Google Workspace, Mail authentication, Tranco, Mnemonic, RIPEstat, PeeringDB, ipinfo, crt.sh, Wayback Machine, Spamhaus DROP, Malpedia, Tor relay lists; published cloud IP ranges.</title>
 <style>text{font-family:-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif}.h{font-size:13px;font-weight:600;letter-spacing:.06em;fill:#57606a}.n{font-size:14px;fill:#1f2328}.f{font-size:12.5px;fill:#424a53}.chip{fill:#ffffff;stroke:#d0d7de}.free{fill:#eef1f4;stroke:#d8dee4}</style>
 <rect width="880" height="370" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
 <text x="24" y="42" class="h">WORKS WITH YOUR API KEYS</text>
@@ -79,8 +79,10 @@
 <text x="447.8" y="298.5" class="f">Wayback Machine</text>
 <rect x="571.6" y="280" width="119.5" height="28" rx="14" class="free"/>
 <text x="583.6" y="298.5" class="f">Spamhaus DROP</text>
-<rect x="701.1" y="280" width="107.8" height="28" rx="14" class="free"/>
-<text x="713.1" y="298.5" class="f">Tor relay lists</text>
-<rect x="24.0" y="318" width="473.5" height="28" rx="14" class="free"/>
-<text x="36.0" y="336.5" class="f">Published ranges: AWS · Azure · Google Cloud · Oracle · Cloudflare · Fastly</text>
+<rect x="701.1" y="280" width="75.4" height="28" rx="14" class="free"/>
+<text x="713.1" y="298.5" class="f">Malpedia</text>
+<rect x="24.0" y="318" width="107.8" height="28" rx="14" class="free"/>
+<text x="36.0" y="336.5" class="f">Tor relay lists</text>
+<rect x="141.8" y="318" width="473.5" height="28" rx="14" class="free"/>
+<text x="153.8" y="336.5" class="f">Published ranges: AWS · Azure · Google Cloud · Oracle · Cloudflare · Fastly</text>
 </svg>

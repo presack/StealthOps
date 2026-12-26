@@ -35,6 +35,7 @@ PROVIDER_PAGE_HOSTS = (
     "crt.sh", "abuseipdb.com", "greynoise.io", "securitytrails.com", "viewdns.info", "ripe.net",
     "dnsdumpster.com", "ipinfo.io", "spur.us", "validin.com", "mxtoolbox.com", "spamhaus.org",
     "abuse.ch", "peeringdb.com", "hybrid-analysis.com", "tria.ge", "metrics.torproject.org", "mnemonic.no",
+    "malpedia.caad.fkie.fraunhofer.de",
 )
 
 

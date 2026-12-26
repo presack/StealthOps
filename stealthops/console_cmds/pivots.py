@@ -27,6 +27,10 @@ _ACTIVITY = {
     "vt_relations_sweep": "Sweeping VirusTotal relationship pages",
     "registration_batches": "Reading WHOIS history and passive DNS",
     "comove": "Reading passive DNS history",
+    "censys_history_bulk": "Reading Censys histories",
+    "malware_family": "Asking Malpedia",
+    "threat_actor": "Asking Malpedia",
+    "malpedia_sample": "Asking Malpedia",
     "vt_search": "Searching VirusTotal Intelligence",
     "wayback_urls": "Asking the Wayback Machine for archived URLs (often 25-60 s)",
 }

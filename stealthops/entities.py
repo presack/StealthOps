@@ -63,6 +63,7 @@ _LIST_FIELDS: dict[str, str] = {
     "urlhaus_urls": "malware URL on this host (URLhaus)",
     "urlhaus_payload_hashes": "payload served by this URL (URLhaus)",
     "contact_emails": "network contact (PeeringDB)",
+    "malware_samples": "file that contacts this domain / IP (OTX)",
 }
 
 
@@ -220,12 +221,12 @@ def extract(source: str, payload: Any, exclude: Iterable[str] = ()) -> list[dict
                 if ent:
                     found.append(ent)
             elif isinstance(item, dict):
-                for field in ("ip", "ip_str", "domain", "hostname", "host", "value", "name", "url", "asn"):
+                for field in ("ip", "ip_str", "domain", "hostname", "host", "value", "name", "url", "asn", "sha256"):
                     value = str(item.get(field) or "").strip()
                     etype = classify(value)
                     if etype:
                         found.append(_entity(etype, value, source, relation,
-                                             first_seen=item.get("first_seen"), last_seen=item.get("last_seen")))
+                                             first_seen=item.get("first_seen"), last_seen=item.get("last_seen") or item.get("seen")))
                         break
     if source == "ripestat":
         hint_sets = [payload.get("former_holder_hints")] + list((payload.get("origin_holder_hints") or {}).values())

@@ -60,6 +60,8 @@ POLICY_ATTRS = ("import", "export", "mp-import", "mp-export", "default", "mp-def
 _FRESH: ContextVar[bool] = ContextVar("ripedb_fresh", default=False)
 LEAD_NOTE = ("as-sets list the networks their maintainer announces or accepts, and peers name the ASN in "
              "their routing policy: leads to the former holder, not proof of who it was")
+ELSEWHERE_NOTE = ("as-sets list the networks their maintainer announces or accepts, and peers name the ASN in "
+                  "their routing policy: transit and peering leads, not proof of who holds it")
 
 
 def _cached(scope: str, key: str, ttl: int, fetch: Any) -> tuple[Any, str | None]:
@@ -437,11 +439,71 @@ def _check_leads(asn: int, leads: list[dict[str, Any]], skip: set[str], out: dic
                         "ASN's prefixes) are weaker than a direct listing: the lead may be a later holder")
 
 
+# Which RIR holds an ASN: IANA's RDAP bootstrap (4 KB, changes a few times a year).
+IANA_ASN_FEED = "iana_asn"
+IANA_ASN_URL = "https://data.iana.org/rdap/asn.json"
+_RIR_HOSTS = {"arin": "ARIN", "ripe": "RIPE", "apnic": "APNIC", "lacnic": "LACNIC", "afrinic": "AFRINIC"}
+_asn_ranges: dict[float, list[tuple[int, int, str]]] = {}
+
+
+def _parse_asn_bootstrap(text: str) -> list[tuple[int, int, str]]:
+    import json
+    try:
+        services = json.loads(text).get("services") or []
+    except (ValueError, AttributeError):
+        return []
+    out: list[tuple[int, int, str]] = []
+    for entry in services:
+        if not (isinstance(entry, list) and len(entry) == 2):
+            continue
+        urls = " ".join(str(u) for u in entry[1] or []).lower()
+        rir = next((name for host, name in _RIR_HOSTS.items() if f"rdap.{host}." in urls or f".{host}.net" in urls),
+                   None)
+        if not rir:
+            continue
+        for span in entry[0] or []:
+            lo, _, hi = str(span).partition("-")
+            if lo.isdigit():
+                out.append((int(lo), int(hi or lo), rir))
+    return out
+
+
+def _register_feed() -> None:
+    from stealthops import feeds
+    if IANA_ASN_FEED not in feeds.REGISTRY:
+        feeds.register(IANA_ASN_FEED, IANA_ASN_URL, 7 * 86400, headers={"accept": "application/json"},
+                       validate=lambda text: bool(_parse_asn_bootstrap(text)))
+
+
+def registry_for(asn: int) -> tuple[str | None, str | None]:
+    """(RIR name, error) for an ASN from IANA's bootstrap file; (None, None) when no RIR holds the number."""
+    from stealthops import feeds
+    _register_feed()
+    text, fetched, error = feeds.get(IANA_ASN_FEED, wait=15)
+    if not text:
+        return None, error or "IANA ASN registry list unavailable"
+    ranges = _asn_ranges.get(fetched)
+    if ranges is None:
+        ranges = _asn_ranges[fetched] = _parse_asn_bootstrap(text)
+    return next((rir for lo, hi, rir in ranges if lo <= asn <= hi), None), None
+
+
 def _holder_hints(asn: int, candidates: list[str], lead_fn: Any) -> dict[str, Any]:
     out: dict[str, Any] = {"asn": asn, "note": LEAD_NOTE}
+    rir, rir_err = registry_for(asn)
+    if rir:
+        out["registry"] = rir
+    elif rir_err:
+        out["registry_error"] = rir_err
     attrs, obj_err = get_object("aut-num", f"AS{asn}")
     if obj_err:
         out["aut_num_error"] = obj_err
+    elif attrs is None and rir and rir != "RIPE":
+        out["aut_num_elsewhere"] = True
+        out["note"] = ELSEWHERE_NOTE
+        out["aut_num_note"] = (f"registered at {rir}: the RIPE database has no aut-num for it by design (not "
+                               f"deleted); lookup AS{asn} shows the {rir} registration (RDAP). RIPE as-sets "
+                               "that list it are still shown")
     elif attrs is None:
         rows, _ = versions("aut-num", f"AS{asn}")
         out["aut_num_deleted"] = True
@@ -480,7 +542,10 @@ def _holder_hints(asn: int, candidates: list[str], lead_fn: Any) -> dict[str, An
 def no_hint_text(hints: dict[str, Any]) -> str:
     """Origin-history wording when no as-set window covers a period."""
     leads = [r["lead"] for r in hints.get("leads_checked") or []]
-    text = "no current holder; " + NO_PAST_SEARCH
+    if hints.get("aut_num_elsewhere"):
+        text = f"registered at {hints.get('registry')} (no RIPE aut-num by design); " + NO_PAST_SEARCH
+    else:
+        text = "no current holder; " + NO_PAST_SEARCH
     if leads:
         text += f"; leads checked: {', '.join(leads[:4])}"
     return text

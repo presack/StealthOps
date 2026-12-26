@@ -223,7 +223,7 @@ class TestLinksOut:
 
     def test_every_provider_with_a_page_is_covered(self) -> None:
         covered = {c[0] for c in LINK_CASES} | {"virustotal", "censys", "otx", "crtsh", "mnemonic", "peeringdb",
-                                                "hybridanalysis", "triage"}  # link from the payload
+                                                "hybridanalysis", "triage", "malpedia"}  # link from the payload
         assert set(PROVIDER_SPECS) - NO_DEEP_LINK <= covered
 
     def test_target_reaches_console_and_web(self) -> None:

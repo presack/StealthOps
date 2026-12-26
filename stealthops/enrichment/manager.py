@@ -24,6 +24,7 @@ from .providers import (
     dnsdumpster,
     greynoise,
     ipinfo,
+    malpedia,
     mxtoolbox,
     otx,
     peeringdb,
@@ -86,6 +87,7 @@ _PROVIDER_ADAPTERS = {
     "abusech": abusech,
     "hybridanalysis": hybridanalysis,
     "triage": triage,
+    "malpedia": malpedia,
     "mnemonic": mnemonic,
     "torproject": torproject,
     "crtsh": crtsh,
@@ -180,7 +182,7 @@ _PROVIDER_INTEL_TYPES: dict[str, str] = {
     "crtsh": "web", "wayback": "web", "urlscan": "web",
     "virustotal": "reputation", "abuseipdb": "reputation", "greynoise": "reputation", "otx": "reputation",
     "spamhaus": "reputation",
-    "abusech": "malware", "hybridanalysis": "malware", "triage": "malware",
+    "abusech": "malware", "hybridanalysis": "malware", "triage": "malware", "malpedia": "malware",
     "spur": "anonymity", "torproject": "anonymity",
 }
 
@@ -217,6 +219,9 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
                                    ("ip", "domain", "url")),
     # Recorded Future Triage (tria.ge): samples whose analysis contacted it; triage_file for hashes.
     "triage": ProviderSpec("triage", "Triage (tria.ge)", ("TRIAGE_API_KEY",), True, ("ip", "domain", "url")),
+    # Malware family / actor reference (no indicator search): on demand only (malware_family, threat_actor);
+    # public answers need no key, a registered key adds sample lookups and TLP green/amber YARA rules.
+    "malpedia": ProviderSpec("malpedia", "Malpedia", (), True, (), opt_in=True),
     # Keyless passive DNS with a small anonymous quota: only when DNSDB has no key (or named).
     "mnemonic": ProviderSpec("mnemonic", "Mnemonic pDNS", (), True, ("ip", "domain", "url"),
                              fallback_for=("dnsdb",)),
@@ -241,7 +246,7 @@ def providers_by_intel_type() -> list[tuple[str, list[str]]]:
 # Keys a keyless provider uses when present (higher rate limits): never required, never block a run,
 # but picked up like keys (keys.env, Windows user environment) and redacted from output.
 OPTIONAL_KEY_ENV: dict[str, str] = {"peeringdb": "PEERINGDB_API_KEY", "ipinfo": "IPINFO_API_KEY",
-                                    "mnemonic": "MNEMONIC_API_KEY"}
+                                    "mnemonic": "MNEMONIC_API_KEY", "malpedia": "MALPEDIA_API_KEY"}
 
 PROVIDER_ALIASES: dict[str, str] = {
     "vt": "virustotal",
@@ -284,6 +289,8 @@ PROVIDER_ALIASES: dict[str, str] = {
     "crt": "crtsh",
     "peeringdb": "peeringdb",
     "pdb": "peeringdb",
+    "malpedia": "malpedia",
+    "mp": "malpedia",
     "abusech": "abusech",
     "ach": "abusech",
     "hybridanalysis": "hybridanalysis",

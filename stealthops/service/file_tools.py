@@ -11,6 +11,7 @@ bazaar_file, ha_file, triage_file) remain for a deeper look at one source.
 from __future__ import annotations
 
 import contextvars
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
@@ -196,6 +197,22 @@ class FileToolsMixin:  # noqa: D101 (file_lookup)
                     warnings.append(f"{label}: {err}")
                 warnings.extend(f"{label}: {w}" for w in env.get("warnings") or [])
             summary = summarize(envs)
+            if summary.get("family_names"):
+                context, ctx_warnings = self.family_context(summary["family_names"], fresh=fresh)
+                if context:
+                    summary["family_context"] = context
+                    summary["family_context_note"] = ("Malpedia entries whose name or alias equals a family name "
+                                                      "the sources gave: what the family is, not proof this file "
+                                                      "belongs to it")
+                warnings.extend(ctx_warnings)
+            if os.environ.get("MALPEDIA_API_KEY", "").strip() and len(value) in (32, 64):
+                mp = self.malpedia_sample(value, fresh=fresh)
+                if mp.get("results"):
+                    results.update(mp["results"])
+                if mp.get("error") and not str(mp["error"]).startswith("not_found"):
+                    warnings.append(f"malpedia: {mp['error']}")
+                if ((mp.get("results") or {}).get("malpedia") or {}).get("data", {}).get("found"):
+                    summary.setdefault("found_in", []).append("malpedia")
             queries = pivot_queries(results, value)
             if queries:
                 summary["pivot_queries"] = queries
@@ -429,8 +446,8 @@ class SampleToolsMixin:
 
     def malware_contacts(self, target: str, defang: bool = False, fresh: bool = False) -> dict[str, Any]:
         """Which malware samples contacted, were downloaded from, or link to a domain / IP / URL:
-        VirusTotal (communicating / downloaded / referrer files), Hybrid Analysis, Triage, ThreatFox and
-        URLhaus, side by side, samples merged per hash.  Passive (never contacts the target)."""
+        VirusTotal (communicating / downloaded / referrer files), Hybrid Analysis, Triage, AlienVault OTX
+        (files seen contacting it), ThreatFox and URLhaus, side by side, samples merged per hash.  Passive (never contacts the target)."""
         def run() -> dict[str, Any]:
             from stealthops import noise
             from stealthops.service import _SUBCALL
@@ -447,7 +464,8 @@ class SampleToolsMixin:
                 _SUBCALL.set(True)
                 return fn()
             jobs: dict[str, Callable[[], dict[str, Any]]] = {
-                "lookup": lambda: self.lookup(clean, providers=["hybridanalysis", "triage", "abusech"], fresh=fresh)}
+                "lookup": lambda: self.lookup(clean, providers=["hybridanalysis", "triage", "abusech", "otx"],
+                                      fresh=fresh)}
             if self.manager._keys.get("virustotal"):
                 jobs["virustotal"] = lambda: self.vt_relations(host, None, limit=20, fresh=fresh)
             with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
@@ -476,6 +494,16 @@ class SampleToolsMixin:
             for src in ("hybridanalysis", "triage"):
                 data = (results.get(src) or {}).get("data") or {}
                 rows += _sample_rows(src, data)
+            otx_data = (results.get("otx") or {}).get("data") or {}
+            for r in otx_data.get("malware_samples") or []:
+                labels = list(dict.fromkeys(str(x) for x in (r.get("detections") or {}).values() if x))
+                rows.append({"sha256": str(r.get("sha256") or "").lower(), "source": "otx",
+                             "first_seen": r.get("seen"), "family": labels[0] if labels else None,
+                             "verdict": f"{len(labels)} AV label(s)" if labels else None,
+                             # OTX shows four engines; an empty answer may mean "not scanned", not clean
+                             "detected": True if labels else None,
+                             "link": f"https://otx.alienvault.com/indicator/file/{r.get('sha256')}"})
+            rows = [r for r in rows if len(r.get("sha256") or "") == 64]
             for key, block in results.items():  # VT relation items carry the threat label and names
                 if key.startswith("virustotal_"):
                     for item in ((block or {}).get("data") or {}).get("items") or []:
@@ -505,7 +533,7 @@ class SampleToolsMixin:
                 "detected_count": sum(1 for s in samples if s.get("detected")),
                 "likely_benign": len(noisy),
                 "by_source": {src: sum(1 for s in samples if src in s.get("sources", [])) for src in
-                              ("virustotal", "hybridanalysis", "triage") if any(src in s.get("sources", []) for s in samples)},
+                              ("virustotal", "hybridanalysis", "triage", "otx") if any(src in s.get("sources", []) for s in samples)},
                 "families": dict(sorted(families.items(), key=lambda kv: -kv[1])[:10]),
                 "threatfox_iocs": data_ach.get("threatfox_ioc_count"), "urlhaus_urls": len(data_ach.get("urlhaus_urls") or []),
                 "feodo_listed": data_ach.get("feodo_listed"),

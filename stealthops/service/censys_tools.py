@@ -155,6 +155,8 @@ class CensysToolsMixin:
                     extra["next_cursor"] = payload["next_page_token"]
                     warnings.append(f"{payload.get('total')} matches; pass cursor=next_cursor for the next page "
                                     "(1 credit), or narrow with by=<field> first")
+                if payload.get("fields_note"):
+                    warnings.append(payload["fields_note"])
                 for row in payload.get("hits") or []:
                     kind = row.get("kind")
                     if kind == "host" and row.get("ip"):

@@ -472,6 +472,11 @@ _SPAN_FIELDS = ("title", "status", "server", "product", "version", "html_hash", 
                 "favicon_hash", "jarm", "cert_sha256", "cert_cn", "html_assets")
 
 
+# host?history=true returns at most this many banners (checked live 2026-12-24: exactly 1,000 on a busy
+# address, five days deep), so the window start depends on how often the IP is scanned.
+HISTORY_BANNER_CAP = 1000
+
+
 def history(ip: str, key: str) -> dict[str, Any]:
     """Per-port timeline: consecutive banners with the same fingerprint collapse into one span."""
     body, error = _call(f"/shodan/host/{ip}", key, {"history": "true"})
@@ -501,11 +506,28 @@ def history(ip: str, key: str) -> dict[str, Any]:
                 **{f: info[f] for f in ("html", "html_truncated") if f in info}, "_sig": sig}
         spans.append(span)
     ports = {p: [{k: v for k, v in s.items() if k != "_sig"} for s in spans] for p, spans in by_port.items()}
-    return {"source": "shodan", "ip": ip, "banners": len(body.get("data") or []),
-            "first_seen": min((s[0]["first_seen"] for s in ports.values() if s), default=None),
-            "last_seen": max((s[-1]["last_seen"] for s in ports.values() if s), default=None),
-            "hostnames": body.get("hostnames") or [], "org": body.get("org"), "asn": body.get("asn"),
-            "ports": ports}
+    banners = len(body.get("data") or [])
+    current = sorted({int(x) for x in body.get("ports") or [] if str(x).isdigit()})
+    window_start = min((s[0]["first_seen"] for s in ports.values() if s), default=None)
+    summary = {}
+    for name, spans in ports.items():
+        if not spans:
+            continue
+        summary[name] = {"first_seen": spans[0]["first_seen"], "last_seen": spans[-1]["last_seen"],
+                         "observations": sum(int(s.get("observations") or 0) for s in spans),
+                         "in_current_data": int(spans[0].get("port") or 0) in current}
+    out = {"source": "shodan", "ip": ip, "banners": banners,
+           "first_seen": window_start,
+           "last_seen": max((s[-1]["last_seen"] for s in ports.values() if s), default=None),
+           "last_update": body.get("last_update"), "current_ports": current,
+           "history_window_start": window_start, "banner_cap_hit": banners >= HISTORY_BANNER_CAP,
+           "port_summary": summary,
+           "hostnames": body.get("hostnames") or [], "org": body.get("org"), "asn": body.get("asn"),
+           "ports": ports}
+    if out["banner_cap_hit"]:
+        out["history_note"] = (f"Shodan returned {banners} banners (its history cap): history reaches back only to "
+                               f"{str(window_start)[:10]}, so a port missing here may simply be older than that")
+    return out
 
 
 # ---------------------------------------------------------------------------

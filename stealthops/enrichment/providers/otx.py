@@ -200,6 +200,38 @@ def pulse_indicators(pulse_id: str, key: str, page: int = 1, limit: int = 100) -
             "has_more": bool(body.get("next")) if isinstance(body, dict) else False, "calls_made": 1}
 
 
+MALWARE_LIMIT = 20
+MALWARE_NOTE = ("samples OTX saw contacting this domain / IP (newest first; OTX keeps a recent window); the "
+                "detections are of the files, not a verdict on the domain or IP: popular names are contacted by "
+                "unrelated malware")
+
+
+def malware_samples(base_path: str, key: str, limit: int = MALWARE_LIMIT, page: int = 1) -> dict[str, Any]:
+    """GET <indicator>/malware: files OTX saw contacting the domain / IP.
+
+    Checked live 2026-12-26 on public names: {data: [{hash (sha256), date, datetime_int, detections {avast,
+    avg, clamav, msdefender: label|null}}], size, count}; newest first; `count` is NOT a total: it is the rows
+    up to this page plus one when another page exists (microsoft.com limit 50: 51, page 2: 101); `next` is
+    always null.  IPs usually answer empty."""
+    try:
+        response = _get(f"{base_path}/malware", key, {"limit": limit, "page": page}, retry=False)
+    except requests.RequestException as exc:
+        return {"error": request_error("otx", exc)}
+    if response.status_code >= 400:
+        return {"error": short_http_error(response)}
+    body = response.json() if response.content else {}
+    rows = []
+    for item in (body.get("data") or [])[:limit] if isinstance(body, dict) else []:
+        if not isinstance(item, dict) or not item.get("hash"):
+            continue
+        detections = {k: v for k, v in (item.get("detections") or {}).items() if v}
+        rows.append({"sha256": str(item["hash"]).lower(), "seen": str(item.get("date") or "")[:19] or None,
+                     "detections": detections, "detected_by": len(detections)})
+    count = body.get("count") if isinstance(body, dict) else None
+    return {"samples": rows, "has_more": isinstance(count, int) and count > (page - 1) * limit + len(rows),
+            "page": page}
+
+
 def run(target: str, key: str) -> dict[str, Any]:
     target_type, normalized = classify_target(target)
 
@@ -218,10 +250,14 @@ def run(target: str, key: str) -> dict[str, Any]:
             "error": "otx_lookup_requires_ip_or_domain_target",
         }
 
-    try:
-        response = _get(path, key)
-    except requests.RequestException as exc:
-        return {"source": "otx", "target_type": target_type, "error": request_error("otx", exc)}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        malware_future = pool.submit(malware_samples, path.rsplit("/", 1)[0], key)
+        try:
+            response = _get(path, key)
+        except requests.RequestException as exc:
+            return {"source": "otx", "target_type": target_type, "error": request_error("otx", exc)}
+        malware = malware_future.result()
     if response.status_code >= 400:
         return {"source": "otx", "target_type": target_type, "error": short_http_error(response)}
 
@@ -286,6 +322,14 @@ def run(target: str, key: str) -> dict[str, Any]:
         out["otx_city"] = data.get("city")
         rep_val = int(reputation) if reputation is not None else 0
 
+    out["calls_made"] = 2 + (1 if "pulse_search_hits" in out else 0)  # general + malware (+ search)
+    if malware.get("error"):
+        out["malware_samples_error"] = f"partial: malware samples: {malware['error']}"
+    else:
+        out["malware_samples"] = malware["samples"]
+        out["malware_sample_count"] = f"{len(malware['samples'])}+" if malware["has_more"] else len(malware["samples"])
+        if malware["samples"]:
+            out["malware_note"] = MALWARE_NOTE
     if pulse_count and not out["curated_pulse_count"] and rep_val >= 0:
         out["pulse_note"] = "pulses are uncurated or automated aggregators; count alone is not a verdict"
     return out

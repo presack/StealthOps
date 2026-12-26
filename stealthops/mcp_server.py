@@ -348,6 +348,47 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         return await call(service.censys_history, ip, days=days, max_pages=max_pages, fresh=fresh, defang=defang)
 
     @server.tool(annotations=passive)
+    async def censys_history_bulk(ips: list[str], days: int = 30, max_pages: int = 3, window_hours: float = 6,
+                                  controls: list[str] | None = None, min_shared: int = 1, on_budget: str = "refuse",
+                                  wait_seconds: float = 20.0, fresh: bool = False) -> dict[str, Any]:
+        """censys_history for up to 50 IPs (+20 controls) as a background job (poll with bulk_status; same cache
+        and credits as censys_history: 1 credit per 100 events per uncached IP, at most max_pages each, planned
+        first; on_budget refuse|trim). Short rows per IP: per port the current title / status / cert_sha256 /
+        server with first and last seen, last_title, last_seen_by_title (each title with its last sighting) and
+        the watched changes (time, port, field, before, after). bulk_status adds co-change events: two or more
+        study IPs whose service changed to the SAME new value (title, status, certificate, server) within
+        window_hours (strength coordinated, or weak when a control made the same change in the window or the IP
+        is CDN space); pairs; clusters (IPs joined by >= min_shared coordinated events); controls_unchanged.
+        Censys scan time is when Censys looked, not when the change happened. Never contacts the IPs."""
+        return await call(service.censys_history_bulk, ips, days=days, max_pages=max_pages,
+                          window_hours=window_hours, controls=controls, min_shared=min_shared,
+                          on_budget=on_budget, wait_seconds=wait_seconds, fresh=fresh)
+
+    @server.tool(annotations=passive)
+    async def malware_family(name: str, fresh: bool = False) -> dict[str, Any]:
+        """Malpedia's entry for a malware family (a name, vendor alias or Malpedia id such as win.emotet):
+        common name, the aliases vendors use, attribution, report count with the newest references, YARA
+        rule names, link; the description sits under untrusted_text. Only exact name / alias matches are
+        fetched (find is a substring search); other partial matches come back as candidates. Malpedia has
+        no IP / domain search: use it to understand a family name another source gave. Keyless."""
+        return await call(service.malware_family, name, fresh=fresh)
+
+    @server.tool(annotations=passive)
+    async def threat_actor(name: str, fresh: bool = False) -> dict[str, Any]:
+        """Malpedia's entry for a threat actor (name or any vendor synonym, e.g. APT28 / FANCY BEAR):
+        synonyms, country, suspected state sponsor, attribution confidence, families it uses, references.
+        Vendor attributions differ: report them as Malpedia's, never as your own conclusion. Keyless."""
+        return await call(service.threat_actor, name, fresh=fresh)
+
+    @server.tool(annotations=passive)
+    async def malpedia_sample(file_hash: str, fresh: bool = False) -> dict[str, Any]:
+        """Is this MD5 / SHA-256 in Malpedia's curated reference corpus (and under which family)? Needs
+        MALPEDIA_API_KEY; absence means nothing (the corpus is a few reference samples per family).
+        file_lookup calls it too when the key is set, and always adds Malpedia family_context for the
+        family names the other sources gave."""
+        return await call(service.malpedia_sample, file_hash, fresh=fresh)
+
+    @server.tool(annotations=passive)
     async def censys_credits(fresh: bool = False) -> dict[str, Any]:
         """Censys organization credit balance and expiry dates (free call, cached 10 minutes).
         Check it before a long censys_history / censys_search run; the balance also caps the
@@ -737,7 +778,8 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
     @server.tool(annotations=passive)
     async def comove(names: list[str] | None = None, window_hours: float = 6, controls: list[str] | None = None,
                      wait_seconds: float = 20.0, fresh: bool = False, min_shared: int = 2,
-                     job_id: str | None = None) -> dict[str, Any]:
+                     job_id: str | None = None, names_from: list[str] | None = None, case: str | None = None,
+                     per_apex: int = 10) -> dict[str, Any]:
         """Did these names switch to the same new IP at about the same time? Background job (passive;
         poll with bulk_status, events appear when it is done). Per name (2-50, plus up to 20 controls):
         A/AAAA history from dns_history scope=name (DNSDB, else Mnemonic); an arrival = the first time
@@ -756,9 +798,13 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         job with other window_hours / min_shared (no new queries; returns a new job id).
         Controls = 3-5 names believed unrelated on the same hosting; without them a migration looks
         like coordination. Passive-DNS first-seen is sensor time, not change time: say "first seen
-        within N hours", and a missing event proves nothing."""
+        within N hours", and a missing event proves nothing. Operators usually move subdomains, not apex
+        names: names_from = apex domains expanded into the host names passive DNS saw under them (DNSDB, one
+        subdomain query per apex, up to per_apex names each, most recently seen first, 10 apexes at most);
+        case = the domain entities of a local case plus their registered domains expanded the same way."""
         return await call(service.comove, names, window_hours=window_hours, controls=controls,
-                          wait_seconds=wait_seconds, fresh=fresh, min_shared=min_shared, job_id=job_id)
+                          wait_seconds=wait_seconds, fresh=fresh, min_shared=min_shared, job_id=job_id,
+                          names_from=names_from, case=case, per_apex=per_apex)
 
     @server.tool(annotations=passive)
     async def baseline_check(name_pattern: str, asn: str | None = None, n: int = 20, observed: str | None = None,
@@ -849,8 +895,13 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
 
     @server.tool(annotations=passive)
     async def bulk_status(job_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
-        """Progress and results of a bulk_lookup or whois_history_bulk job: rows (paged with offset/limit, target order),
-        shared networks, and merged entities (first page only). Jobs live in this server process."""
+        """Progress and results of any background job (bulk_lookup, whois_history_bulk, registration_batches,
+        comove, vt_relations_sweep, censys_history_bulk). Shape (same for every job, unlike single lookups): the data sits at the
+        TOP LEVEL, `results` is empty: job (progress), rows (one per target, paged with offset/limit,
+        target order), rows_total, next_rows_offset, plan, skipped, quota, entities (first page only),
+        networks (bulk_lookup), plus the kind's own keys: batches / grade_counts (registration_batches),
+        events / pairs / clusters (comove, censys_history_bulk), shared_contact_values (whois_history_bulk). Jobs live in this
+        server process."""
         return await call(service.bulk_status, job_id, offset=offset, limit=limit)
 
     @server.tool(annotations=passive)
@@ -918,10 +969,11 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
     if allow_active:
         @server.tool(annotations=active)
         async def active_fetch(url: str, max_bytes: int = 524288, include_body: bool = False,
-                               save_evidence: bool = True, follow_redirects: bool = True,
+                               save_evidence: bool = True, follow_redirects: bool | None = None,
                                verify_tls: bool = True, evidence_tag: str | None = None,
                                user_agent: str | None = None, new_circuit: bool = False,
-                               advertised_on: str | None = None) -> dict[str, Any]:
+                               advertised_on: str | None = None, host_header: str | None = None,
+                               sni: str | None = None) -> dict[str, Any]:
             """CONTACTS THE TARGET. One HTTP GET to the URL through a verified Tor circuit (no
             fallback, no cookies, no forms). Ask the user first. Returns status, redirects,
             headers, page title, SHA-256 of the body, asset URLs, analytics/ad IDs and contact
@@ -944,11 +996,17 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
             first with active_fetch; nothing is fetched for this) for the onion address or an
             Onion-Location header -> onion_verification {matched, evidence_record, matched_url, exact_url, basis}
             (the exact page's record is preferred; a match on another page of the site gets a note). Every page
-            lists the v3 onion addresses it names and its Onion-Location header (onion_addresses)."""
+            lists the v3 onion addresses it names and its Onion-Location header (onion_addresses).
+            Origin check: url=https://<ip>/ with host_header=<name> (sni defaults to it) asks that IP for the
+            name behind a CDN -> origin_check {status_code, title, body_sha256, cert_covers_name}; compare
+            with the page fetched by name. Redirects are not followed by default then (they lead to the CDN);
+            follow_redirects defaults to true otherwise. Use verify_tls=false when the origin has a
+            self-signed or mismatched certificate (cert_covers_name still says whether it names the host)."""
             return await call(service.active_fetch, url, max_bytes=max_bytes, include_body=include_body,
                               save_evidence=save_evidence, follow_redirects=follow_redirects,
                               verify_tls=verify_tls, evidence_tag=evidence_tag, user_agent=user_agent,
-                              new_circuit=new_circuit, advertised_on=advertised_on)
+                              new_circuit=new_circuit, advertised_on=advertised_on, host_header=host_header,
+                              sni=sni)
 
         @server.tool(annotations=active)
         async def asset_hash(url: str, save_evidence: bool = False, new_circuit: bool = False) -> dict[str, Any]:

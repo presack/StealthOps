@@ -33,7 +33,12 @@ class RipeDbToolsMixin:
             given = [str(c).strip() for c in given if str(c).strip()][:ripedb.MAX_LEADS * 2]
             hints = ripedb.holder_hints(int(text), fresh=fresh, candidates=given,
                                         lead_fn=lambda: ripestat.asn_leads(int(text)))
-            warnings = [ripedb.LEAD_NOTE]
+            warnings = [hints.get("note") or ripedb.LEAD_NOTE]
+            if hints.get("aut_num_elsewhere"):
+                warnings.insert(0, hints["aut_num_note"])
+            elif hints.get("registry_error") and hints.get("aut_num_deleted"):
+                warnings.append(f"couldn't tell which registry holds AS{text} ({hints['registry_error']}): "
+                                "\"deleted\" may mean it was never a RIPE number")
             for key in ("as_sets_error", "peers_error", "aut_num_error"):
                 if hints.get(key):
                     warnings.append(f"partial: {key.removesuffix('_error').replace('_', ' ')}: {hints[key]}")

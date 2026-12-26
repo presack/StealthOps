@@ -653,6 +653,15 @@ def _otx(p: dict) -> View:
         v.note("Coverage", "OTX returns at most 50 pulses"
                + (f"; a pulse search finds about {fmt_count(p['pulse_search_hits'])}"
                   if p.get("pulse_search_hits") is not None else ""))
+    samples = [r for r in p.get("malware_samples") or [] if isinstance(r, dict)]
+    if samples:
+        rows = [{"seen": r.get("seen"), "sha256": r.get("sha256"),
+                 "labels": ", ".join(dict.fromkeys(str(x) for x in (r.get("detections") or {}).values()))[:120]}
+                for r in samples]
+        more = str(p.get("malware_sample_count") or "").endswith("+")
+        v.table("Files seen contacting it" + (" (newest; OTX has more)" if more else ""), rows,
+                [("seen", "Seen"), ("sha256", "SHA-256"), ("labels", "AV labels")])
+        v.note("Note", p.get("malware_note"))
     return v
 
 
@@ -1319,6 +1328,22 @@ def _mxtoolbox(p: dict) -> View:
     return v
 
 
+def _malpedia(p: dict) -> View:
+    """A Malpedia family or actor record (on-demand tools; never an indicator result)."""
+    v = View()
+    name = p.get("common_name") or p.get("id")
+    v.headline(f"{name} ({p.get('id')})" if name != p.get("id") else str(name), None)
+    v.values("Also known as", p.get("alt_names") or p.get("synonyms") or [])
+    v.values("Attribution", p.get("attribution") or [])
+    v.fact("Country", p.get("country"))
+    v.values("Families", p.get("families") or [])
+    v.fact("References", p.get("reference_count"))
+    v.fact("Updated", p.get("updated"))
+    for tlp, rules in (p.get("yara_rules") or {}).items():
+        v.values(f"YARA rules ({tlp})", rules)
+    return v
+
+
 _VIEWS: dict[str, Callable[[dict], View]] = {
     "virustotal": _vt, "censys": _censys, "shodan": _shodan, "spur": _spur, "abuseipdb": _abuseipdb,
     "otx": _otx, "greynoise": _greynoise, "dnsdumpster": _dnsdumpster, "dnsdb": _dnsdb, "urlscan": _urlscan,
@@ -1327,6 +1352,7 @@ _VIEWS: dict[str, Callable[[dict], View]] = {
     "peeringdb": _peeringdb, "crtsh": _crtsh, "mnemonic": _mnemonic, "mxtoolbox": _mxtoolbox,
     "hybridanalysis": lambda p: _sandbox_search(p, "hybridanalysis"),
     "triage": lambda p: _sandbox_search(p, "triage"),
+    "malpedia": lambda p: _malpedia(p),
 }
 
 # Payload keys a view may leave out of the error check: an error plus these is still a result.

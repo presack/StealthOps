@@ -112,6 +112,20 @@ def _registration(view: dict[str, Any]) -> dict[str, Any]:
             "name_servers_now": summary.get("current_name_servers") or []}
 
 
+RE_REG_DNS_DAYS = 90
+
+
+def _mark_likely_re_registration(row: dict[str, Any]) -> None:
+    """Passive DNS older than the creation date by more than RE_REG_DNS_DAYS: an earlier registration
+    the WHOIS history doesn't show (one snapshot, or history that starts at the current owner)."""
+    created, seen = _day(row.get("created")), _day(row.get("dns_first_seen"))
+    if row.get("re_registered") or not (created and seen) or (created - seen).days <= RE_REG_DNS_DAYS:
+        return
+    row["re_registered_likely"] = True
+    row["re_registered_basis"] = (f"passive DNS saw the name {(created - seen).days} days before the current "
+                                  "creation date: an earlier registration the WHOIS history doesn't show")
+
+
 def _compare(a: dict[str, Any], b: dict[str, Any], window: int) -> dict[str, Any]:
     """Grade one pair of rows that share an NS pair."""
     ra, rb = a.get("iana_id") or a.get("registrar"), b.get("iana_id") or b.get("registrar")
@@ -135,6 +149,11 @@ def _compare(a: dict[str, Any], b: dict[str, Any], window: int) -> dict[str, Any
     out["grade"] = grade
     if b.get("re_registered"):
         out["re_registered"] = True
+    if b.get("re_registered_likely"):
+        out["re_registered_likely"] = True
+    if "dns_first_seen_days_apart" in out and (a.get("re_registered_likely") or b.get("re_registered_likely")):
+        out["dns_timing_note"] = ("a domain here was likely registered before: its first DNS sighting belongs to "
+                                  "an earlier owner, so the DNS timing gap says nothing about this registration")
     return out
 
 
@@ -192,6 +211,7 @@ def grade_rows(rows: list[dict[str, Any]], window: int, pair_sizes: dict[tuple[s
             "dns_first_seen_from": dns[0][:10] if dns else None, "dns_first_seen_to": dns[-1][:10] if dns else None,
             "known_members": [m for m in members if row_by[m].get("role") == "known"],
             "re_registered": [m for m in members if row_by[m].get("re_registered")],
+            "re_registered_likely": [m for m in members if row_by[m].get("re_registered_likely")],
         }
         size = pair_sizes.get(key) or {}
         if size:
@@ -358,6 +378,7 @@ class RegistrationBatchMixin:
                                                  if isinstance(r, dict) and r.get("ok")))
         elif pdns.get("error"):
             errors["passive_dns"] = str(pdns["error"])[:120]
+        _mark_likely_re_registration(row)
         if errors:
             row["errors"] = errors
         if not row.get("created") and not row.get("dns_first_seen"):
@@ -421,5 +442,6 @@ def batch_extras(job: dict[str, Any], page: list[dict[str, Any]]) -> dict[str, A
     return {"window_days": job["window_days"], "small_pair_max": job["small_pair_max"],
             "grade_counts": counts, "batches": graded["batches"], "grade_note": GRADE_NOTE,
             "re_registered": [r["target"] for r in rows if r.get("re_registered")],
+            "re_registered_likely": [r["target"] for r in rows if r.get("re_registered_likely")],
             "ns_from_passive_dns": [r["target"] for r in rows if r.get("ns_source")],
             "no_name_servers": [r["target"] for r in rows if not r.get("name_servers")]}

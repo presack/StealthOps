@@ -126,6 +126,9 @@ _SANDBOX_BACKGROUND = (
     "digicert.com", "verisign.com", "symcd.com", "symcb.com", "thawte.com", "sectigo.com", "usertrust.com",
     "comodoca.com", "globalsign.com", "globalsign.net", "entrust.net", "lencr.org", "identrust.com",
     "godaddy.com", "pki.goog", "gstatic.com", "msocsp.com", "trafficmanager.net", "in-addr.arpa",
+    # Microsoft's closed brand top-level domains (res.public.onecdn.static.microsoft serves the Windows
+    # lock-screen images).  .live is an open TLD anyone can register: not listed.
+    "microsoft", "office", "xbox", "windows", "bing", "skype", "azure", "hotmail",
 )
 # CDN hostnames are background only when they carry a Microsoft-service label
 # (img-s-msn-com.akamaized.net, bg.microsoft.map.fastly.net); a bare CDN name can be anyone's.
