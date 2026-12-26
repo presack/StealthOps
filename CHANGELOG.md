@@ -2,7 +2,7 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
-## Unreleased
+## v1.1.81
 
 - AlienVault OTX lookups also list the newest files OTX saw contacting the domain or IP (SHA-256, date, AV labels; one extra OTX call), as hash entities; `malware_contacts` merges them with the other sources.
 - Malpedia (keyless; optional `MALPEDIA_API_KEY`): `malware_family` (console `mp family <name>`) and `threat_actor` (`mp actor <name>`) give what a family or actor is: the names vendors use, attribution, the newest reports, YARA rule names, link. Only exact name or alias matches are fetched; partial matches come back as candidates. `file_lookup` adds `family_context`, the Malpedia entries matching the family names the other sources gave. With a registered key, `malpedia_sample` (`mp <hash>`) checks Malpedia's reference corpus (not yet checked against a live key). Malpedia has no IP or domain search, so it never runs on indicators.
