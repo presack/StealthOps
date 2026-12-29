@@ -36,6 +36,20 @@ class TestNormalize:
         out, removed, nbytes = fingerprints.normalize_body(body)
         assert out == PLAIN and removed == ["cloudflare_web_analytics_beacon"] and nbytes == len(body) - len(PLAIN)
 
+    @pytest.mark.parametrize("eol", ["\n", "\r\n"])
+    def test_line_break_cloudflare_adds_is_removed(self, eol) -> None:  # noqa: ANN001
+        # Cloudflare inserts "<script ...></script>" plus one line break before </body>
+        original = f"<html><body>ok{eol}<div>x</div>{eol}</body>{eol}</html>".encode()
+        served = original.replace(b"</body>", (beacon() + eol).encode() + b"</body>")
+        out, removed, nbytes = fingerprints.normalize_body(served)
+        assert out == original and nbytes == len(served) - len(original)
+        assert removed == ["cloudflare_web_analytics_beacon"]
+
+    def test_only_one_line_break_removed(self) -> None:
+        original = b"<html><body>ok\n\n</body></html>"
+        served = original.replace(b"</body>", (beacon() + "\n").encode() + b"</body>")
+        assert fingerprints.normalize_body(served)[0] == original
+
     def test_owner_snippet_and_attribute_order(self) -> None:
         snippet = ("<script data-cf-beacon='{\"token\": \"" + TOKEN + "\"}' defer "
                    "src='https://static.cloudflareinsights.com/beacon.min.js'></script>")

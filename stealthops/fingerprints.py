@@ -174,12 +174,14 @@ def shodan_query(kind: str, value: str | int) -> str:
 # --- CDN injections -----------------------------------------------------------------------------
 # Cloudflare Web Analytics injects one <script> before </body> for browser-like requests (and
 # its data-cf-beacon JSON carries a per-request rayId), so the same page hashes differently by
-# client and by fetch.  normalize_body() removes exactly that element (the owner-pasted snippet
+# client and by fetch.  Cloudflare adds the element AND one line break after it, so both go (checked
+# byte for byte against real pages fetched with and without the beacon).  normalize_body() removes
+# exactly that (the owner-pasted snippet
 # has the same shape and is removed too: both sides of a comparison lose it alike).  Other
 # Cloudflare rewrites are only reported: removing them safely takes more than one element.
 _CF_BEACON_RE = re.compile(
     rb"""<script\b[^>]*?\bsrc\s*=\s*["']https?://static\.cloudflareinsights\.com/beacon\.min\.js[^"']*["']"""
-    rb"""[^>]*>\s*</script>""", re.I)
+    rb"""[^>]*>\s*</script>(?:\r?\n)?""", re.I)
 _CDN_REWRITES = (
     ("cloudflare_email_obfuscation", (rb"cloudflare-static/email-decode.min.js", rb"data-cfemail=")),
     ("cloudflare_rocket_loader", (rb"cloudflare-static/rocket-loader.min.js",)),
