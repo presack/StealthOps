@@ -63,20 +63,30 @@ class PivotToolsMixin:
         return chosen, skipped
 
     @staticmethod
-    def _since_epoch(seen_after: str | None) -> int | None:
+    def _since_epoch(seen_after: str | None, name: str = "seen_after") -> int | None:
+        """UTC epoch of an ISO date (YYYY-MM-DD = start of that day) or date-time (YYYY-MM-DDTHH:MM[:SS][Z])."""
         if not seen_after:
             return None
-        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", str(seen_after).strip())
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?)?\s*(Z|[+-]00:?00)?$",
+                     str(seen_after).strip(), re.I)
         if not m:
-            raise ValueError("seen_after must be an ISO date (YYYY-MM-DD)")
-        return int(datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc).timestamp())
+            raise ValueError(f"{name} must be an ISO date (YYYY-MM-DD) or UTC date-time (YYYY-MM-DDTHH:MMZ)")
+        try:
+            return int(datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4) or 0),
+                                int(m.group(5) or 0), int(m.group(6) or 0), tzinfo=timezone.utc).timestamp())
+        except ValueError as exc:
+            raise ValueError(f"{name}: {exc}") from None
 
     def _pivot_fetch(self, source: str, kind: str, value: str, max_results: int, since: int | None,
                      fresh: bool, call: Callable[[str], dict[str, Any]],
-                     first_since: int | None = None) -> tuple[dict[str, Any], str | None]:
+                     first_since: int | None = None,
+                     window: dict[str, int] | None = None) -> tuple[dict[str, Any], str | None]:
         # cache.py lower-cases keys; hex keeps case-sensitive values (TXT tokens) distinct
         cache_key = (f"{source}\x1f{kind}\x1f{value.encode('utf-8').hex()}\x1f{max_results}\x1f{since or ''}"
                      f"\x1f{first_since or ''}")
+        extra_window = {k: v for k, v in (window or {}).items() if v}
+        if extra_window:
+            cache_key += "\x1f" + ",".join(f"{k}={v}" for k, v in sorted(extra_window.items()))
         hit = None if fresh else cache.get(cache_key, "pivot:search")
         if hit:
             payload, fetched = hit
@@ -87,12 +97,16 @@ class PivotToolsMixin:
         return payload, None
 
     def _pivot_one(self, source: str, kind: str, value: str, max_results: int, since: int | None,
-                   fresh: bool, first_since: int | None = None) -> tuple[dict[str, Any], str | None]:
+                   fresh: bool, first_since: int | None = None,
+                   window: dict[str, int] | None = None) -> tuple[dict[str, Any], str | None]:
+        """window: extra DNSDB time filters, {time_first_before, time_last_before} (epoch seconds)."""
         from stealthops.enrichment.providers import dnsdb, securitytrails, viewdns
         if source == "dnsdb":
+            w = {k: v for k, v in (window or {}).items() if v}
             return self._pivot_fetch(source, kind, value, max_results, since, fresh,
-                                     lambda key: dnsdb.value_search(kind, value, key, max_results, since, first_since),
-                                     first_since)
+                                     lambda key: dnsdb.value_search(kind, value, key, max_results, since,
+                                                                    first_since, **w),
+                                     first_since, w)
         if source == "viewdns":
             return self._pivot_fetch(source, kind, value, max_results, None, fresh,
                                      lambda key: viewdns.reverse(kind, value, key))
@@ -135,9 +149,12 @@ class PivotToolsMixin:
     def reverse_lookup(self, kind: str, query: str | list[str], limit: int = 50, offset: int = 0,
                        sources: list[str] | str | None = None, seen_after: str | None = None,
                        max_results: int = 2000, defang: bool = False, fresh: bool = False,
-                       first_seen_after: str | None = None,
+                       first_seen_after: str | None = None, first_seen_before: str | None = None,
+                       last_seen_before: str | None = None,
                        _tool: str = "reverse_lookup") -> dict[str, Any]:
-        """Domains sharing a nameserver (or NS pair/set), MX host, CNAME target or registrant value."""
+        """Domains sharing a nameserver (or NS pair/set), MX host, CNAME target or registrant value.
+        DNSDB time window: seen_after / last_seen_before filter on the record's LAST sighting,
+        first_seen_after / first_seen_before on its FIRST sighting (dates or UTC date-times)."""
         def run() -> dict[str, Any]:
             k = str(kind or "").strip().lower()
             if k not in ("ns", "mx", "cname", "whois"):
@@ -146,9 +163,16 @@ class PivotToolsMixin:
             warnings: list[str] = []
             try:
                 since = self._since_epoch(seen_after)
-                first_since = self._since_epoch(first_seen_after)
+                first_since = self._since_epoch(first_seen_after, "first_seen_after")
+                first_before = self._since_epoch(first_seen_before, "first_seen_before")
+                last_before = self._since_epoch(last_seen_before, "last_seen_before")
             except ValueError as exc:
                 return self._envelope(_tool, str(query), error=str(exc))
+            for lo, hi, lo_name, hi_name in ((first_since, first_before, "first_seen_after", "first_seen_before"),
+                                             (since, last_before, "seen_after", "last_seen_before")):
+                if lo and hi and hi <= lo:
+                    return self._envelope(_tool, str(query), error=f"{hi_name} must be later than {lo_name}")
+            window = {"time_first_before": first_before, "time_last_before": last_before}
             if k == "whois":
                 values = [refang(str(query if not isinstance(query, list) else query[0]).strip())]
                 refusal = pivots.whois_refusal(values[0])
@@ -177,14 +201,20 @@ class PivotToolsMixin:
             limit_hits: dict[str, list[str]] = {}
 
             def fetch(source: str, value: str, fs: int | None) -> tuple[dict[str, Any], str | None]:
-                return self._pivot_one(source, k, value, cap_rows, since, fresh, fs if source == "dnsdb" else None)
+                return self._pivot_one(source, k, value, cap_rows, since, fresh, fs if source == "dnsdb" else None,
+                                       window if source == "dnsdb" else None)
 
             # A busy NS/MX pair overflows the row limit on each name, so the intersection of two
             # truncated lists misses real matches.  DNSDB can instead return only names FIRST
             # delegated after a date (time_first_after): far fewer rows, and new actor domains
             # are exactly those.  Used when asked, or automatically when a pair overflows.
             strategy = "first_seen_after" if first_since else "seen_after" if since else "all"
-            if (k in ("ns", "mx") and len(values) > 1 and not first_since and since and "dnsdb" in chosen):
+            if first_before or last_before:
+                strategy = "window: " + ", ".join(
+                    f"{n} {v}" for n, v in (("first seen after", first_seen_after), ("first seen before", first_seen_before),
+                                            ("last seen after", seen_after), ("last seen before", last_seen_before)) if v)
+            if (k in ("ns", "mx") and len(values) > 1 and not first_since and not first_before
+                    and since and "dnsdb" in chosen):
                 probe = [fetch("dnsdb", v, None)[0] for v in values]
                 if any(p.get("limit_hit") for p in probe if not p.get("error")):
                     first_since, strategy = since, "first_seen_after (auto: the pair overflowed the row limit)"
@@ -212,13 +242,14 @@ class PivotToolsMixin:
                     if payload.get("limit_hit"):
                         limit_hits.setdefault(source, []).append(value)
                         warnings.append(f"{source} {value}: stopped at {cap_rows} rows; raise max_results (up to 10000) "
-                                        "or set seen_after / first_seen_after" + (
+                                        "or narrow the window (first_seen_after + first_seen_before, a day or two "
+                                        "around the date of interest)" + (
                                             "; the intersection may be incomplete" if len(values) > 1 else ""))
                     if (payload.get("total_pages") or 0) > 1:
                         warnings.append(f"{source} {value}: page 1 of {payload['total_pages']} "
                                         f"({payload.get('total')} domains); this value is very common")
-                if since and source != "dnsdb":
-                    warnings.append(f"{source}: seen_after is not supported by this source (unfiltered)")
+                if (since or first_since or first_before or last_before) and source != "dnsdb":
+                    warnings.append(f"{source}: date filters are not supported by this source (unfiltered)")
                 error = "; ".join(errors) or None
                 results[source] = {"ok": not error or bool(per_source), "class": "passive-third-party",
                                    "cached_at": cached_at, "data": {"queries": per_source}, "error": error}
@@ -234,8 +265,8 @@ class PivotToolsMixin:
             if limit_hits and intersect:
                 warnings.insert(0, "INCOMPLETE: a name in the set hit the row limit, so domain_count is a lower "
                                 "bound and real matches can be missing. This pair is too busy for a plain "
-                                "intersection: pass first_seen_after=<date> (domains first delegated after it) or a "
-                                "narrower seen_after.")
+                                "intersection: pass first_seen_after=<date> plus first_seen_before=<date> (domains "
+                                "first delegated inside that window) or a narrower seen_after / last_seen_before.")
             if k == "cname":
                 warnings.append("names whose CNAME pointed at this host (DNSDB sensors' first/last seen, not the "
                                 "change date); a per-customer target links its customers, a platform's shared "

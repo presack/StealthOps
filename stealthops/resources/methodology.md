@@ -132,6 +132,7 @@ A playbook for infrastructure research with the StealthOps MCP tools. Served as 
 | Origin behind a CDN | `active_fetch("https://<ip>/", host_header="<name>")` (SNI defaults to the same name; needs `--allow-active`, Tor-only): compare `origin_check` (status, title, body SHA-256, `cert_covers_name`) with the page fetched by name | strong when the IP serves the same page and a certificate for the name; a 400/421, a default page or a dropped connection doesn't rule the IP out (many origins answer only the CDN's addresses) |
 | Reverse CNAME | `reverse_lookup(kind="cname", query=<target host>)` (or `record_search(type="cname")`): every name whose CNAME pointed at one host, with first/last seen | strong for a per-customer target (a reseller's or kit's line host, `<id>.cloudfront.net`); **noise** for a platform's shared entry host (`shops.myshopify.com`, Wix, Squarespace: flagged) |
 | Cloudflare NS pair | `ns_lookup` / `rdap_domain` nameservers: each Cloudflare account gets a fixed pair (e.g. `dax` + `mary`); find other domains on the pair with `reverse_lookup(kind="ns", query="dax.ns.cloudflare.com, mary.ns.cloudflare.com")` | weak alone (pairs are reused across many accounts); good corroboration |
+| NS pair move | `ns_comove(from_pair, to_pair, around, window_hours=24)`: domains first seen on the new pair and last seen on the old one within the window of a known domain's move (DNSDB), graded against the same search in the neighbouring windows; `verify=N` checks each mover's own NS history | medium-strong when several domains make the same pair-to-pair move inside one window and the neighbouring windows are quiet (`coordinated`); **weak** when the same move is routine there. Sensor first/last seen: arrivals can lag, the old pair stays visible for a while after the move |
 | Shared verification token | `record_search(type="txt", value="google-site-verification=...")` (also `MS=ms...`, `facebook-domain-verification=...`): domains that published the same token, with first/last seen | **strong**: the token is issued to one account. Tokens are case-sensitive: a `match: "variant"` (different case or a longer string) is a different value, a lead only |
 | Self-hosted nameserver / MX | `reverse_lookup(kind="ns"|"mx", query=<host>)` when the NS or MX is the operator's own host (e.g. `ns1.<their-domain>`) | strong when the host is the operator's; **noise** for registrar defaults and big providers (flagged in warnings) |
 | Panel / kit fingerprint | `fingerprint_search` / `shodan_search` on `http.title_hash`, `http.favicon.hash`, `http.html_hash`, `ssl.jarm`, a cert fingerprint, or `http.html:"<bundle>.js"`; hashes come ready-made from `shodan_history` (`pivot_queries`), `active_fetch` (`fingerprints`) and `asset_hash` (`favicon_hash`) | strong for a custom title/favicon/bundle name; **weak** for stock software (default nginx/IIS pages, common frameworks) and JARM alone (shared by every host on the same TLS stack) |
@@ -176,7 +177,10 @@ intersection of two truncated lists misses real matches: the result then says
 `complete: false`. Use `first_seen_after="YYYY-MM-DD"` (domains first delegated to the pair
 after that date): it is complete for newly set-up domains, which is usually what you want.
 With `seen_after` on a pair that overflows, StealthOps switches to it automatically
-(`strategy` says which ran).
+(`strategy` says which ran). For the busiest pairs even that overflows: close the window with
+`first_seen_before` (dates or UTC times such as `2026-01-16T02:00Z`; a bare date is the start of
+that UTC day), a day or two around the date you care about. `seen_after` + `last_seen_before`
+works the same way on the last sighting (names that left a host in that window).
 
 **Cases, tiers and export.** Start an investigation with `case_open(name)`: every following
 result's entities are added to the case, merged per value with sources, relations, tools,

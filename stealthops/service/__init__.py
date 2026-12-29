@@ -113,6 +113,7 @@ from stealthops.service.file_tools import FileToolsMixin, SampleToolsMixin
 from stealthops.service.vt_sweep_tools import VtSweepMixin
 from stealthops.service.batch_tools import RegistrationBatchMixin
 from stealthops.service.comove_tools import CoMoveMixin
+from stealthops.service.ns_comove_tools import NsComoveMixin
 from stealthops.service.censys_bulk_tools import CensysBulkMixin
 from stealthops.service.malpedia_tools import MalpediaMixin
 from stealthops.service.vt_search_tools import VtSearchMixin
@@ -192,6 +193,7 @@ class StealthService(
     VtSweepMixin,
     RegistrationBatchMixin,
     CoMoveMixin,
+    NsComoveMixin,
     CensysBulkMixin,
     MalpediaMixin,
     VtSearchMixin,

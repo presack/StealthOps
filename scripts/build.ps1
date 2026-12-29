@@ -41,6 +41,7 @@ $pyiArgs = @(
     "--distpath", $DistDir,
     "--workpath", $BuildDir,
     "--collect-data", "whois",
+    "--hidden-import", "brotli",
     "--collect-submodules", "uvicorn",
     "--collect-submodules", "fastapi",
     "--collect-submodules", "starlette",

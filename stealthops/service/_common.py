@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from stealthops import psl
+from stealthops import browser_profiles, psl
 
 log = logging.getLogger("stealthops.service")
 SCHEMA_VERSION = 1
@@ -59,12 +59,8 @@ BODY_RETURN_LIMIT = 64 * 1024
 FETCH_TIMEOUT = (15, 45)
 MAX_REDIRECTS = 5
 HISTORY_PROVIDERS = ("dnsdb", "validin", "mnemonic")
-# A browser-like UA: the requests default is itself a fingerprint.
-FETCH_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.5",
-}
+# A browser's whole header set (Tor Browser by default): the requests default is itself a fingerprint.
+FETCH_HEADERS = browser_profiles.build()[0]
 # Providers whose passive-only payload differs from a full run: cache those
 # separately so a reduced payload never replaces a full one in the web/console.
 _PASSIVE_VARIANT_SCOPES = {"viewdns"}
@@ -108,14 +104,18 @@ def _decode_page(body: bytes, content_type: str = "", truncated: bool = False) -
     return body.decode(name, errors="replace"), {"name": name, "source": source}
 
 
-_UA_OK = re.compile(r"^[\x20-\x7e]{1,512}$")
-def _fetch_headers(user_agent: str | None) -> dict[str, str]:
-    headers = dict(FETCH_HEADERS)
-    if user_agent:
-        if not _UA_OK.match(str(user_agent)):
-            raise ValueError("user_agent: printable ASCII, at most 512 characters")
-        headers["User-Agent"] = str(user_agent)
-    return headers
+def _fetch_headers(user_agent: str | None, browser_profile: str | None = None,
+                   headers: dict[str, str] | None = None, subresource: bool = False) -> dict[str, str]:
+    return _fetch_profile(user_agent, browser_profile, headers, subresource)[0]
+
+
+def _fetch_profile(user_agent: str | None, browser_profile: str | None = None,
+                   headers: dict[str, str] | None = None,
+                   subresource: bool = False) -> tuple[dict[str, str], dict[str, Any]]:
+    """(ordered request headers, info) for an active fetch; ValueError on a refused value."""
+    if headers is not None and not isinstance(headers, dict):
+        raise ValueError("headers: a {name: value} mapping")
+    return browser_profiles.build(browser_profile, user_agent, headers, subresource)
 
 
 def _safe_filename(url: str, sha256: str) -> str:
@@ -255,6 +255,7 @@ STABLE_METHODS = (
     "vt_relations_sweep",
     "registration_batches",
     "comove",
+    "ns_comove",
     "vt_search",
 )
 def _read_user_env(names: set[str]) -> dict[str, str]:

@@ -13,7 +13,9 @@ from stealthops.utils import refang
 
 
 PIVOT_USAGE = {
-    "reverse": "usage: reverse <ns|mx|cname|whois> <value> [value2 ...] [since=YYYY-MM-DD] [first=YYYY-MM-DD]",
+    "reverse": ("usage: reverse <ns|mx|cname|whois> <value> [value2 ...] [since=YYYY-MM-DD] [first=YYYY-MM-DD] "
+                "[before=YYYY-MM-DD] [lastbefore=YYYY-MM-DD]   (first/before = first seen inside that window, "
+                "since/lastbefore = last seen inside it; dates or UTC times like 2026-01-16T02:00Z)"),
     "record": "usage: record <txt|ns|mx|cname> <value> [since=YYYY-MM-DD]   (quote TXT values with spaces)",
     "ct": "usage: ct <domain> [expired]",
     "mailauth": "usage: mailauth <domain> [dkim=selector1,selector2]",
@@ -266,6 +268,29 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
                 return "comove: min= must be a whole number (shared moves a pair needs to be linked)"
             kwargs["min_shared"] = int(opts["min"])
         return "comove", kwargs
+    elif cmd in ("nsmove", "ns-move", "nscomove"):
+        opts = {k.lower(): v for k, v in (a.split("=", 1) for a in parts[1:] if "=" in a)}
+        words = [refang(a) for a in parts[1:] if "=" not in a]
+        around = opts.get("at") or opts.get("around")
+        if len(words) != 2 or not around:
+            return ("usage: nsmove <old1,old2> <new1,new2> at=<YYYY-MM-DD[THH:MMZ]> [window=24] [depart=48] "
+                    "[verify=N] [controls=off]   (domains that left the old name server pair and arrived on "
+                    "the new one together; DNSDB)")
+        kwargs = {"from_pair": words[0], "to_pair": words[1], "around": around}
+        try:
+            if opts.get("window"):
+                kwargs["window_hours"] = float(opts["window"])
+            if opts.get("depart"):
+                kwargs["departure_hours"] = float(opts["depart"])
+        except ValueError:
+            return "nsmove: window= and depart= are hours"
+        if opts.get("verify"):
+            if not opts["verify"].isdigit():
+                return "nsmove: verify= must be a whole number"
+            kwargs["verify"] = int(opts["verify"])
+        if opts.get("controls", "").lower() in ("off", "no", "false", "0"):
+            kwargs["controls"] = False
+        return "ns_comove", kwargs
     elif cmd in ("samples", "contacts"):
         target = parts[1] if len(parts) == 2 else (last_target if len(parts) == 1 else "")
         if not target:
@@ -347,7 +372,7 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
     elif cmd not in ("reverse", "record", "ct"):
         return None
     if cmd == "reverse":
-        words, opts = _split_options(parts[2:], {"since", "first", "max"})
+        words, opts = _split_options(parts[2:], {"since", "first", "before", "lastbefore", "max"})
         if sub not in ("ns", "mx", "cname", "whois") or not words:
             return PIVOT_USAGE["reverse"]
         values = [refang(w) for w in words]
@@ -356,6 +381,10 @@ def parse_pivot_command(parts: list[str], last_target: str = "") -> tuple[str, d
             kwargs["seen_after"] = opts["since"]
         if opts.get("first"):
             kwargs["first_seen_after"] = opts["first"]
+        if opts.get("before"):
+            kwargs["first_seen_before"] = opts["before"]
+        if opts.get("lastbefore"):
+            kwargs["last_seen_before"] = opts["lastbefore"]
         if opts.get("max", "").isdigit():
             kwargs["max_results"] = int(opts["max"])
         return "reverse_lookup", kwargs

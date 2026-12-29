@@ -30,7 +30,8 @@ SECTIONS: list[tuple[str, str, list[tuple[str, str, list[str]]]]] = [
     ("Pivots", "(passive, third-party only; budgets apply)", [
         (CORE, "pdns [name] [scope=..]", ["passive DNS history: scope=name|subdomains|both, types=NS,MX"]),
         (CORE, "reverse <ns|mx|cname|whois> <v>", ["domains sharing a nameserver / MX / CNAME target / registrant;",
-                                                    "two values = intersection; since= first= YYYY-MM-DD"]),
+                                                    "two values = intersection; since= first= YYYY-MM-DD,",
+                                                    "before= (first seen before), lastbefore= (last seen before)"]),
         (CORE, "record <txt|ns|mx|cname> <v>", ["domains whose record has this exact value (quote TXT)"]),
         (CORE, "ct [domain] [expired]", ["certificate transparency (crt.sh): names + issuers"]),
         (CORE, "mailauth [domain] [dkim=s1,s2]", ["DMARC / SPF / TLS-RPT / MTA-STS / BIMI as leads, DKIM keys, DNSSEC"]),
@@ -79,6 +80,8 @@ SECTIONS: list[tuple[str, str, list[tuple[str, str, list[str]]]]] = [
         (ADVANCED, "comove <n1,n2..> [controls=..]", ["names that moved to one new IP together (window=6 hours,",
                                                       "min=2 shared moves per linked pair); comove job=<id> min=3 re-groups;",
                                                       "from=<apex,..> / case=<name> [per=10] expand to host names"]),
+        (ADVANCED, "nsmove <old> <new> at=<time>", ["domains that left one NS pair (a1,a2) and arrived on another",
+                                                           "together (DNSDB; window=24 h, verify=N, controls=off)"]),
         (ADVANCED, "job <id>", ["progress / results of a sweep or batch job still running"]),
         (ADVANCED, "baseline <pattern> [asn=N]", ["how often a name shows up on random IPs (DNSDB; n=20 default)"]),
     ]),

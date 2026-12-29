@@ -71,6 +71,7 @@ echo "==> Running PyInstaller"
   --workpath "$SRC_DIR/build/linux" \
   --specpath "$SRC_DIR/build/linux" \
   --collect-data whois \
+  --hidden-import brotli \
   --collect-submodules uvicorn \
   --collect-submodules fastapi \
   --collect-submodules starlette \

@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.81).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.82).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -172,7 +172,8 @@ closed last time.
 | Current DNS | `ns_lookup` (DoH **through Tor**; also AWS signals, verification tokens, cloud hosting of the answers) | Tor, no key |
 | Mail authentication | `email_auth` (DMARC / TLS-RPT report mailboxes, SPF includes and ranges, MTA-STS, BIMI, DKIM keys for `dkim_selectors`, DNSSEC; `leads` = values that aren't a shared mail service (hosted-SPF services such as Valimail are shared), `record_searches` = exact records worth a `record_search`, `meanings` = what each term means) | Tor, no key |
 | Historical DNS | `dns_history` (`scope` name/subdomains/both; a hostname's `both` = its own records + names under it, not the apex) | DNSDB / Validin; Mnemonic (free) without DNSDB |
-| Reverse NS/MX/CNAME/WHOIS | `reverse_lookup` (`kind="cname"`: every name whose CNAME pointed at one host, DNSDB) | DNSDB, ViewDNS, SecurityTrails |
+| Reverse NS/MX/CNAME/WHOIS | `reverse_lookup` (`kind="cname"`: every name whose CNAME pointed at one host, DNSDB). Busy NS pairs: `first_seen_after` + `first_seen_before` a day or two apart (dates or UTC times) keep the list complete; `seen_after` + `last_seen_before` = names that left a host in a window | DNSDB, ViewDNS, SecurityTrails |
+| **NS pair moves** | `ns_comove(from_pair, to_pair, around, window_hours=24)`: domains that left one name server pair and arrived on another together (`movers` with arrived / left, `strength` coordinated / weak / single against the neighbouring windows; `verify=N` reads each mover's NS history) | DNSDB (4 queries, 12 with controls) |
 | **Co-movement** | `comove(names, controls=[...], window_hours=6, min_shared=2)` → `bulk_status`: names first seen on the same new IP within the window; `coordinated` or `weak` (a control moved too, or CDN space); `pairs` with shared moves and period; clusters link pairs sharing ≥ `min_shared` moves; `sensitivity` table; `comove(job_id=..., min_shared=3)` re-groups without new queries; `names_from=[apex,...]` / `case=` expand apex domains into their host names (moves happen on subdomains) | passive DNS |
 | **Who held a deleted ASN** | `lookup(AS<n>)` → RIPEstat `former_holder_hints`; `asn_as_sets(AS<n>)` for any ASN (as-sets with dated membership, maintainer, peers); `candidates=[...]` (as-set, maintainer, org, the IP owner's name) finds as-sets that no longer list it; an ASN held by ARIN/APNIC/LACNIC/AFRINIC is reported as registered there (`aut_num_elsewhere`), not deleted | RIPE database |
 | **Who uses an IP** (VPN, proxy, residential proxy) | `lookup` (Spur block + `flags`); `bulk_lookup` for log lists (Spur is in the default set; `Spur` column); `spur_tag(<TAG>)` profiles one service (category, callback proxy, no-log, size) | Spur |
@@ -194,7 +195,7 @@ closed last time.
 | Case store / export | `case_*`, `export` (JSON/CSV defanged by default; `format="stix"` = STIX 2.1 bundle for MISP / OpenCTI, raw values) | local |
 | Evidence store | `evidence_list`, `evidence_get` | local |
 | Tor | `tor_status`, `tor_new_circuit` | Tor |
-| **Active** page / asset | `active_fetch`, `asset_hash` (`new_circuit=true` for another exit) | **the target, via Tor only** |
+| **Active** page / asset | `active_fetch`, `asset_hash` (`new_circuit=true` for another exit; `user_agent` brings the matching browser's whole header set, or pick `browser_profile` = tor-browser (default) / firefox-win / chrome-win / edge-win / safari-mac / ...; `headers={...}` for allowed extras) | **the target, via Tor only** |
 | **Ask first, every time** | `vt_download` (saves live malware locally), `shodan_scan` (dry run first; Shodan contacts the target and publishes the result; `shodan_scan_status` reads the result) | VirusTotal / Shodan |
 
 **`lookup` providers worth knowing:**
@@ -408,6 +409,10 @@ values such as registrar names before diffing.
     cluster; the pair table's periods show it;
   - rerun the names in `rerun_names` (passive DNS failed for them; failures aren't cached). A row's `status`
     tells `lookup_failed` from `no_history`.
+- **Cloudflare pairs: moves over sharing.** One shared Cloudflare NS pair is weak (pairs are reused across
+  accounts). Domains that moved from the same old pair to the same new pair within hours point to one account's
+  change: `ns_comove` with the move time of a known domain (its `dns_history` NS rows give it). Check `strength`
+  against the baseline windows and `verify=N` before reporting; arrivals are sensor sightings and can lag.
 - **Reverse CNAME.** Resellers (IPTV panels, phishing-as-a-service, SaaS-fronted malware) point every customer
   hostname at one provider host: `reverse_lookup(kind="cname", query=<that host>)` lists the customers at once.
 - **Spur on hosting IPs** usually says only `datacenter`; its value is on the IPs people connect *from* (next section).

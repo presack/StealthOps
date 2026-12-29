@@ -27,6 +27,7 @@ _ACTIVITY = {
     "vt_relations_sweep": "Sweeping VirusTotal relationship pages",
     "registration_batches": "Reading WHOIS history and passive DNS",
     "comove": "Reading passive DNS history",
+    "ns_comove": "Searching DNSDB for domains that changed name servers together",
     "censys_history_bulk": "Reading Censys histories",
     "malware_family": "Asking Malpedia",
     "threat_actor": "Asking Malpedia",

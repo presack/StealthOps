@@ -39,7 +39,7 @@ from stealthops.service._common import (
     _TITLE_RE,
     _decode_page,
     _fetch_error_class,
-    _fetch_headers,
+    _fetch_profile,
     _host,
     _iso,
     _peer_certificate,
@@ -387,11 +387,16 @@ class ActiveToolsMixin:
         session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))  # never store/send cookies
         if sni:
             session.mount("https://", _SniAdapter(sni))
+        # the profile's headers in the browser's order: requests sends session headers first, in
+        # insertion order, and would otherwise add its own Accept-Encoding / Connection / UA
+        # (passing the same dict per request too keeps that order: request values update in place)
+        session.headers.clear()
+        session.headers.update(headers or FETCH_HEADERS)
         try:
             if not verify_tls:
                 import urllib3
                 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-            resp = session.get(url, headers=headers or FETCH_HEADERS, timeout=timeout, stream=True,
+            resp = session.get(url, headers=dict(headers or FETCH_HEADERS), timeout=timeout, stream=True,
                                allow_redirects=bool(follow_redirects), verify=bool(verify_tls),
                                proxies={"http": proxy, "https": proxy})
             certificate = _peer_certificate(resp) if resp.url.lower().startswith("https:") else None
@@ -484,14 +489,19 @@ class ActiveToolsMixin:
                      save_evidence: bool = True, follow_redirects: bool | None = None, verify_tls: bool = True,
                      evidence_tag: str | None = None, user_agent: str | None = None,
                      new_circuit: bool = False, advertised_on: str | None = None,
-                     host_header: str | None = None, sni: str | None = None) -> dict[str, Any]:
+                     host_header: str | None = None, sni: str | None = None,
+                     browser_profile: str | None = None, headers: dict[str, str] | None = None) -> dict[str, Any]:
         """One GET through a verified Tor circuit (new_circuit=True: a one-off circuit, normally another
         exit, for this call only; route.exit_ip says which exit the circuit check saw).  follow_redirects=False returns the first response
         (a 30x with its Location).  verify_tls=False accepts self-signed certificates (still Tor-only,
         GET-only); the certificate is reported either way.  Failures carry error_class:
         tor_unavailable (sent=false) | connection_refused | timeout | tls_error | unreachable | error;
         a 4xx/5xx answer is returned with error_class http_error.  evidence_tag labels the saved
-        record (evidence_list(tag=...)).  user_agent replaces the default browser User-Agent.  Pages
+        record (evidence_list(tag=...)).  Request headers are a whole browser set (browser_profiles):
+        browser_profile = tor-browser (default) / firefox-win / firefox-linux / chrome-win / chrome-mac /
+        edge-win / safari-mac; user_agent alone picks the matching set (a Chrome UA gets Chrome's headers and
+        client hints); headers={...} adds or replaces allowed headers (Accept*, Referer, DNT, Sec-Fetch-*,
+        Sec-CH-*, ...; never Cookie / Authorization / Host).  Pages
         are decoded with the declared charset, else <meta charset>, else UTF-8/detected (`encoding`).
         v3 .onion URLs are fetched inside Tor (data.onion, longer timeouts, one retry on a new circuit,
         `attempts`); advertised_on=<clearnet URL> checks the saved copy of that page (evidence store,
@@ -501,6 +511,8 @@ class ActiveToolsMixin:
         the origin behind a CDN serve it?  `origin_check` reports the status, title, body hash and whether
         the certificate covers the name; redirects are not followed unless follow_redirects=True.
         Needs StealthService(allow_active=True).  Safe to call from several threads."""
+        custom_headers = headers  # `headers` is reused below for the response headers
+
         def run() -> dict[str, Any]:
             if not self.allow_active:
                 return self._active_disabled("active_fetch", url)
@@ -508,7 +520,7 @@ class ActiveToolsMixin:
             if problem:
                 return self._envelope("active_fetch", url, error=problem, sent=False)
             try:
-                req_headers = _fetch_headers(user_agent)
+                req_headers, profile_info = _fetch_profile(user_agent, browser_profile, custom_headers)
             except ValueError as exc:
                 return self._envelope("active_fetch", clean, error=str(exc), sent=False)
             vhost = str(host_header).strip().lower().rstrip(".") if host_header else None
@@ -562,6 +574,9 @@ class ActiveToolsMixin:
                 "tls_verified": bool(verify_tls) if clean.lower().startswith("https:") else None,
                 "encoding": encoding,
                 "user_agent": req_headers["User-Agent"] if user_agent else "default",
+                "browser_profile": profile_info["profile"],
+                "request_headers": {k: v for k, v in req_headers.items() if k.lower() != "host"},
+                "profile_note": profile_info["note"],
                 "certificate": got.get("certificate"),
                 "redirects": [{"url": r.url, "status_code": r.status_code, "location": r.headers.get("location")}
                               for r in resp.history],
@@ -639,6 +654,7 @@ class ActiveToolsMixin:
                     warnings.append("the clearnet page given in advertised_on does not name this onion address")
             elif advertised_on:
                 warnings.append("advertised_on applies to .onion URLs only: ignored")
+            warnings.extend(profile_info.get("warnings") or [])
             if is_onion and len(attempts) > 1:
                 warnings.append("first attempt failed; answered on a new circuit")
             if data["tor_challenge_suspected"]:
@@ -727,7 +743,8 @@ class ActiveToolsMixin:
 
     def asset_hash(self, url: str, max_bytes: int = ASSET_MAX_BYTES, save_evidence: bool = False,
                    copy_to: str | None = None, user_agent: str | None = None,
-                   evidence_tag: str | None = None, new_circuit: bool = False) -> dict[str, Any]:
+                   evidence_tag: str | None = None, new_circuit: bool = False,
+                   browser_profile: str | None = None, headers: dict[str, str] | None = None) -> dict[str, Any]:
         """SHA-256 (and favicon hash for images) of one asset through Tor (new_circuit=True: a one-off
         circuit for this call).  save_evidence keeps the
         bytes in the evidence store (read-only blob; path in evidence.body_path).  copy_to=<folder>
@@ -740,7 +757,7 @@ class ActiveToolsMixin:
             if problem:
                 return self._envelope("asset_hash", url, error=problem, sent=False)
             try:
-                headers = _fetch_headers(user_agent)
+                req_headers, profile_info = _fetch_profile(user_agent, browser_profile, headers, subresource=True)
             except ValueError as exc:
                 return self._envelope("asset_hash", clean, error=str(exc), sent=False)
             cap = max(1024, min(int(max_bytes or ASSET_MAX_BYTES), ASSET_MAX_BYTES))
@@ -750,7 +767,7 @@ class ActiveToolsMixin:
                 out["error_class"] = "tor_unavailable"
                 return out
             is_onion = onion.is_onion_host(urlparse(clean).hostname)
-            got, circuit, attempts, exc = self._fetch_with_retry(clean, cap, circuit, is_onion, headers=headers)
+            got, circuit, attempts, exc = self._fetch_with_retry(clean, cap, circuit, is_onion, headers=req_headers)
             if got is None:
                 return self._fetch_failed("asset_hash", clean, exc, circuit, is_onion=is_onion, attempts=attempts)
             got["exit_ip"] = circuit.get("exit_ip")
@@ -758,10 +775,11 @@ class ActiveToolsMixin:
             data = {"requested_url": clean, "final_url": resp.url, "status_code": resp.status_code,
                     "content_type": resp.headers.get("content-type", ""), "sha256": got["sha256"],
                     "size": got["size"], "truncated": got["truncated"],
-                    "sha256_scope": "first size bytes (truncated)" if got["truncated"] else "full content"}
+                    "sha256_scope": "first size bytes (truncated)" if got["truncated"] else "full content",
+                    "browser_profile": profile_info["profile"]}
             if is_onion:
                 data.update(onion=True, attempts=attempts)
-            warnings: list[str] = []
+            warnings: list[str] = list(profile_info.get("warnings") or [])
             looks_icon = urlparse(clean).path.lower().endswith((".ico", ".png", ".svg", ".gif", ".jpg", ".jpeg", ".webp"))
             if not got["truncated"] and resp.status_code == 200 and fingerprints.is_image(got["body"]):
                 fav = fingerprints.favicon_hash(got["body"])

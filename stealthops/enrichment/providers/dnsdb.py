@@ -593,18 +593,21 @@ def _owners(rows: list[dict[str, Any]], limit: int, error: str, **extra: Any) ->
     return out
 
 
-def _params(limit: int, time_last_after: int | None, time_first_after: int | None = None) -> dict[str, Any]:
+def _params(limit: int, time_last_after: int | None, time_first_after: int | None = None,
+            time_first_before: int | None = None, time_last_before: int | None = None) -> dict[str, Any]:
     params: dict[str, Any] = {"limit": max(1, min(int(limit or 1000), 10000))}
-    if time_last_after:
-        params["time_last_after"] = int(time_last_after)
-    if time_first_after:
-        params["time_first_after"] = int(time_first_after)
+    for name, val in (("time_last_after", time_last_after), ("time_first_after", time_first_after),
+                      ("time_first_before", time_first_before), ("time_last_before", time_last_before)):
+        if val:
+            params[name] = int(val)
     return params
 
 
 def value_search(kind: str, value: str, key: str, limit: int = 1000,
-                 time_last_after: int | None = None, time_first_after: int | None = None) -> dict[str, Any]:
-    """Names whose NS / MX / CNAME points at a host, or whose TXT equals a value exactly (case-sensitive)."""
+                 time_last_after: int | None = None, time_first_after: int | None = None,
+                 time_first_before: int | None = None, time_last_before: int | None = None) -> dict[str, Any]:
+    """Names whose NS / MX / CNAME points at a host, or whose TXT equals a value exactly (case-sensitive).
+    The time_* filters are DNSDB's own: on the rrset's first / last sighting (epoch seconds)."""
     kind = kind.lower()
     clean = str(value or "").strip()
     if kind in ("ns", "mx", "cname"):
@@ -614,7 +617,7 @@ def value_search(kind: str, value: str, key: str, limit: int = 1000,
         path = f"lookup/rdata/raw/{txt_raw_hex(clean)}/TXT"
     else:
         return {"source": "dnsdb", "error": f"unsupported_kind:{kind}"}
-    params = _params(limit, time_last_after, time_first_after)
+    params = _params(limit, time_last_after, time_first_after, time_first_before, time_last_before)
     rows, error = _v2_get(path, key, params)
     return _owners(rows, params["limit"], error, kind=kind, value=clean)
 

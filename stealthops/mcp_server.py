@@ -257,7 +257,8 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
     async def reverse_lookup(kind: str, query: str, limit: int = 50, offset: int = 0,
                              sources: list[str] | None = None, seen_after: str | None = None,
                              max_results: int = 2000, defang: bool = False, fresh: bool = False,
-                             first_seen_after: str | None = None) -> dict[str, Any]:
+                             first_seen_after: str | None = None, first_seen_before: str | None = None,
+                             last_seen_before: str | None = None) -> dict[str, Any]:
         """Domains sharing a value (passive, third-party data only). kind="ns": domains delegated to
         a nameserver; give 2-4 names ("ns1.x.net, ns2.x.net") to get domains using ALL of them
         (weak_alone: providers reuse pairs). kind="mx": domains whose MX is a host. kind="cname":
@@ -273,10 +274,15 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
         row limit: `complete: false` then means matches are missing. first_seen_after="YYYY-MM-DD"
         (DNSDB) returns only domains FIRST delegated after that date, which keeps busy pairs
         complete for newly set-up domains; it is applied automatically when a pair with seen_after
-        overflows (`strategy` says which ran)."""
+        overflows (`strategy` says which ran). first_seen_before closes that window: first_seen_after
+        + first_seen_before a day or two apart ("2026-01-15", "2026-01-17", or UTC date-times like
+        "2026-01-16T02:00Z") keeps even the busiest Cloudflare pair under the row limit.
+        last_seen_before does the same for seen_after (record last seen inside the window: names that
+        LEFT a host then). A date alone means the start of that UTC day."""
         return await call(service.reverse_lookup, kind, query, limit=limit, offset=offset, sources=sources,
                           seen_after=seen_after, max_results=max_results, defang=defang, fresh=fresh,
-                          first_seen_after=first_seen_after)
+                          first_seen_after=first_seen_after, first_seen_before=first_seen_before,
+                          last_seen_before=last_seen_before)
 
     @server.tool(annotations=passive)
     async def record_search(type: str, value: str, limit: int = 50, offset: int = 0,  # noqa: A002
@@ -807,6 +813,30 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
                           names_from=names_from, case=case, per_apex=per_apex)
 
     @server.tool(annotations=passive)
+    async def ns_comove(from_pair: str, to_pair: str, around: str, window_hours: float = 24,
+                        departure_hours: float | None = None, controls: bool = True, verify: int = 0,
+                        max_results: int = 10000, limit: int = 50, offset: int = 0, defang: bool = False,
+                        fresh: bool = False) -> dict[str, Any]:
+        """Which domains LEFT name server set from_pair and ARRIVED on to_pair at about the same time
+        (passive, DNSDB)? Pairs as "ns1.x.com, ns2.x.com"; around = the move time, a date or UTC
+        date-time ("2026-01-16T02:00Z"). Domains first seen on every to_pair host within
+        +/-window_hours (default 24) of around AND last seen on every from_pair host within
+        +/-departure_hours (default max(2 x window, 48): caching resolvers keep the old pair visible
+        after the move) -> `movers` [{domain, arrived, left, overlap_hours}], arrived_on_new_pair /
+        left_old_pair counts. Four DNSDB queries; controls=true runs the same search in the
+        neighbouring windows (8 more) -> `baseline`. strength: coordinated (2+ movers, well above the
+        baseline), weak (the move is routine: neighbouring windows have about as many), single, none.
+        verify=N (<=25) reads the NS history of the first N movers (dns_history, one query each) and
+        checks the rrset seen just before the new pair was exactly the old pair (verified true/false,
+        previous_ns). Cloudflare gives each account a pair and reuses pairs across accounts, so a
+        shared pair is weak; several domains moving pair-to-pair inside one window points to one
+        account's change. Sensor first/last seen, not change times. complete=false = a search hit
+        the row limit: narrow the windows."""
+        return await call(service.ns_comove, from_pair, to_pair, around, window_hours=window_hours,
+                          departure_hours=departure_hours, controls=controls, verify=verify,
+                          max_results=max_results, limit=limit, offset=offset, defang=defang, fresh=fresh)
+
+    @server.tool(annotations=passive)
     async def baseline_check(name_pattern: str, asn: str | None = None, n: int = 20, observed: str | None = None,
                              seen_after: str | None = None, max_queries: int | None = None,
                              observed_basis: str = "all_ips") -> dict[str, Any]:
@@ -973,7 +1003,8 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
                                verify_tls: bool = True, evidence_tag: str | None = None,
                                user_agent: str | None = None, new_circuit: bool = False,
                                advertised_on: str | None = None, host_header: str | None = None,
-                               sni: str | None = None) -> dict[str, Any]:
+                               sni: str | None = None, browser_profile: str | None = None,
+                               headers: dict[str, str] | None = None) -> dict[str, Any]:
             """CONTACTS THE TARGET. One HTTP GET to the URL through a verified Tor circuit (no
             fallback, no cookies, no forms). Ask the user first. Returns status, redirects,
             headers, page title, SHA-256 of the body, asset URLs, analytics/ad IDs and contact
@@ -985,8 +1016,17 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
             self-signed certificate (bare IPs); the certificate (subject, issuer, SHA-256) is
             reported either way. Failures carry error_class (tor_unavailable with sent=false,
             connection_refused, timeout, tls_error, unreachable; http_error for 4xx/5xx).
-            evidence_tag labels the saved record (evidence_list tag=...). user_agent replaces the
-            default browser User-Agent (some kits serve decoys by browser). new_circuit=true sends this
+            evidence_tag labels the saved record (evidence_list tag=...). Requests carry a whole browser
+            header set, in that browser's order: browser_profile = tor-browser (default; Tor Browser on
+            Windows) / firefox-win / firefox-linux / chrome-win / chrome-mac / edge-win / safari-mac.
+            user_agent (some kits serve decoys by browser) alone picks the matching set, so a Chrome UA
+            arrives with Chrome's Accept headers, Sec-Fetch-* and sec-ch-ua client hints built from the
+            UA's version; with browser_profile too it replaces only the UA (warning if the browsers differ).
+            headers={name: value} adds or replaces allowed headers (Accept, Accept-Language,
+            Accept-Encoding, Referer, DNT, Sec-GPC, Upgrade-Insecure-Requests, Priority, Cache-Control,
+            Pragma, Sec-Fetch-*, Sec-CH-*); Cookie, Authorization, Host (use host_header), Content-* and
+            Proxy-* are refused. data.request_headers shows what was sent; profile_note the limits (the
+            TLS handshake is Python's, HTTP/1.1, encodings this build can't decode are dropped). new_circuit=true sends this
             call on a one-off Tor circuit (normally another exit): retry that way before calling a
             target down, since some sites block particular exits. route.exit_ip / exit_checked_at say
             which exit the circuit check saw. The operator can still see that the URL was visited.
@@ -1006,17 +1046,22 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
                               save_evidence=save_evidence, follow_redirects=follow_redirects,
                               verify_tls=verify_tls, evidence_tag=evidence_tag, user_agent=user_agent,
                               new_circuit=new_circuit, advertised_on=advertised_on, host_header=host_header,
-                              sni=sni)
+                              sni=sni, browser_profile=browser_profile, headers=headers)
 
         @server.tool(annotations=active)
-        async def asset_hash(url: str, save_evidence: bool = False, new_circuit: bool = False) -> dict[str, Any]:
+        async def asset_hash(url: str, save_evidence: bool = False, new_circuit: bool = False,
+                             user_agent: str | None = None, browser_profile: str | None = None,
+                             headers: dict[str, str] | None = None) -> dict[str, Any]:
             """CONTACTS THE TARGET. Downloads one asset (JS, CSS, image, kit archive) through a
             verified Tor circuit, up to 20 MB, and returns its SHA-256 and size (with a truncation
             flag). Use the hash to pivot in urlscan_search (hash:<sha256>) or Shodan. Ask the user
             first. save_evidence=true also stores the file in the local evidence store (read-only,
             never executed); off by default because assets can be malware. new_circuit=true uses a
-            one-off Tor circuit for this call. v3 .onion URLs work as in active_fetch."""
-            return await call(service.asset_hash, url, save_evidence=save_evidence, new_circuit=new_circuit)
+            one-off Tor circuit for this call. v3 .onion URLs work as in active_fetch. user_agent /
+            browser_profile / headers as in active_fetch, sent as that browser's asset request
+            (Accept */*, Sec-Fetch-Dest empty, no-cors)."""
+            return await call(service.asset_hash, url, save_evidence=save_evidence, new_circuit=new_circuit,
+                              user_agent=user_agent, browser_profile=browser_profile, headers=headers)
 
     if allow_downloads:
         download = ToolAnnotations(read_only_hint=False, open_world_hint=True, destructive_hint=False,

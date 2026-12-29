@@ -52,7 +52,7 @@ PASSIVE_TOOLS = {"lookup", "list_providers", "rdap_domain", "dns_history", "ns_l
                  "vt_relations", "vt_file", "evidence_list", "evidence_get",
                  "reverse_lookup", "record_search", "shodan_search", "shodan_history", "censys_search", "censys_history", "censys_history_bulk", "censys_credits", "malware_family", "threat_actor", "malpedia_sample", "fingerprint_search", "bulk_lookup", "bulk_status", "urlscan_result",
                  "ct_search", "baseline_check", "wayback_urls", "wayback_versions", "wayback_snapshot", "otx_pulse", "spur_tag", "asn_as_sets",
-                 "whois_history", "whois_history_bulk", "bazaar_file", "ha_file", "triage_file", "file_lookup", "malware_contacts", "similar_samples", "vt_relations_sweep", "registration_batches", "comove", "vt_search"}
+                 "whois_history", "whois_history_bulk", "bazaar_file", "ha_file", "triage_file", "file_lookup", "malware_contacts", "similar_samples", "vt_relations_sweep", "registration_batches", "comove", "ns_comove", "vt_search"}
 
 
 CASE_TOOLS = {"case_open", "case_close", "case_list", "case_show", "case_tag", "case_add", "export"}
