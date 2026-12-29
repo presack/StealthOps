@@ -10,7 +10,8 @@ are left out of Accept-Encoding.  So a profile avoids obvious mismatches in ordi
 not survive a close fingerprinting check, and the request comes from a Tor exit anyway.
 
 Versions checked 2026-12-28: Firefox release 162, Firefox ESR 153 (Tor Browser 16 is built on it),
-Chrome stable 159 (most users; 160 was at 0% rollout).  Firefox's resist-fingerprinting UA on
+Chrome stable 159 (most users; 160 was at 0% rollout), Safari 27.3.1 (2026-12-21, Apple's security
+releases page; Safari's UA keeps the frozen "Intel Mac OS X 10_15_7").  Firefox's resist-fingerprinting UA on
 Windows is "Windows NT 10.0; Win64; x64" with the ESR major as rv/version.  Refresh at release time.
 """
 from __future__ import annotations
@@ -20,6 +21,7 @@ import re
 FIREFOX_RELEASE = 162
 FIREFOX_ESR = 153
 CHROME_STABLE = 159
+SAFARI_VERSION = "27.3.1"
 PROFILE_NOTE = ("header set only: the TLS handshake is Python's (not the browser's), requests use HTTP/1.1, and "
                 "Accept-Encoding lists only encodings this build can decode")
 
@@ -89,7 +91,7 @@ def _safari(ua: str | None = None) -> list[tuple[str, str]]:
         ("Accept-Encoding", "gzip, deflate, br"),
         ("Sec-Fetch-Mode", "navigate"),
         ("User-Agent", ua or ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
-                              "(KHTML, like Gecko) Version/26.1 Safari/605.1.15")),
+                              f"(KHTML, like Gecko) Version/{SAFARI_VERSION} Safari/605.1.15")),
         ("Accept-Language", "en-US,en;q=0.9"),
         ("Sec-Fetch-Dest", "document"),
         ("Connection", "keep-alive"),
@@ -101,6 +103,7 @@ PROFILES = {
     "tor-browser": lambda: _firefox(FIREFOX_ESR),
     "firefox-win": lambda: _firefox(FIREFOX_RELEASE),
     "firefox-linux": lambda: _firefox(FIREFOX_RELEASE, "X11; Linux x86_64"),
+    "firefox-mac": lambda: _firefox(FIREFOX_RELEASE, "Macintosh; Intel Mac OS X 10.15"),
     "chrome-win": lambda: _chrome(CHROME_STABLE),
     "chrome-mac": lambda: _chrome(CHROME_STABLE, "macOS"),
     "edge-win": lambda: _chrome(CHROME_STABLE, edge=True, ua=(

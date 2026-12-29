@@ -22,6 +22,7 @@ from stealthops.utils import refang
 from stealthops.service._common import (
     _ASSET_RE,
     _TITLE_RE,
+    _body_normalization,
     _decode_page,
     _iso,
     BODY_RETURN_LIMIT,
@@ -295,6 +296,9 @@ class ArchiveToolsMixin:
                      "truncated": raw["truncated"],
                      "sha256_scope": "first body_bytes_read bytes" if raw["truncated"] else "full body"})
         is_html = "html" in ctype.lower() or text.lstrip()[:15].lower().startswith(("<!doctype", "<html"))
+        norm: dict[str, Any] = _body_normalization(body) if is_html else {}
+        html_hash_norm = norm.pop("_html_hash_normalized", None)
+        data.update(norm)
         title = None
         assets: list[str] = []
         if is_html:
@@ -323,13 +327,17 @@ class ArchiveToolsMixin:
             fp["shodan_queries"] = [fingerprints.shodan_query("html_hash", fp["html_hash"])]
             if "title_hash" in fp:
                 fp["shodan_queries"].insert(0, fingerprints.shodan_query("title_hash", fp["title_hash"]))
+            if html_hash_norm is not None:
+                fp["html_hash_normalized"] = html_hash_norm
+                fp["shodan_queries"].append(fingerprints.shodan_query("html_hash", html_hash_norm))
             fp["note"] = ("Shodan-style hashes of the archived body: a current Shodan host with the same "
                           "html_hash serves the same page today")
             data["fingerprints"] = fp
         if save:
             metadata = {k: data[k] for k in ("requested_timestamp", "archived_timestamp", "archived_at",
                                              "replay_url", "view_url", "status_code", "content_type",
-                                             "original_headers", "redirects", "title") if k in data}
+                                             "original_headers", "redirects", "title", "body_sha256_normalized",
+                                             "normalized", "cdn_rewrites") if k in data}
             for k in ("trackers", "contacts", "asset_url_count"):
                 if k in data:
                     metadata[k] = data[k]
@@ -452,6 +460,10 @@ class ArchiveToolsMixin:
                                "other_body_sha256": odata["body_sha256"],
                                "other_evidence": (odata.get("evidence") or {}).get("record_path"),
                                "same_body": odata["body_sha256"] == data["body_sha256"]}
+        if odata.get("body_sha256_normalized") or data.get("body_sha256_normalized"):
+            out["other_body_sha256_normalized"] = odata.get("body_sha256_normalized")
+            out["same_body_normalized"] = (odata.get("body_sha256_normalized") or odata["body_sha256"]) == (
+                data.get("body_sha256_normalized") or data["body_sha256"])
         if out["same_body"]:
             out["diff"] = ""
             out["lines_added"] = out["lines_removed"] = 0

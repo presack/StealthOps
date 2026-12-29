@@ -1018,7 +1018,7 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
             connection_refused, timeout, tls_error, unreachable; http_error for 4xx/5xx).
             evidence_tag labels the saved record (evidence_list tag=...). Requests carry a whole browser
             header set, in that browser's order: browser_profile = tor-browser (default; Tor Browser on
-            Windows) / firefox-win / firefox-linux / chrome-win / chrome-mac / edge-win / safari-mac.
+            Windows) / firefox-win / firefox-linux / firefox-mac / chrome-win / chrome-mac / edge-win / safari-mac.
             user_agent (some kits serve decoys by browser) alone picks the matching set, so a Chrome UA
             arrives with Chrome's Accept headers, Sec-Fetch-* and sec-ch-ua client hints built from the
             UA's version; with browser_profile too it replaces only the UA (warning if the browsers differ).
@@ -1038,8 +1038,15 @@ def build_server(service: Any, allow_active: bool = False, allow_downloads: bool
             (the exact page's record is preferred; a match on another page of the site gets a note). Every page
             lists the v3 onion addresses it names and its Onion-Location header (onion_addresses).
             Origin check: url=https://<ip>/ with host_header=<name> (sni defaults to it) asks that IP for the
-            name behind a CDN -> origin_check {status_code, title, body_sha256, cert_covers_name}; compare
-            with the page fetched by name. Redirects are not followed by default then (they lead to the CDN);
+            name behind a CDN -> origin_check {status_code, title, body_sha256, body_sha256_normalized,
+            cert_covers_name}; compare body_sha256_normalized with the page fetched by name. HTML pages carry
+            body_sha256_normalized: the hash without Cloudflare's Web Analytics beacon <script>, which the
+            CDN injects for browser-like requests with a per-request id (so the raw hash differs per client
+            and per fetch); `normalized` says what was removed, fingerprints.html_hash_normalized is the
+            Shodan-style hash without it, cdn_rewrites lists other Cloudflare rewrites seen (email
+            obfuscation, Rocket Loader; not removed). Compare normalized hashes across clients, routes and
+            Wayback captures; the beacon's token is a cloudflare_web_analytics tracker entity (one Web
+            Analytics site: a pivot). Redirects are not followed by default then (they lead to the CDN);
             follow_redirects defaults to true otherwise. Use verify_tls=false when the origin has a
             self-signed or mismatched certificate (cert_covers_name still says whether it names the host)."""
             return await call(service.active_fetch, url, max_bytes=max_bytes, include_body=include_body,

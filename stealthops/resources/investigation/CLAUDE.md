@@ -1,6 +1,6 @@
 # Infrastructure OSINT investigation with StealthOps: Claude context
 
-<!-- StealthOps investigation template v1 (written for StealthOps v1.1.82).
+<!-- StealthOps investigation template v1 (written for StealthOps v1.1.83).
      Use: `stealthops new-case <folder>` writes this file into a new case folder, matched to the installed version.
      Or put it by hand into an empty folder as CLAUDE.md. Then run `claude` in the folder and say what you want to
      investigate. Claude fills in any placeholder in the two lines below. Keep case indicators out of this file. -->
@@ -272,6 +272,10 @@ DNS to the target's own nameservers.
   apart: record a dead end.
 - **Compare fetches by content, not only by hash.** Many pages embed per-visit values (CSRF tokens, nonces, session
   IDs), so the body hash differs on every visit. Diff the saved bodies before calling a change a rebuild.
+  Behind Cloudflare, compare `body_sha256_normalized`: the CDN injects its Web Analytics beacon (with a
+  per-request id) into pages it serves to browser-like clients, so the raw hash differs by client, by fetch and
+  between the CDN and the origin. The beacon's token (a `cloudflare_web_analytics` tracker) is one Web Analytics
+  site: domains sharing it share a Cloudflare account.
 - **Third-party scanners that fetch the target for us** (a URLScan or VirusTotal *submission*, Shodan/Censys
   on-demand scans) don't come from our IP, but they can alert the operator or publish our interest. Ask every time,
   and prefer private visibility.

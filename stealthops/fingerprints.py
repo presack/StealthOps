@@ -169,3 +169,34 @@ def shodan_query(kind: str, value: str | int) -> str:
     elif kind == "cert_sha256" and not re.fullmatch(r"[0-9a-fA-F:]{64,95}", text):
         raise ValueError("cert_sha256 must be a SHA-256 fingerprint")
     return f"{field}:{text.replace(':', '').lower() if kind == 'cert_sha256' else text}"
+
+
+# --- CDN injections -----------------------------------------------------------------------------
+# Cloudflare Web Analytics injects one <script> before </body> for browser-like requests (and
+# its data-cf-beacon JSON carries a per-request rayId), so the same page hashes differently by
+# client and by fetch.  normalize_body() removes exactly that element (the owner-pasted snippet
+# has the same shape and is removed too: both sides of a comparison lose it alike).  Other
+# Cloudflare rewrites are only reported: removing them safely takes more than one element.
+_CF_BEACON_RE = re.compile(
+    rb"""<script\b[^>]*?\bsrc\s*=\s*["']https?://static\.cloudflareinsights\.com/beacon\.min\.js[^"']*["']"""
+    rb"""[^>]*>\s*</script>""", re.I)
+_CDN_REWRITES = (
+    ("cloudflare_email_obfuscation", (rb"cloudflare-static/email-decode.min.js", rb"data-cfemail=")),
+    ("cloudflare_rocket_loader", (rb"cloudflare-static/rocket-loader.min.js",)),
+)
+NORMALIZE_NOTE = ("body_sha256_normalized = SHA-256 after removing the Cloudflare Web Analytics beacon <script> "
+                  "(injected by the CDN for browser-like requests, with a per-request rayId). Compare normalized "
+                  "hashes across clients, routes (CDN vs origin) and captures; body_sha256 is the bytes as received")
+
+
+def normalize_body(body: bytes) -> tuple[bytes, list[str], int]:
+    """(body without CDN-injected elements, what was removed, bytes removed)."""
+    out, n = _CF_BEACON_RE.subn(b"", body)
+    removed = ["cloudflare_web_analytics_beacon"] * n
+    return out, removed, len(body) - len(out)
+
+
+def cdn_rewrites(body: bytes) -> list[str]:
+    """Other CDN rewrites seen in the page (reported, not removed)."""
+    low = body.lower()
+    return [name for name, signs in _CDN_REWRITES if any(s.lower() in low for s in signs)]

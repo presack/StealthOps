@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from stealthops import browser_profiles, psl
+from stealthops import browser_profiles, fingerprints, psl
 
 log = logging.getLogger("stealthops.service")
 SCHEMA_VERSION = 1
@@ -102,6 +102,22 @@ def _decode_page(body: bytes, content_type: str = "", truncated: bool = False) -
     if not name:
         name, source = "utf-8", "fallback"
     return body.decode(name, errors="replace"), {"name": name, "source": source}
+
+
+def _body_normalization(body: bytes) -> dict[str, Any]:
+    """Hash of an HTML body without CDN-injected elements (fingerprints.normalize_body): always
+    body_sha256_normalized (= the raw hash when nothing was removed); `normalized` when something
+    was; cdn_rewrites for other rewrites seen; html_hash_normalized for Shodan when removed."""
+    norm, removed, nbytes = fingerprints.normalize_body(body)
+    out: dict[str, Any] = {"body_sha256_normalized": hashlib.sha256(norm).hexdigest()}
+    if removed:
+        out["normalized"] = {"removed": sorted(set(removed)), "elements_removed": len(removed),
+                             "bytes_removed": nbytes, "note": fingerprints.NORMALIZE_NOTE}
+        out["_html_hash_normalized"] = fingerprints.html_hash(norm)
+    rewrites = fingerprints.cdn_rewrites(body)
+    if rewrites:
+        out["cdn_rewrites"] = rewrites
+    return out
 
 
 def _fetch_headers(user_agent: str | None, browser_profile: str | None = None,

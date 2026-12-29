@@ -37,6 +37,7 @@ from stealthops.service._common import (
     TOR_MAX_AGE,
     _ASSET_RE,
     _TITLE_RE,
+    _body_normalization,
     _decode_page,
     _fetch_error_class,
     _fetch_profile,
@@ -498,7 +499,7 @@ class ActiveToolsMixin:
         tor_unavailable (sent=false) | connection_refused | timeout | tls_error | unreachable | error;
         a 4xx/5xx answer is returned with error_class http_error.  evidence_tag labels the saved
         record (evidence_list(tag=...)).  Request headers are a whole browser set (browser_profiles):
-        browser_profile = tor-browser (default) / firefox-win / firefox-linux / chrome-win / chrome-mac /
+        browser_profile = tor-browser (default) / firefox-win / firefox-linux / firefox-mac / chrome-win / chrome-mac /
         edge-win / safari-mac; user_agent alone picks the matching set (a Chrome UA gets Chrome's headers and
         client hints); headers={...} adds or replaces allowed headers (Accept*, Referer, DNT, Sec-Fetch-*,
         Sec-CH-*, ...; never Cookie / Authorization / Host).  Pages
@@ -592,6 +593,10 @@ class ActiveToolsMixin:
                 "tor_challenge_suspected": StealthQueryEngine._looks_like_tor_challenge(resp),
                 "elapsed_seconds": round(time.monotonic() - started, 2),
             }
+            is_html_page = title is not None or "html" in ctype.lower()
+            norm: dict[str, Any] = _body_normalization(got["body"]) if is_html_page else {}
+            html_hash_norm = norm.pop("_html_hash_normalized", None)
+            data.update(norm)
             if vhost or server_name:
                 data["host_header"] = vhost
                 data["sni"] = server_name
@@ -599,10 +604,13 @@ class ActiveToolsMixin:
                 covers = cert_covers(got.get("certificate"), name) if server_name else None
                 data["origin_check"] = {
                     "asked_ip": urlparse(clean).hostname, "name": name, "status_code": resp.status_code,
-                    "title": title, "body_sha256": got["sha256"], "cert_covers_name": covers,
-                    "note": ("compare title / body_sha256 with the page fetched by name (through the CDN): the same "
-                             "page means this IP serves the name; a default page, 400/421 or a dropped connection "
-                             "means it doesn't (or it only answers the CDN's addresses)")}
+                    "title": title, "body_sha256": got["sha256"],
+                    "body_sha256_normalized": norm.get("body_sha256_normalized"), "cert_covers_name": covers,
+                    "note": ("compare title / body_sha256_normalized with the page fetched by name (through the CDN): "
+                             "the CDN injects its analytics beacon (with a per-request id) into pages it serves, so "
+                             "the raw body_sha256 differs even for the same page. The same page means this IP serves "
+                             "the name; a default page, 400/421 or a dropped connection means it doesn't (or it only "
+                             "answers the CDN's addresses)")}
             if is_onion:
                 data["onion"] = True
                 data["attempts"] = attempts
@@ -631,8 +639,13 @@ class ActiveToolsMixin:
                 fp["shodan_queries"] = [fingerprints.shodan_query("html_hash", fp["html_hash"])]
                 if "title_hash" in fp:
                     fp["shodan_queries"].insert(0, fingerprints.shodan_query("title_hash", fp["title_hash"]))
+                if html_hash_norm is not None:
+                    fp["html_hash_normalized"] = html_hash_norm
+                    fp["shodan_queries"].append(fingerprints.shodan_query("html_hash", html_hash_norm))
                 fp["note"] = ("Shodan-style hashes of the body as fetched via Tor; html_hash only matches if the "
-                              "page has no per-visit values (tokens, ?v=<timestamp>)")
+                              "page has no per-visit values (tokens, ?v=<timestamp>)" + (
+                                  "; html_hash_normalized = without the CDN's analytics beacon, which Shodan's "
+                                  "crawler may not have been served: try both" if html_hash_norm is not None else ""))
                 data["fingerprints"] = fp
             if include_body and not got["truncated"] and got["size"] <= BODY_RETURN_LIMIT:
                 data["body"] = text
@@ -694,7 +707,7 @@ class ActiveToolsMixin:
                      "tor_challenge_suspected", "obfuscated_inline_script", "obfuscation_signals",
                      "noscript_decoy_suspected", "noscript_signals", "trackers", "contacts", "asset_url_count",
                      "onion", "onion_addresses", "onion_location", "onion_verification", "host_header", "sni",
-                     "origin_check")
+                     "origin_check", "body_sha256_normalized", "normalized", "cdn_rewrites")
         metadata = {k: data[k] for k in meta_keys if k in data}
         metadata["route"] = {"via": "tor", "exit_ip": got.get("exit_ip", getattr(self.tor, "last_exit_ip", None))}
         if data.get("onion"):

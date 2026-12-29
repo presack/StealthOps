@@ -349,6 +349,16 @@ class TestSnapshotService:
             "results"]["wayback"]["data"]["comparison"]
         assert cmp_["same_body"] is True and cmp_["diff"] == ""
 
+    def test_compare_normalized_without_cdn_beacon(self, svc, netjail):  # noqa: ANN001
+        beacon = (b"<script defer src='https://static.cloudflareinsights.com/beacon.min.js' "
+                  b"data-cf-beacon='{\"token\": \"0123456789abcdef0123456789abcdef\"}'></script>")
+        page = b"<html><head><title>T</title></head><body>same</body></html>"
+        _Archive(netjail, bodies={("20200101000000", URL): (page, "text/html"),
+                                  ("20210101000000", URL): (page.replace(b"</body>", beacon + b"</body>"), "text/html")})
+        out = svc.wayback_snapshot(URL, "20210101000000", compare_to="20200101000000")["results"]["wayback"]["data"]
+        assert out["normalized"]["removed"] == ["cloudflare_web_analytics_beacon"]
+        assert out["comparison"]["same_body"] is False and out["comparison"]["same_body_normalized"] is True
+
     def test_text_diff_plain(self, svc, netjail):  # noqa: ANN001
         _Archive(netjail, bodies={("20200101000000", URL): (b"key: AAAA\nstatus: ok\n", "text/plain"),
                                   ("20210101000000", URL): (b"key: BBBB\nstatus: ok\n", "text/plain")})
