@@ -2,7 +2,7 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
-## Unreleased
+## v1.1.82
 
 - `reverse_lookup` takes an end date: `first_seen_before` (with `first_seen_after`: domains first delegated to a name server inside the window) and `last_seen_before` (with `seen_after`: last seen inside it). On the busiest Cloudflare pairs even `first_seen_after` overflowed DNSDB's 10,000 rows, so pair intersections came back incomplete; a window of a day or two stays under it. Dates or UTC times (`2026-01-16T02:00Z`). Console `reverse ns <a> <b> first=… before=… lastbefore=…`.
 - `ns_comove` (console `nsmove <a1,a2> <b1,b2> at=<time>`): which domains left one name server pair and arrived on another at about the same time? Four DNSDB window searches give the movers with arrival and departure times; the same search in the neighbouring windows grades the move `coordinated` (several domains, quiet baseline), `weak` (the move is routine) or `single`. `verify=N` reads each mover's NS history to confirm the old pair came right before. A shared Cloudflare pair is weak (pairs are reused); a pair-to-pair move made together points to one account.
