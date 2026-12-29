@@ -2,7 +2,7 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
-## Unreleased
+## v1.1.83
 
 - Page hashes behind Cloudflare: Cloudflare injects its Web Analytics beacon `<script>` (with a per-request id) into pages it serves to browser-like clients, and since v1.1.82 `active_fetch` sends a full browser header set, so the raw `body_sha256` of such a page changed on every fetch and never matched an origin-direct fetch or an older hash. HTML pages now also carry `body_sha256_normalized` (without that one element; equal to `body_sha256` when there is none), `normalized` (what was removed) and `fingerprints.html_hash_normalized`; `origin_check` reports and compares the normalized hash; `wayback_snapshot` does the same, and its comparison adds `same_body_normalized`. Other Cloudflare rewrites (email obfuscation, Rocket Loader) are listed in `cdn_rewrites`, not removed. `body_sha256` and the saved evidence stay the bytes as received. The beacon's token was already a `cloudflare_web_analytics` tracker entity.
 - Browser profiles: `safari-mac` sends Safari 27.3.1 (was 26.1); new `firefox-mac` profile.
