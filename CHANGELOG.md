@@ -2,7 +2,7 @@
 
 Release notes per version, newest first. Binaries and checksums are on the [releases page](https://github.com/presack/StealthOps/releases); versions before v1.1.27 are described only by their [tags](https://github.com/presack/StealthOps/tags) and commit history.
 
-## Unreleased
+## v1.1.84
 
 - `body_sha256_normalized` (v1.1.83) didn't match the page as served without Cloudflare's beacon: Cloudflare inserts the beacon `<script>` **and one line break** before `</body>`, and only the script was removed, so the result was one byte off. The line break after it is removed too now; checked against real pages fetched with and without the beacon. Hashes taken with v1.1.83 on pages that carried the beacon should be taken again.
 
